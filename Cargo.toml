@@ -1,0 +1,22 @@
+[package]
+name = "oms-tool-shell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Shell execution tool with command risk analyzer and Protobuf stdio RPC server for OMS v2 (RFC-0001 Phase 2)"
+
+[dependencies]
+async-trait = "0.1"
+oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+semver = "1"
+tempfile = "3"

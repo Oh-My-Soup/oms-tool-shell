@@ -1,0 +1,1207 @@
+//! Shell command approval & risk analyzer (RFC-0001 §4.3, R6).
+//!
+//! Modeled on `bash-approval-policy.ts`: detects non-POSIX control characters,
+//! privilege escalation & launcher wrappers, pipe-to-shell patterns, destructive
+//! operations, command substitution, output redirections, and backgrounding.
+//!
+//! Produces an immutable [`ShellCommandAnalysis`] with user-facing [`ApprovalSeverity`]
+//! (UX ordering only) alongside derived resource-scoped [`CapabilitySpec`] requirements.
+
+use oms_contracts::{
+    ApprovalSeverity, CapabilitySpec, FsConstraints, NetworkProtocol, RedirectPolicy,
+    ResourceHandleId,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Default opaque handle representing the authorized workspace root.
+pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
+
+/// Default opaque handle representing the POSIX shell program.
+pub const POSIX_SHELL_PROGRAM_HANDLE: &str = "posix-shell";
+
+/// Maximum recursion depth when inspecting nested `-c` / launcher payloads.
+const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
+
+/// Categorized risk signal discovered during shell command analysis.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShellRisk {
+    /// No elevated risk signals detected (e.g., `ls`, `echo`, `pwd`).
+    Benign,
+    /// Output redirection (`>`, `>>`, `>|`, `&>`) writing to filesystem paths.
+    OutputRedirection,
+    /// Asynchronous background execution (`&`).
+    BackgroundExecution,
+    /// Nested shell command substitution (`` `...` `` or `$(...)`).
+    CommandSubstitution,
+    /// Command wrapper or inline-code interpreter (`env`, `sh -c`, `python -c`, `find -exec`, etc.).
+    LauncherWrapper { wrapper: String },
+    /// Privilege escalation wrapper (`sudo`, `su`, `doas`, `pkexec`, `runuser`).
+    PrivilegeEscalation { wrapper: String },
+    /// Pipe into a shell or script interpreter (`curl ... | sh`, `... | bash`).
+    PipeToShell { target: String },
+    /// High-impact destructive command (`rm -rf`, `mkfs`, `dd of=/dev/...`, etc.).
+    DestructiveCommand { pattern: String },
+    /// Forbidden non-POSIX control characters (NUL, raw ESC, C0/C1 controls, bidi overrides).
+    BlockedControlChars { description: String },
+}
+
+impl ShellRisk {
+    /// Inherent approval UX severity rank of this risk variant.
+    pub const fn severity(&self) -> ApprovalSeverity {
+        match self {
+            Self::Benign => ApprovalSeverity::Low,
+            Self::OutputRedirection | Self::BackgroundExecution => ApprovalSeverity::Medium,
+            Self::CommandSubstitution | Self::LauncherWrapper { .. } => ApprovalSeverity::High,
+            Self::PrivilegeEscalation { .. }
+            | Self::PipeToShell { .. }
+            | Self::DestructiveCommand { .. }
+            | Self::BlockedControlChars { .. } => ApprovalSeverity::Critical,
+        }
+    }
+
+    /// Whether this risk requires an explicit interactive operator prompt.
+    pub const fn requires_explicit_prompt(&self) -> bool {
+        !matches!(self, Self::Benign)
+    }
+}
+
+/// Complete risk, severity, and capability analysis for a shell command string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellCommandAnalysis {
+    pub command: String,
+    pub primary_risk: ShellRisk,
+    pub risks: Vec<ShellRisk>,
+    pub blocked_control_chars: bool,
+    pub severity: ApprovalSeverity,
+    pub requires_explicit_prompt: bool,
+    pub derived_capabilities: Vec<CapabilitySpec>,
+    pub reasons: Vec<String>,
+}
+
+impl ShellCommandAnalysis {
+    /// Returns `true` if the command contains blocked control characters and must be
+    /// refused before process spawning.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked_control_chars
+            || self
+                .risks
+                .iter()
+                .any(|r| matches!(r, ShellRisk::BlockedControlChars { .. }))
+    }
+
+    /// Returns `true` if any detected risk satisfies `predicate`.
+    pub fn has_risk(&self, predicate: impl Fn(&ShellRisk) -> bool) -> bool {
+        self.risks.iter().any(predicate)
+    }
+}
+
+#[derive(Default)]
+struct AnalysisAccumulator {
+    risks: BTreeSet<ShellRisk>,
+    reasons: Vec<String>,
+    needs_fs_write: bool,
+    needs_network: bool,
+    blocked_control_chars: bool,
+}
+
+impl AnalysisAccumulator {
+    fn add_risk(&mut self, risk: ShellRisk, reason: impl Into<String>) {
+        if matches!(risk, ShellRisk::BlockedControlChars { .. }) {
+            self.blocked_control_chars = true;
+        }
+        let reason_str = reason.into();
+        if self.risks.insert(risk) || !self.reasons.contains(&reason_str) {
+            self.reasons.push(reason_str);
+        }
+    }
+}
+
+/// Analyze a POSIX shell command string for control-character smuggling, launcher/privilege
+/// wrappers, pipe-to-shell, destructive operations, command substitution, redirections,
+/// and backgrounding.
+pub fn analyze_shell_command(cmd: &str) -> ShellCommandAnalysis {
+    let mut acc = AnalysisAccumulator::default();
+
+    // 1. Check for forbidden non-POSIX control chars (NUL, raw ESC, C0/C1, Unicode bidi).
+    if let Some(desc) = detect_blocked_control_chars(cmd) {
+        acc.add_risk(
+            ShellRisk::BlockedControlChars {
+                description: desc.clone(),
+            },
+            format!("command contains forbidden control characters: {desc}"),
+        );
+    }
+
+    // 2. Analyze shell syntax and command structure (even if control chars were flagged,
+    //    so diagnostics remain comprehensive).
+    if !acc.blocked_control_chars {
+        analyze_recursive(cmd, 0, &mut acc);
+    }
+
+    // 3. Determine highest severity and primary risk.
+    let mut primary_risk = ShellRisk::Benign;
+    let mut severity = ApprovalSeverity::Low;
+    let mut requires_explicit_prompt = false;
+
+    for risk in &acc.risks {
+        let r_sev = risk.severity();
+        if r_sev > severity || (r_sev == severity && primary_risk == ShellRisk::Benign) {
+            severity = r_sev;
+            primary_risk = risk.clone();
+        }
+        if risk.requires_explicit_prompt() {
+            requires_explicit_prompt = true;
+        }
+    }
+
+    // 4. Derive resource-scoped capabilities.
+    let mut derived_capabilities = Vec::new();
+    let shell_handle =
+        ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE).expect("static handle is valid");
+    let workspace_handle =
+        ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle is valid");
+
+    derived_capabilities.push(CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![shell_handle],
+        allow_network: acc.needs_network,
+    });
+    derived_capabilities.push(CapabilitySpec::FsRead {
+        root_handle: workspace_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    });
+    if acc.needs_fs_write {
+        derived_capabilities.push(CapabilitySpec::FsWrite {
+            root_handle: workspace_handle,
+            subpath: None,
+            max_write_bytes: None,
+        });
+    }
+    if acc.needs_network {
+        derived_capabilities.push(CapabilitySpec::NetworkConnect {
+            origin: "https://external".to_owned(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        });
+    }
+
+    let risks = if acc.risks.is_empty() {
+        vec![ShellRisk::Benign]
+    } else {
+        acc.risks.into_iter().collect()
+    };
+
+    ShellCommandAnalysis {
+        command: cmd.to_owned(),
+        primary_risk,
+        risks,
+        blocked_control_chars: acc.blocked_control_chars,
+        severity,
+        requires_explicit_prompt,
+        derived_capabilities,
+        reasons: acc.reasons,
+    }
+}
+
+/// Detect forbidden control characters: NUL, raw ESC, non-whitespace C0/C1 controls,
+/// and Unicode bidirectional override/isolate/embedding characters.
+fn detect_blocked_control_chars(cmd: &str) -> Option<String> {
+    for ch in cmd.chars() {
+        let cp = ch as u32;
+        if ch == '\0' {
+            return Some("NUL byte (U+0000)".to_owned());
+        }
+        if ch == '\x1b' {
+            return Some("raw ESC escape character (U+001B)".to_owned());
+        }
+        if is_bidi_control(ch) {
+            return Some(format!("Unicode bidirectional control character (U+{cp:04X})"));
+        }
+        if (cp < 0x20 && !matches!(ch, '\t' | '\n' | '\r')) || cp == 0x7F {
+            return Some(format!("non-POSIX C0 control character (U+{cp:04X})"));
+        }
+        if (0x80..=0x9F).contains(&cp) {
+            return Some(format!("C1 control character (U+{cp:04X})"));
+        }
+    }
+    None
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
+    if depth >= MAX_NESTED_ANALYSIS_DEPTH {
+        return;
+    }
+
+    // Check fork bomb signature early.
+    let compact: String = cmd.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(":(){:|:&};:") || compact.contains(":(){:|:&};") {
+        acc.add_risk(
+            ShellRisk::DestructiveCommand {
+                pattern: "fork-bomb".to_owned(),
+            },
+            "detected shell fork bomb pattern",
+        );
+    }
+
+    let scan = scan_shell_structure(cmd);
+
+    if scan.has_command_substitution {
+        acc.add_risk(
+            ShellRisk::CommandSubstitution,
+            "detected shell command substitution (`...` or $(...))",
+        );
+    }
+    if scan.has_output_redirection {
+        acc.needs_fs_write = true;
+        acc.add_risk(
+            ShellRisk::OutputRedirection,
+            "detected shell output redirection (> or >>)",
+        );
+    }
+    if scan.has_backgrounding {
+        acc.add_risk(
+            ShellRisk::BackgroundExecution,
+            "detected background command execution (&)",
+        );
+    }
+
+    for pipeline in &scan.pipelines {
+        // Analyze each pipeline stage independently.
+        for stage in pipeline {
+            let tokens = tokenize_command(stage);
+            if !tokens.is_empty() {
+                analyze_simple_command(&tokens, depth, acc);
+            }
+        }
+
+        // Detect pipe-to-shell / pipe-to-interpreter across multi-stage pipelines.
+        if pipeline.len() >= 2 {
+            for downstream in &pipeline[1..] {
+                let tokens = tokenize_command(downstream);
+                if let Some(target) = unwrap_pipe_shell_target(&tokens) {
+                    acc.add_risk(
+                        ShellRisk::PipeToShell {
+                            target: target.clone(),
+                        },
+                        format!("detected pipe-to-shell/interpreter execution (`| {target}`)"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct ShellScan {
+    pipelines: Vec<Vec<String>>,
+    has_command_substitution: bool,
+    has_output_redirection: bool,
+    has_backgrounding: bool,
+}
+
+/// Quote-aware scan splitting a command line into list clauses (`;`, `&&`, `||`, `\n`)
+/// and pipelines (`|`), while recording command substitutions, output redirections,
+/// and background operators.
+fn scan_shell_structure(cmd: &str) -> ShellScan {
+    let chars: Vec<char> = cmd.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    let mut pipelines: Vec<Vec<String>> = Vec::new();
+    let mut current_pipeline: Vec<String> = Vec::new();
+    let mut current_stage = String::new();
+
+    let mut has_command_substitution = false;
+    let mut has_output_redirection = false;
+    let mut has_backgrounding = false;
+
+    while i < len {
+        let ch = chars[i];
+
+        if in_single {
+            current_stage.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_double {
+            if ch == '\\' && i + 1 < len {
+                current_stage.push(ch);
+                current_stage.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+                current_stage.push(ch);
+                i += 1;
+                continue;
+            }
+            if ch == '`' {
+                has_command_substitution = true;
+            } else if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+                has_command_substitution = true;
+            }
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Unquoted context.
+        if ch == '\\' && i + 1 < len {
+            current_stage.push(ch);
+            current_stage.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        if ch == '\'' {
+            in_single = true;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' {
+            in_double = true;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            // Comment until newline.
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch == '`' {
+            has_command_substitution = true;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+            has_command_substitution = true;
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Output redirection: `>`, `>>`, `>|`, `&>`, `&>>` (excluding harmless fd dups like `2>&1`, `>&2`, `>&-`).
+        if ch == '>' {
+            let is_fd_dup = i + 1 < len
+                && chars[i + 1] == '&'
+                && i + 2 < len
+                && (chars[i + 2].is_ascii_digit() || chars[i + 2] == '-');
+            if !is_fd_dup {
+                has_output_redirection = true;
+            }
+            current_stage.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Pipe (`|`) vs logical OR (`||`).
+        if ch == '|' {
+            if i + 1 < len && chars[i + 1] == '|' {
+                push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+                i += 2;
+                continue;
+            }
+            let trimmed = current_stage.trim().to_owned();
+            if !trimmed.is_empty() {
+                current_pipeline.push(trimmed);
+            }
+            current_stage.clear();
+            i += 1;
+            continue;
+        }
+
+        // Background (`&`) vs logical AND (`&&`) vs combined redirect (`&>`).
+        if ch == '&' {
+            if i + 1 < len && chars[i + 1] == '&' {
+                push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+                i += 2;
+                continue;
+            }
+            if i + 1 < len && chars[i + 1] == '>' {
+                has_output_redirection = true;
+                current_stage.push(ch);
+                current_stage.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            let prev_is_redir = i > 0 && matches!(chars[i - 1], '>' | '<');
+            if !prev_is_redir {
+                has_backgrounding = true;
+                push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+                i += 1;
+                continue;
+            }
+        }
+
+        // Clause separators (`;` and `\n`).
+        if ch == ';' || ch == '\n' {
+            push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+            i += 1;
+            continue;
+        }
+
+        current_stage.push(ch);
+        i += 1;
+    }
+
+    push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
+
+    ShellScan {
+        pipelines,
+        has_command_substitution,
+        has_output_redirection,
+        has_backgrounding,
+    }
+}
+
+fn push_stage_and_pipeline(
+    current_stage: &mut String,
+    current_pipeline: &mut Vec<String>,
+    pipelines: &mut Vec<Vec<String>>,
+) {
+    let trimmed = current_stage.trim().to_owned();
+    if !trimmed.is_empty() {
+        current_pipeline.push(trimmed);
+    }
+    current_stage.clear();
+    if !current_pipeline.is_empty() {
+        pipelines.push(std::mem::take(current_pipeline));
+    }
+}
+
+/// Tokenize a single shell command stage into unquoted arguments, skipping redirection
+/// operators and their immediate target tokens so command/arg inspection stays accurate.
+fn tokenize_command(stage: &str) -> Vec<String> {
+    let chars: Vec<char> = stage.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < len {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < len {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '\\' && i + 1 < len {
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                raw_tokens.push(std::mem::take(&mut cur));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '>' | '<') {
+            if !cur.is_empty() && !cur.chars().all(|c| c.is_ascii_digit()) {
+                raw_tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            // Consume redirection operator token (`>`, `>>`, `2>&1`, etc.)
+            let mut op = String::new();
+            op.push(ch);
+            i += 1;
+            while i < len && matches!(chars[i], '>' | '<' | '&' | '|' | '-') {
+                op.push(chars[i]);
+                i += 1;
+            }
+            raw_tokens.push(op);
+            continue;
+        }
+
+        cur.push(ch);
+        i += 1;
+    }
+
+    if !cur.is_empty() {
+        raw_tokens.push(cur);
+    }
+
+    // Filter out redirection operators and their target filenames.
+    let mut filtered = Vec::with_capacity(raw_tokens.len());
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = &raw_tokens[idx];
+        if tok.starts_with('>') || tok.starts_with('<') || tok.starts_with("&>") {
+            // If redirection has no attached target (like `>` followed by `out.txt`), skip target too.
+            if matches!(
+                tok.as_str(),
+                ">" | ">>" | ">|" | "<" | "<<" | "<<<" | "&>" | "&>>"
+            ) {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        filtered.push(tok.clone());
+        idx += 1;
+    }
+    filtered
+}
+
+fn command_basename(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _val)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_posix_shell(bin: &str) -> bool {
+    matches!(
+        bin,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "ksh93"
+            | "mksh"
+            | "pdksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "rbash"
+            | "osh"
+            | "ysh"
+            | "nu"
+    )
+}
+
+fn is_python_bin(bin: &str) -> bool {
+    if bin == "python" {
+        return true;
+    }
+    if let Some(rest) = bin.strip_prefix("python") {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    } else {
+        false
+    }
+}
+
+fn is_privilege_wrapper(bin: &str) -> bool {
+    matches!(bin, "sudo" | "su" | "doas" | "pkexec" | "runuser")
+}
+
+fn is_pipe_interpreter(bin: &str) -> bool {
+    is_posix_shell(bin)
+        || is_python_bin(bin)
+        || matches!(
+            bin,
+            "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit"
+        )
+}
+
+/// Inspect a downstream pipeline stage (unwrapping `sudo`/`env`/`command`/`nice`) to
+/// check if stdin is being piped directly into a shell or script interpreter.
+fn unwrap_pipe_shell_target(tokens: &[String]) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+        idx += 1;
+    }
+    let mut hops = 0usize;
+    while idx < tokens.len() && hops < 6 {
+        hops += 1;
+        let bin = command_basename(&tokens[idx]);
+        if is_pipe_interpreter(bin) {
+            return Some(bin.to_owned());
+        }
+        if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+            idx = next_idx;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Advance past a known launcher/privilege wrapper and its flags to the wrapped command index.
+fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Option<usize> {
+    let mut i = start_idx + 1;
+    match bin {
+        "sudo" | "doas" | "su" | "pkexec" | "runuser" => {
+            while i < tokens.len() {
+                let arg = &tokens[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if is_env_assignment(arg) {
+                    i += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    let takes_val = matches!(
+                        arg.as_str(),
+                        "-u" | "-g"
+                            | "-C"
+                            | "-D"
+                            | "-h"
+                            | "-p"
+                            | "-R"
+                            | "-r"
+                            | "-T"
+                            | "-t"
+                            | "-U"
+                            | "--user"
+                            | "--group"
+                            | "--chdir"
+                            | "--host"
+                            | "--prompt"
+                    );
+                    i += if takes_val { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        "env" => {
+            while i < tokens.len() {
+                let arg = &tokens[i];
+                if arg == "--" || arg == "-" {
+                    i += 1;
+                    break;
+                }
+                if is_env_assignment(arg) {
+                    i += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    let takes_val = matches!(
+                        arg.as_str(),
+                        "-a" | "--argv0" | "-u" | "--unset" | "-C" | "--chdir" | "-P"
+                    );
+                    i += if takes_val { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        "timeout" | "gtimeout" => {
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                let takes_val = matches!(
+                    tokens[i].as_str(),
+                    "-s" | "--signal" | "-k" | "--kill-after"
+                );
+                i += if takes_val { 2 } else { 1 };
+            }
+            // Skip duration positional.
+            i += 1;
+            (i < tokens.len()).then_some(i)
+        }
+        "nice" => {
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                let takes_val = matches!(tokens[i].as_str(), "-n" | "--adjustment");
+                i += if takes_val { 2 } else { 1 };
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        "stdbuf" => {
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                let takes_val = matches!(
+                    tokens[i].as_str(),
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                );
+                i += if takes_val { 2 } else { 1 };
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox" | "time" => {
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                i += 1;
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        "exec" => {
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                let takes_val = tokens[i] == "-a";
+                i += if takes_val { 2 } else { 1 };
+            }
+            (i < tokens.len()).then_some(i)
+        }
+        _ => None,
+    }
+}
+
+fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAccumulator) {
+    let mut idx = 0usize;
+    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return;
+    }
+
+    let mut unwrap_hops = 0usize;
+    while idx < tokens.len() && unwrap_hops < 8 {
+        unwrap_hops += 1;
+        let bin = command_basename(&tokens[idx]);
+        let args = &tokens[idx + 1..];
+
+        // Track network-capable commands.
+        if matches!(
+            bin,
+            "curl" | "wget" | "fetch" | "nc" | "ncat" | "netcat" | "ssh" | "scp" | "sftp" | "rsync"
+        ) {
+            acc.needs_network = true;
+        }
+
+        // Track filesystem-mutating commands.
+        if is_mutating_command(bin, args) {
+            acc.needs_fs_write = true;
+        }
+
+        // Privilege escalation wrappers (`sudo`, `su`, `doas`, `pkexec`, `runuser`).
+        if is_privilege_wrapper(bin) {
+            acc.add_risk(
+                ShellRisk::PrivilegeEscalation {
+                    wrapper: bin.to_owned(),
+                },
+                format!("detected privilege escalation wrapper `{bin}`"),
+            );
+            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+                idx = next_idx;
+                continue;
+            }
+            return;
+        }
+
+        // `env` launcher wrapper (when wrapping a target command or using `-S`/`--split-string`).
+        if bin == "env" {
+            let has_split_flag = args.iter().any(|a| {
+                a == "-S"
+                    || a == "--split-string"
+                    || a.starts_with("--split-string=")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('S'))
+            });
+            let next_cmd = skip_launcher_prefix(bin, tokens, idx);
+            if has_split_flag || next_cmd.is_some() {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: "env".to_owned(),
+                    },
+                    "detected `env` launcher wrapper",
+                );
+            }
+            if let Some(next_idx) = next_cmd {
+                idx = next_idx;
+                continue;
+            }
+            return;
+        }
+
+        // `eval` / `exec` / `xargs` launcher wrappers.
+        if bin == "eval" {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "eval".to_owned(),
+                },
+                "detected dynamic shell `eval` execution",
+            );
+            let joined = args.join(" ");
+            if !joined.is_empty() {
+                analyze_recursive(&joined, depth + 1, acc);
+            }
+            return;
+        }
+        if bin == "exec" {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "exec".to_owned(),
+                },
+                "detected process-replacing `exec` wrapper",
+            );
+            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+                idx = next_idx;
+                continue;
+            }
+            return;
+        }
+        if bin == "xargs" {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "xargs".to_owned(),
+                },
+                "detected `xargs` indirect command launcher",
+            );
+            return;
+        }
+
+        // Other transparent launchers (`timeout`, `nice`, `nohup`, `setsid`, `stdbuf`, `busybox`, `command`).
+        if matches!(
+            bin,
+            "timeout" | "gtimeout" | "nice" | "nohup" | "setsid" | "stdbuf" | "busybox" | "command"
+        ) {
+            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+                idx = next_idx;
+                continue;
+            }
+            return;
+        }
+
+        // POSIX shells with `-c` / `--command`.
+        if is_posix_shell(bin) {
+            if let Some(payload) = find_shell_c_payload(args) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: format!("{bin} -c"),
+                    },
+                    format!("detected nested shell wrapper `{bin} -c`"),
+                );
+                if let Some(code) = payload {
+                    analyze_recursive(code, depth + 1, acc);
+                }
+            }
+            return;
+        }
+
+        // Python inline execution (`python -c`, `python3 -c`).
+        if is_python_bin(bin) {
+            if has_short_or_long_exec_flag(args, &['c'], &[]) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: format!("{bin} -c"),
+                    },
+                    format!("detected inline interpreter execution `{bin} -c`"),
+                );
+            }
+            return;
+        }
+
+        // Perl inline execution (`perl -e`, `perl -E`).
+        if bin == "perl" {
+            if has_short_or_long_exec_flag(args, &['e', 'E'], &[]) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: "perl -e".to_owned(),
+                    },
+                    "detected inline interpreter execution `perl -e`",
+                );
+            }
+            return;
+        }
+
+        // Node/Bun/Ruby/Lua/PHP inline execution (`node -e`, `node --eval`, etc.).
+        if matches!(bin, "node" | "nodejs" | "bun") {
+            if has_short_or_long_exec_flag(
+                args,
+                &['e', 'p'],
+                &["--eval", "--print"],
+            ) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: format!("{bin} -e"),
+                    },
+                    format!("detected inline interpreter execution `{bin} -e`"),
+                );
+            }
+            return;
+        }
+        if matches!(bin, "ruby" | "lua" | "luajit") {
+            if has_short_or_long_exec_flag(args, &['e'], &["--eval"]) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: format!("{bin} -e"),
+                    },
+                    format!("detected inline interpreter execution `{bin} -e`"),
+                );
+            }
+            return;
+        }
+        if bin == "php" {
+            if has_short_or_long_exec_flag(args, &['r', 'R', 'B', 'E'], &[]) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: "php -r".to_owned(),
+                    },
+                    "detected inline interpreter execution `php -r`",
+                );
+            }
+            return;
+        }
+
+        // `find ... -exec / -execdir / -ok / -okdir`
+        if bin == "find" {
+            if args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+            {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: "find -exec".to_owned(),
+                    },
+                    "detected `find -exec` command launcher",
+                );
+            }
+            return;
+        }
+
+        // Destructive commands (`rm -rf`, `mkfs`, `dd of=/dev/`, etc.).
+        inspect_destructive_command(bin, args, acc);
+        return;
+    }
+}
+
+fn find_shell_c_payload(args: &[String]) -> Option<Option<&str>> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-c" || arg == "--command" {
+            return Some(args.get(i + 1).map(String::as_str));
+        }
+        if let Some(rest) = arg.strip_prefix("--command=") {
+            return Some(Some(rest));
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c') {
+            return Some(args.get(i + 1).map(String::as_str));
+        }
+        // Stop scanning options at first non-option positional.
+        if !arg.starts_with('-') && !arg.starts_with('+') {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn has_short_or_long_exec_flag(args: &[String], short_flags: &[char], long_flags: &[&str]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        if long_flags
+            .iter()
+            .any(|lf| arg == lf || arg.starts_with(&format!("{lf}=")))
+        {
+            return true;
+        }
+        if !arg.starts_with("--") && arg[1..].chars().any(|c| short_flags.contains(&c)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_mutating_command(bin: &str, args: &[String]) -> bool {
+    if matches!(
+        bin,
+        "rm" | "rmdir"
+            | "mv"
+            | "cp"
+            | "mkdir"
+            | "touch"
+            | "truncate"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "ln"
+            | "install"
+            | "tee"
+            | "dd"
+            | "shred"
+            | "wipefs"
+            | "mkfs"
+            | "fdisk"
+            | "parted"
+    ) || bin.starts_with("mkfs.")
+    {
+        return true;
+    }
+    if bin == "sed" && args.iter().any(|a| a == "-i" || a.starts_with("-i")) {
+        return true;
+    }
+    if bin == "git" {
+        if let Some(sub) = args.iter().find(|a| !a.starts_with('-')) {
+            return matches!(
+                sub.as_str(),
+                "reset" | "clean" | "checkout" | "switch" | "commit" | "push" | "merge" | "rebase"
+            );
+        }
+    }
+    false
+}
+
+fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAccumulator) {
+    // 1. `rm -rf` / recursive forced delete / deleting root or home.
+    if bin == "rm" {
+        acc.needs_fs_write = true;
+        let mut recursive = false;
+        let mut force = false;
+        let mut dangerous_target = false;
+
+        for arg in args {
+            if arg == "--" {
+                continue;
+            }
+            if arg == "--recursive" {
+                recursive = true;
+            } else if arg == "--force" {
+                force = true;
+            } else if arg.starts_with('-') && !arg.starts_with("--") {
+                if arg[1..].contains('r') || arg[1..].contains('R') {
+                    recursive = true;
+                }
+                if arg[1..].contains('f') {
+                    force = true;
+                }
+            } else if matches!(arg.as_str(), "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}") {
+                dangerous_target = true;
+            }
+        }
+
+        if (recursive && force) || (recursive && dangerous_target) || dangerous_target {
+            acc.add_risk(
+                ShellRisk::DestructiveCommand {
+                    pattern: "rm -rf".to_owned(),
+                },
+                "detected destructive recursive/forced `rm` operation",
+            );
+        }
+        return;
+    }
+
+    // 2. Filesystem/disk formatting & shredding tools (`mkfs`, `mkfs.*`, `wipefs`, `fdisk`, `parted`, `shred`).
+    if bin == "mkfs"
+        || bin.starts_with("mkfs.")
+        || matches!(bin, "mke2fs" | "wipefs" | "fdisk" | "parted" | "sfdisk" | "shred")
+    {
+        acc.needs_fs_write = true;
+        acc.add_risk(
+            ShellRisk::DestructiveCommand {
+                pattern: bin.to_owned(),
+            },
+            format!("detected destructive disk/filesystem utility `{bin}`"),
+        );
+        return;
+    }
+
+    // 3. Raw block-device writes via `dd of=/dev/...`
+    if bin == "dd" {
+        acc.needs_fs_write = true;
+        if args
+            .iter()
+            .any(|a| a.starts_with("of=/dev/") || a == "of=/")
+        {
+            acc.add_risk(
+                ShellRisk::DestructiveCommand {
+                    pattern: "dd of=/dev/".to_owned(),
+                },
+                "detected destructive raw device write (`dd of=/dev/...`)",
+            );
+        }
+        return;
+    }
+
+    // 4. Recursive `chmod` / `chown` targeting root `/`.
+    if matches!(bin, "chmod" | "chown") {
+        let recursive = args.iter().any(|a| {
+            a == "-R"
+                || a == "--recursive"
+                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('R'))
+        });
+        let targets_root = args.iter().any(|a| a == "/" || a == "/*");
+        if recursive && targets_root {
+            acc.needs_fs_write = true;
+            acc.add_risk(
+                ShellRisk::DestructiveCommand {
+                    pattern: format!("{bin} -R /"),
+                },
+                format!("detected destructive recursive `{bin}` on root filesystem"),
+            );
+        }
+    }
+}
