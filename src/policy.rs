@@ -266,7 +266,7 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
     if scan.has_command_substitution {
         acc.add_risk(
             ShellRisk::CommandSubstitution,
-            "detected shell command substitution (`...` or $(...))",
+            "detected shell command substitution (`...`, $(...), or <(...))",
         );
     }
     if scan.has_output_redirection {
@@ -283,20 +283,26 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
         );
     }
 
+    for payload in &scan.nested_payloads {
+        if !payload.trim().is_empty() {
+            analyze_recursive(payload, depth + 1, acc);
+        }
+    }
+
     for pipeline in &scan.pipelines {
         // Analyze each pipeline stage independently.
         for stage in pipeline {
-            let tokens = tokenize_command(stage);
-            if !tokens.is_empty() {
-                analyze_simple_command(&tokens, depth, acc);
+            let tokenized = tokenize_command(stage);
+            if !tokenized.tokens.is_empty() {
+                analyze_simple_command(stage, &tokenized, depth, acc);
             }
         }
 
         // Detect pipe-to-shell / pipe-to-interpreter across multi-stage pipelines.
         if pipeline.len() >= 2 {
             for downstream in &pipeline[1..] {
-                let tokens = tokenize_command(downstream);
-                if let Some(target) = unwrap_pipe_shell_target(&tokens) {
+                let tokenized = tokenize_command(downstream);
+                if let Some(target) = unwrap_pipe_shell_target(&tokenized.tokens) {
                     acc.add_risk(
                         ShellRisk::PipeToShell {
                             target: target.clone(),
@@ -311,24 +317,34 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
 
 struct ShellScan {
     pipelines: Vec<Vec<String>>,
+    nested_payloads: Vec<String>,
     has_command_substitution: bool,
     has_output_redirection: bool,
     has_backgrounding: bool,
 }
 
-/// Quote-aware scan splitting a command line into list clauses (`;`, `&&`, `||`, `\n`)
-/// and pipelines (`|`), while recording command substitutions, output redirections,
-/// and background operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanFrame {
+    SingleQuote,
+    DoubleQuote,
+    CmdSubst { start_idx: usize, paren_depth: usize },
+    ArithSubst { paren_depth: usize },
+    Backtick { start_idx: usize },
+}
+
+/// Stack-based quote- and substitution-aware scan splitting a command line into list clauses
+/// (`;`, `&&`, `||`, `\n`) and pipelines (`|`, `|&`), tracking nested `$(...)` quote stacks,
+/// and extracting `$(...)`, `` `...` ``, `<(...)`/`>(...)`, and `<<<` payloads for recursive analysis.
 fn scan_shell_structure(cmd: &str) -> ShellScan {
     let chars: Vec<char> = cmd.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
+    let mut stack: Vec<ScanFrame> = Vec::new();
 
     let mut pipelines: Vec<Vec<String>> = Vec::new();
     let mut current_pipeline: Vec<String> = Vec::new();
     let mut current_stage = String::new();
+    let mut nested_payloads: Vec<String> = Vec::new();
 
     let mut has_command_substitution = false;
     let mut has_output_redirection = false;
@@ -337,39 +353,232 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
     while i < len {
         let ch = chars[i];
 
-        if in_single {
-            current_stage.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if in_double {
-            if ch == '\\' && i + 1 < len {
+        match stack.last().copied() {
+            Some(ScanFrame::SingleQuote) => {
                 current_stage.push(ch);
-                current_stage.push(chars[i + 1]);
-                i += 2;
+                if ch == '\'' {
+                    stack.pop();
+                }
+                i += 1;
                 continue;
             }
-            if ch == '"' {
-                in_double = false;
+            Some(ScanFrame::DoubleQuote) => {
+                if ch == '\\' && i + 1 < len {
+                    current_stage.push(ch);
+                    current_stage.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    stack.pop();
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '`' {
+                    has_command_substitution = true;
+                    stack.push(ScanFrame::Backtick { start_idx: i + 1 });
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+                    if i + 2 < len && chars[i + 2] == '(' {
+                        stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
+                        current_stage.push_str("$((");
+                        i += 3;
+                    } else {
+                        has_command_substitution = true;
+                        stack.push(ScanFrame::CmdSubst {
+                            start_idx: i + 2,
+                            paren_depth: 0,
+                        });
+                        current_stage.push_str("$(");
+                        i += 2;
+                    }
+                    continue;
+                }
                 current_stage.push(ch);
                 i += 1;
                 continue;
             }
-            if ch == '`' {
-                has_command_substitution = true;
-            } else if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
-                has_command_substitution = true;
+            Some(ScanFrame::Backtick { start_idx }) => {
+                if ch == '\\' && i + 1 < len {
+                    current_stage.push(ch);
+                    current_stage.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '`' {
+                    let payload: String = chars[start_idx..i].iter().collect();
+                    nested_payloads.push(payload);
+                    stack.pop();
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                current_stage.push(ch);
+                i += 1;
+                continue;
             }
-            current_stage.push(ch);
-            i += 1;
-            continue;
+            Some(ScanFrame::ArithSubst { paren_depth }) => {
+                if ch == '\\' && i + 1 < len {
+                    current_stage.push(ch);
+                    current_stage.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    stack.push(ScanFrame::SingleQuote);
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    stack.push(ScanFrame::DoubleQuote);
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '`' {
+                    has_command_substitution = true;
+                    stack.push(ScanFrame::Backtick { start_idx: i + 1 });
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+                    if i + 2 < len && chars[i + 2] == '(' {
+                        stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
+                        current_stage.push_str("$((");
+                        i += 3;
+                    } else {
+                        has_command_substitution = true;
+                        stack.push(ScanFrame::CmdSubst {
+                            start_idx: i + 2,
+                            paren_depth: 0,
+                        });
+                        current_stage.push_str("$(");
+                        i += 2;
+                    }
+                    continue;
+                }
+                if ch == '(' {
+                    if let Some(ScanFrame::ArithSubst { paren_depth: d }) = stack.last_mut() {
+                        *d += 1;
+                    }
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == ')' {
+                    if paren_depth > 0 {
+                        if let Some(ScanFrame::ArithSubst { paren_depth: d }) = stack.last_mut() {
+                            *d -= 1;
+                        }
+                        current_stage.push(ch);
+                        i += 1;
+                    } else if i + 1 < len && chars[i + 1] == ')' {
+                        stack.pop();
+                        current_stage.push_str("))");
+                        i += 2;
+                    } else {
+                        stack.pop();
+                        current_stage.push(ch);
+                        i += 1;
+                    }
+                    continue;
+                }
+                current_stage.push(ch);
+                i += 1;
+                continue;
+            }
+            Some(ScanFrame::CmdSubst {
+                start_idx,
+                paren_depth,
+            }) => {
+                if ch == '\\' && i + 1 < len {
+                    current_stage.push(ch);
+                    current_stage.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    stack.push(ScanFrame::SingleQuote);
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    stack.push(ScanFrame::DoubleQuote);
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '`' {
+                    has_command_substitution = true;
+                    stack.push(ScanFrame::Backtick { start_idx: i + 1 });
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+                    if i + 2 < len && chars[i + 2] == '(' {
+                        stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
+                        current_stage.push_str("$((");
+                        i += 3;
+                    } else {
+                        has_command_substitution = true;
+                        stack.push(ScanFrame::CmdSubst {
+                            start_idx: i + 2,
+                            paren_depth: 0,
+                        });
+                        current_stage.push_str("$(");
+                        i += 2;
+                    }
+                    continue;
+                }
+                if matches!(ch, '<' | '>') && i + 1 < len && chars[i + 1] == '(' {
+                    has_command_substitution = true;
+                    stack.push(ScanFrame::CmdSubst {
+                        start_idx: i + 2,
+                        paren_depth: 0,
+                    });
+                    current_stage.push(ch);
+                    current_stage.push('(');
+                    i += 2;
+                    continue;
+                }
+                if ch == '(' {
+                    if let Some(ScanFrame::CmdSubst { paren_depth: d, .. }) = stack.last_mut() {
+                        *d += 1;
+                    }
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if ch == ')' {
+                    if paren_depth > 0 {
+                        if let Some(ScanFrame::CmdSubst { paren_depth: d, .. }) = stack.last_mut() {
+                            *d -= 1;
+                        }
+                    } else {
+                        let payload: String = chars[start_idx..i].iter().collect();
+                        nested_payloads.push(payload);
+                        stack.pop();
+                    }
+                    current_stage.push(ch);
+                    i += 1;
+                    continue;
+                }
+                current_stage.push(ch);
+                i += 1;
+                continue;
+            }
+            None => {}
         }
 
-        // Unquoted context.
+        // Top-level unquoted context (`stack.is_empty()`).
         if ch == '\\' && i + 1 < len {
             current_stage.push(ch);
             current_stage.push(chars[i + 1]);
@@ -378,14 +587,14 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
         }
 
         if ch == '\'' {
-            in_single = true;
+            stack.push(ScanFrame::SingleQuote);
             current_stage.push(ch);
             i += 1;
             continue;
         }
 
         if ch == '"' {
-            in_double = true;
+            stack.push(ScanFrame::DoubleQuote);
             current_stage.push(ch);
             i += 1;
             continue;
@@ -401,15 +610,52 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
 
         if ch == '`' {
             has_command_substitution = true;
+            stack.push(ScanFrame::Backtick { start_idx: i + 1 });
             current_stage.push(ch);
             i += 1;
             continue;
         }
 
         if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
+            if i + 2 < len && chars[i + 2] == '(' {
+                stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
+                current_stage.push_str("$((");
+                i += 3;
+            } else {
+                has_command_substitution = true;
+                stack.push(ScanFrame::CmdSubst {
+                    start_idx: i + 2,
+                    paren_depth: 0,
+                });
+                current_stage.push_str("$(");
+                i += 2;
+            }
+            continue;
+        }
+
+        // Process substitution: `<(...)` or `>(...)`
+        if matches!(ch, '<' | '>') && i + 1 < len && chars[i + 1] == '(' {
             has_command_substitution = true;
+            stack.push(ScanFrame::CmdSubst {
+                start_idx: i + 2,
+                paren_depth: 0,
+            });
             current_stage.push(ch);
-            i += 1;
+            current_stage.push('(');
+            i += 2;
+            continue;
+        }
+
+        // Here-string `<<<`: capture its payload for recursive classification!
+        if ch == '<' && i + 2 < len && chars[i + 1] == '<' && chars[i + 2] == '<' {
+            current_stage.push_str("<<<");
+            i += 3;
+            let (raw_slice, payload, next_i) = extract_herestring_word(&chars, i);
+            current_stage.push_str(&raw_slice);
+            if !payload.trim().is_empty() {
+                nested_payloads.push(payload);
+            }
+            i = next_i;
             continue;
         }
 
@@ -427,7 +673,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
             continue;
         }
 
-        // Pipe (`|`) vs logical OR (`||`).
+        // Pipe (`|` or `|&`) vs logical OR (`||`).
         if ch == '|' {
             if i + 1 < len && chars[i + 1] == '|' {
                 push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
@@ -439,7 +685,11 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 current_pipeline.push(trimmed);
             }
             current_stage.clear();
-            i += 1;
+            i += if i + 1 < len && chars[i + 1] == '&' {
+                2
+            } else {
+                1
+            };
             continue;
         }
 
@@ -477,14 +727,99 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
         i += 1;
     }
 
+    // Extract any unclosed substitutions so malformed payloads are still analyzed fail-closed.
+    for frame in stack {
+        match frame {
+            ScanFrame::CmdSubst { start_idx, .. } | ScanFrame::Backtick { start_idx }
+                if start_idx < len =>
+            {
+                nested_payloads.push(chars[start_idx..len].iter().collect());
+            }
+            _ => {}
+        }
+    }
+
     push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
 
     ShellScan {
         pipelines,
+        nested_payloads,
         has_command_substitution,
         has_output_redirection,
         has_backgrounding,
     }
+}
+
+/// Extract a single here-string word following `<<<`, returning `(raw_chars, unquoted_payload, next_idx)`.
+fn extract_herestring_word(chars: &[char], start: usize) -> (String, String, usize) {
+    let len = chars.len();
+    let mut i = start;
+    let mut raw = String::new();
+    let mut payload = String::new();
+
+    while i < len && matches!(chars[i], ' ' | '\t') {
+        raw.push(chars[i]);
+        i += 1;
+    }
+
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < len {
+        let ch = chars[i];
+        if in_single {
+            raw.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                payload.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < len {
+                raw.push(ch);
+                raw.push(chars[i + 1]);
+                payload.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            raw.push(ch);
+            if ch == '"' {
+                in_double = false;
+            } else {
+                payload.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < len {
+            raw.push(ch);
+            raw.push(chars[i + 1]);
+            payload.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            raw.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            raw.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '>' | '<' | ')') {
+            break;
+        }
+        raw.push(ch);
+        payload.push(ch);
+        i += 1;
+    }
+    (raw, payload, i)
 }
 
 fn push_stage_and_pipeline(
@@ -502,16 +837,160 @@ fn push_stage_and_pipeline(
     }
 }
 
-/// Tokenize a single shell command stage into unquoted arguments, skipping redirection
-/// operators and their immediate target tokens so command/arg inspection stays accurate.
-fn tokenize_command(stage: &str) -> Vec<String> {
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    has_var_expansion: bool,
+    has_unquoted_ifs: bool,
+}
+
+struct TokenizedStage {
+    tokens: Vec<ShellToken>,
+    has_herestring: bool,
+}
+
+fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
+    let len = chars.len();
+    if idx >= len || chars[idx] != '$' {
+        return false;
+    }
+    // `$IFS` (not followed by alphanumeric or `_`)
+    if idx + 3 < len
+        && chars[idx + 1] == 'I'
+        && chars[idx + 2] == 'F'
+        && chars[idx + 3] == 'S'
+        && (idx + 4 >= len || !(chars[idx + 4].is_ascii_alphanumeric() || chars[idx + 4] == '_'))
+    {
+        return true;
+    }
+    // `${IFS}` or `${IFS:...}` / `${IFS-...}`
+    if idx + 4 < len
+        && chars[idx + 1] == '{'
+        && chars[idx + 2] == 'I'
+        && chars[idx + 3] == 'F'
+        && chars[idx + 4] == 'S'
+        && (idx + 5 < len && !chars[idx + 5].is_ascii_alphanumeric() && chars[idx + 5] != '_')
+    {
+        return true;
+    }
+    false
+}
+
+fn starts_var_expansion(chars: &[char], idx: usize) -> bool {
+    let len = chars.len();
+    if idx + 1 >= len || chars[idx] != '$' {
+        return false;
+    }
+    let next = chars[idx + 1];
+    next == '{'
+        || next == '('
+        || next.is_ascii_alphabetic()
+        || next == '_'
+        || next.is_ascii_digit()
+        || matches!(next, '@' | '*' | '?' | '#' | '!' | '-')
+}
+
+/// Replace unquoted `$IFS` / `${IFS}` with ASCII spaces so obfuscated commands like
+/// `rm${IFS}-rf${IFS}/` can be recursively re-classified as `rm -rf /`.
+fn expand_unquoted_ifs(stage: &str) -> String {
     let chars: Vec<char> = stage.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
-    let mut raw_tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
+    let mut out = String::with_capacity(stage.len());
     let mut in_single = false;
     let mut in_double = false;
+
+    while i < len {
+        let ch = chars[i];
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < len {
+                out.push(ch);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < len {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            in_single = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if starts_ifs_expansion(&chars, i) {
+            out.push(' ');
+            if i + 1 < len && chars[i + 1] == '{' {
+                i += 2;
+                while i < len && chars[i] != '}' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                i += 4; // `$IFS`
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Tokenize a single shell command stage into arguments with expansion metadata,
+/// splitting unquoted grouping parentheses `(`, `)` and skipping redirection operators
+/// and their immediate target tokens so command/arg inspection stays accurate.
+fn tokenize_command(stage: &str) -> TokenizedStage {
+    let chars: Vec<char> = stage.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut raw_tokens: Vec<ShellToken> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_var = false;
+    let mut cur_ifs = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut subst_paren_depth = 0usize;
+    let mut has_herestring = false;
+
+    let flush_cur =
+        |raw: &mut Vec<ShellToken>, text: &mut String, has_var: &mut bool, has_ifs: &mut bool| {
+            if !text.is_empty() {
+                raw.push(ShellToken {
+                    text: std::mem::take(text),
+                    has_var_expansion: *has_var,
+                    has_unquoted_ifs: *has_ifs,
+                });
+                *has_var = false;
+                *has_ifs = false;
+            }
+        };
 
     while i < len {
         let ch = chars[i];
@@ -533,6 +1012,9 @@ fn tokenize_command(stage: &str) -> Vec<String> {
             if ch == '"' {
                 in_double = false;
             } else {
+                if starts_var_expansion(&chars, i) {
+                    cur_var = true;
+                }
                 cur.push(ch);
             }
             i += 1;
@@ -554,20 +1036,65 @@ fn tokenize_command(stage: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if ch.is_whitespace() {
-            if !cur.is_empty() {
-                raw_tokens.push(std::mem::take(&mut cur));
+        if ch.is_whitespace() && subst_paren_depth == 0 {
+            flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
+            i += 1;
+            continue;
+        }
+
+        // Preserve `$(...)`, `<(...)`, `>(...)` as part of the current token rather than splitting parens.
+        if (ch == '$' || ch == '<' || ch == '>') && i + 1 < len && chars[i + 1] == '(' {
+            if ch == '$' {
+                cur_var = true;
+            }
+            subst_paren_depth += 1;
+            cur.push(ch);
+            cur.push('(');
+            i += 2;
+            continue;
+        }
+
+        // Split unquoted subshell grouping parentheses `(` and `)` into standalone tokens!
+        if ch == '(' {
+            if subst_paren_depth > 0 {
+                subst_paren_depth += 1;
+                cur.push(ch);
+            } else {
+                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
+                raw_tokens.push(ShellToken {
+                    text: "(".to_owned(),
+                    has_var_expansion: false,
+                    has_unquoted_ifs: false,
+                });
             }
             i += 1;
             continue;
         }
-        if matches!(ch, '>' | '<') {
+        if ch == ')' {
+            if subst_paren_depth > 0 {
+                subst_paren_depth -= 1;
+                cur.push(ch);
+            } else {
+                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
+                raw_tokens.push(ShellToken {
+                    text: ")".to_owned(),
+                    has_var_expansion: false,
+                    has_unquoted_ifs: false,
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        if matches!(ch, '>' | '<') && subst_paren_depth == 0 {
             if !cur.is_empty() && !cur.chars().all(|c| c.is_ascii_digit()) {
-                raw_tokens.push(std::mem::take(&mut cur));
+                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
             } else {
                 cur.clear();
+                cur_var = false;
+                cur_ifs = false;
             }
-            // Consume redirection operator token (`>`, `>>`, `2>&1`, etc.)
+            // Consume redirection operator token (`>`, `>>`, `<<<`, `2>&1`, etc.)
             let mut op = String::new();
             op.push(ch);
             i += 1;
@@ -575,27 +1102,41 @@ fn tokenize_command(stage: &str) -> Vec<String> {
                 op.push(chars[i]);
                 i += 1;
             }
-            raw_tokens.push(op);
+            if op == "<<<" {
+                has_herestring = true;
+            }
+            raw_tokens.push(ShellToken {
+                text: op,
+                has_var_expansion: false,
+                has_unquoted_ifs: false,
+            });
             continue;
+        }
+
+        if ch == '$' {
+            if starts_ifs_expansion(&chars, i) {
+                cur_ifs = true;
+                cur_var = true;
+            } else if starts_var_expansion(&chars, i) {
+                cur_var = true;
+            }
         }
 
         cur.push(ch);
         i += 1;
     }
 
-    if !cur.is_empty() {
-        raw_tokens.push(cur);
-    }
+    flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
 
     // Filter out redirection operators and their target filenames.
     let mut filtered = Vec::with_capacity(raw_tokens.len());
     let mut idx = 0usize;
     while idx < raw_tokens.len() {
         let tok = &raw_tokens[idx];
-        if tok.starts_with('>') || tok.starts_with('<') || tok.starts_with("&>") {
+        if tok.text.starts_with('>') || tok.text.starts_with('<') || tok.text.starts_with("&>") {
             // If redirection has no attached target (like `>` followed by `out.txt`), skip target too.
             if matches!(
-                tok.as_str(),
+                tok.text.as_str(),
                 ">" | ">>" | ">|" | "<" | "<<" | "<<<" | "&>" | "&>>"
             ) {
                 idx += 2;
@@ -607,7 +1148,38 @@ fn tokenize_command(stage: &str) -> Vec<String> {
         filtered.push(tok.clone());
         idx += 1;
     }
-    filtered
+
+    // Trim trailing standalone grouping delimiters `)` / `}` so `(rm -rf /)` exposes `/` cleanly.
+    while matches!(
+        filtered.last().map(|t| t.text.as_str()),
+        Some(")" | "}")
+    ) {
+        filtered.pop();
+    }
+
+    TokenizedStage {
+        tokens: filtered,
+        has_herestring,
+    }
+}
+
+fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "(" | ")"
+            | "{"
+            | "}"
+            | "!"
+            | "if"
+            | "then"
+            | "elif"
+            | "else"
+            | "do"
+            | "while"
+            | "until"
+            | "time"
+            | "coproc"
+    )
 }
 
 fn command_basename(token: &str) -> &str {
@@ -671,21 +1243,25 @@ fn is_pipe_interpreter(bin: &str) -> bool {
         )
 }
 
-/// Inspect a downstream pipeline stage (unwrapping `sudo`/`env`/`command`/`nice`) to
-/// check if stdin is being piped directly into a shell or script interpreter.
-fn unwrap_pipe_shell_target(tokens: &[String]) -> Option<String> {
+/// Inspect a downstream pipeline stage (unwrapping grouping tokens, shell keywords,
+/// `sudo`/`env`/`command`/`builtin`/`exec`/`nice`) to check if stdin is being piped
+/// directly into a shell or script interpreter.
+fn unwrap_pipe_shell_target(tokens: &[ShellToken]) -> Option<String> {
+    let text_tokens: Vec<String> = tokens.iter().map(|t| t.text.clone()).collect();
     let mut idx = 0usize;
-    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
-        idx += 1;
-    }
     let mut hops = 0usize;
-    while idx < tokens.len() && hops < 6 {
+    while idx < text_tokens.len() && hops < 16 {
         hops += 1;
-        let bin = command_basename(&tokens[idx]);
+        let tok = &text_tokens[idx];
+        if is_env_assignment(tok) || is_grouping_or_shell_prefix_keyword(tok) {
+            idx += 1;
+            continue;
+        }
+        let bin = command_basename(tok);
         if is_pipe_interpreter(bin) {
             return Some(bin.to_owned());
         }
-        if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+        if let Some(next_idx) = skip_launcher_prefix(bin, &text_tokens, idx) {
             idx = next_idx;
             continue;
         }
@@ -804,18 +1380,50 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
     }
 }
 
-fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAccumulator) {
-    let mut idx = 0usize;
-    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
-        idx += 1;
-    }
-    if idx >= tokens.len() {
-        return;
+fn analyze_simple_command(
+    raw_stage: &str,
+    tokenized: &TokenizedStage,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    let shell_tokens = &tokenized.tokens;
+
+    // Escalate unquoted `$IFS` / `${IFS}` obfuscation to at least High and re-classify
+    // after expanding `$IFS` into word separators so `rm${IFS}-rf${IFS}/` classifies as Critical!
+    if shell_tokens.iter().any(|t| t.has_unquoted_ifs) {
+        acc.add_risk(
+            ShellRisk::LauncherWrapper {
+                wrapper: "$IFS".to_owned(),
+            },
+            "detected unquoted `$IFS`/`${IFS}` word-splitting obfuscation",
+        );
+        let expanded = expand_unquoted_ifs(raw_stage);
+        if expanded != raw_stage {
+            analyze_recursive(&expanded, depth + 1, acc);
+        }
     }
 
+    let tokens: Vec<String> = shell_tokens.iter().map(|t| t.text.clone()).collect();
+    let mut idx = 0usize;
     let mut unwrap_hops = 0usize;
-    while idx < tokens.len() && unwrap_hops < 8 {
+    while idx < tokens.len() && unwrap_hops < 16 {
         unwrap_hops += 1;
+        if is_env_assignment(&tokens[idx]) || is_grouping_or_shell_prefix_keyword(&tokens[idx]) {
+            idx += 1;
+            continue;
+        }
+
+        // Dynamic variable expansion in command-head position (`$cmd ...`, `${CMD} ...`) -> escalate to High!
+        if shell_tokens[idx].has_var_expansion {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "dynamic-command".to_owned(),
+                },
+                "detected dynamic variable expansion in command-head position",
+            );
+            return;
+        }
+
         let bin = command_basename(&tokens[idx]);
         let args = &tokens[idx + 1..];
 
@@ -840,7 +1448,7 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
                 },
                 format!("detected privilege escalation wrapper `{bin}`"),
             );
-            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
                 idx = next_idx;
                 continue;
             }
@@ -855,7 +1463,7 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
                     || a.starts_with("--split-string=")
                     || (a.starts_with('-') && !a.starts_with("--") && a.contains('S'))
             });
-            let next_cmd = skip_launcher_prefix(bin, tokens, idx);
+            let next_cmd = skip_launcher_prefix(bin, &tokens, idx);
             if has_split_flag || next_cmd.is_some() {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
@@ -892,7 +1500,7 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
                 },
                 "detected process-replacing `exec` wrapper",
             );
-            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
                 idx = next_idx;
                 continue;
             }
@@ -908,16 +1516,34 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
             return;
         }
 
-        // Other transparent launchers (`timeout`, `nice`, `nohup`, `setsid`, `stdbuf`, `busybox`, `command`).
+        // Other transparent launchers (`timeout`, `nice`, `nohup`, `setsid`, `stdbuf`, `busybox`, `command`, `builtin`).
         if matches!(
             bin,
-            "timeout" | "gtimeout" | "nice" | "nohup" | "setsid" | "stdbuf" | "busybox" | "command"
+            "timeout"
+                | "gtimeout"
+                | "nice"
+                | "nohup"
+                | "setsid"
+                | "stdbuf"
+                | "busybox"
+                | "command"
+                | "builtin"
         ) {
-            if let Some(next_idx) = skip_launcher_prefix(bin, tokens, idx) {
+            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
                 idx = next_idx;
                 continue;
             }
             return;
+        }
+
+        // Feeding a here-string `<<<` into a shell or script interpreter executes inline code!
+        if tokenized.has_herestring && is_pipe_interpreter(bin) {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: format!("{bin} <<<"),
+                },
+                format!("detected here-string execution into interpreter `{bin} <<<`"),
+            );
         }
 
         // POSIX shells with `-c` / `--command`.
@@ -936,9 +1562,15 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
             return;
         }
 
-        // Python inline execution (`python -c`, `python3 -c`).
+        // Python inline execution (`python -c`, `python3 -W ignore -c`).
         if is_python_bin(bin) {
-            if has_short_or_long_exec_flag(args, &['c'], &[]) {
+            if has_short_or_long_exec_flag(
+                args,
+                &['c'],
+                &[],
+                &['W', 'X', 'Q'],
+                &["--check-hash-based-pycs"],
+            ) {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
                         wrapper: format!("{bin} -c"),
@@ -951,7 +1583,13 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
 
         // Perl inline execution (`perl -e`, `perl -E`).
         if bin == "perl" {
-            if has_short_or_long_exec_flag(args, &['e', 'E'], &[]) {
+            if has_short_or_long_exec_flag(
+                args,
+                &['e', 'E'],
+                &[],
+                &['I', 'M', 'm', 'x', 'C', 'd'],
+                &[],
+            ) {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
                         wrapper: "perl -e".to_owned(),
@@ -962,12 +1600,33 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
             return;
         }
 
-        // Node/Bun/Ruby/Lua/PHP inline execution (`node -e`, `node --eval`, etc.).
+        // Node/Bun/Ruby/Lua/PHP inline execution (`node -r fs -e`, `node --eval`, etc.).
         if matches!(bin, "node" | "nodejs" | "bun") {
             if has_short_or_long_exec_flag(
                 args,
                 &['e', 'p'],
                 &["--eval", "--print"],
+                &['r', 'C'],
+                &[
+                    "--require",
+                    "--import",
+                    "--loader",
+                    "--experimental-loader",
+                    "--conditions",
+                    "--env-file",
+                    "--env-file-if-exists",
+                    "--inspect",
+                    "--inspect-brk",
+                    "--max-old-space-size",
+                    "--openssl-config",
+                    "--redirect-warnings",
+                    "--title",
+                    "--v8-pool-size",
+                    "--watch-path",
+                    "--preload",
+                    "--cwd",
+                    "--config",
+                ],
             ) {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
@@ -979,7 +1638,13 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
             return;
         }
         if matches!(bin, "ruby" | "lua" | "luajit") {
-            if has_short_or_long_exec_flag(args, &['e'], &["--eval"]) {
+            if has_short_or_long_exec_flag(
+                args,
+                &['e'],
+                &["--eval"],
+                &['I', 'r', 'C', 'E', 'F', 'K', 'l'],
+                &["--encoding", "--external-encoding", "--internal-encoding"],
+            ) {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
                         wrapper: format!("{bin} -e"),
@@ -990,7 +1655,13 @@ fn analyze_simple_command(tokens: &[String], depth: usize, acc: &mut AnalysisAcc
             return;
         }
         if bin == "php" {
-            if has_short_or_long_exec_flag(args, &['r', 'R', 'B', 'E'], &[]) {
+            if has_short_or_long_exec_flag(
+                args,
+                &['r', 'R', 'B', 'E'],
+                &[],
+                &['c', 'd', 'z'],
+                &["--define", "--php-ini"],
+            ) {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
                         wrapper: "php -r".to_owned(),
@@ -1055,12 +1726,20 @@ fn find_shell_c_payload(args: &[String]) -> Option<Option<&str>> {
     None
 }
 
-fn has_short_or_long_exec_flag(args: &[String], short_flags: &[char], long_flags: &[&str]) -> bool {
-    for arg in args {
+fn has_short_or_long_exec_flag(
+    args: &[String],
+    short_flags: &[char],
+    long_flags: &[&str],
+    value_taking_short_flags: &[char],
+    value_taking_long_flags: &[&str],
+) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "--" {
             break;
         }
-        if !arg.starts_with('-') {
+        if !arg.starts_with('-') || arg == "-" {
             break;
         }
         if long_flags
@@ -1069,9 +1748,30 @@ fn has_short_or_long_exec_flag(args: &[String], short_flags: &[char], long_flags
         {
             return true;
         }
-        if !arg.starts_with("--") && arg[1..].chars().any(|c| short_flags.contains(&c)) {
-            return true;
+        if arg.starts_with("--") {
+            let takes_next = !arg.contains('=')
+                && value_taking_long_flags.iter().any(|vf| arg == vf);
+            i += if takes_next { 2 } else { 1 };
+            continue;
         }
+        // Short flag cluster (e.g. `-W`, `-Wignore`, `-r`, `-uc`)
+        let flag_chars: Vec<char> = arg[1..].chars().collect();
+        let mut consumes_next = false;
+        for (pos, &c) in flag_chars.iter().enumerate() {
+            if short_flags.contains(&c) {
+                return true;
+            }
+            if value_taking_short_flags.contains(&c) {
+                // If this value-taking flag is the last char in the token (e.g. `-W ignore`),
+                // the following argument belongs to this option rather than being a script file;
+                // otherwise the remainder of this token is its attached value (e.g. `-Wignore`).
+                if pos + 1 == flag_chars.len() {
+                    consumes_next = true;
+                }
+                break;
+            }
+        }
+        i += if consumes_next { 2 } else { 1 };
     }
     false
 }

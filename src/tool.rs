@@ -236,24 +236,55 @@ impl ShellTool {
                 base.display()
             )));
         }
+        let canon_base = std::fs::canonicalize(base).map_err(|e| {
+            SdkError::InvalidArgument(format!(
+                "failed canonicalizing workspace_dir `{}`: {e}",
+                base.display()
+            ))
+        })?;
         match working_subdir {
-            None => Ok(base.clone()),
+            None => Ok(canon_base),
             Some(raw) => {
                 let rel = RelativeResourcePath::parse(raw)?;
                 if rel.is_root() {
-                    return Ok(base.clone());
+                    return Ok(canon_base);
                 }
                 let mut candidate = base.clone();
                 for seg in rel.segments() {
                     candidate.push(seg);
                 }
-                if !candidate.is_dir() {
-                    return Err(SdkError::NotFound(format!(
+                let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+                    SdkError::NotFound(format!(
                         "working_subdir `{}` does not exist within workspace",
+                        rel.as_str()
+                    ))
+                })?;
+                let canon_candidate = std::fs::canonicalize(&candidate).map_err(|e| {
+                    if meta.file_type().is_symlink() {
+                        SdkError::CapabilityDenied(format!(
+                            "working_subdir `{}` is an unresolvable or escaping symlink: {e}",
+                            rel.as_str()
+                        ))
+                    } else {
+                        SdkError::NotFound(format!(
+                            "working_subdir `{}` does not exist within workspace: {e}",
+                            rel.as_str()
+                        ))
+                    }
+                })?;
+                if !canon_candidate.starts_with(&canon_base) {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "working_subdir `{}` escapes workspace_dir via symlink",
                         rel.as_str()
                     )));
                 }
-                Ok(candidate)
+                if !canon_candidate.is_dir() {
+                    return Err(SdkError::NotFound(format!(
+                        "working_subdir `{}` is not a directory within workspace",
+                        rel.as_str()
+                    )));
+                }
+                Ok(canon_candidate)
             }
         }
     }
