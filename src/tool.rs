@@ -12,7 +12,7 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -177,14 +177,6 @@ impl BoundedCapture {
         if take < chunk.len() {
             self.truncated = true;
         }
-    }
-}
-
-async fn wait_for_cancel(cancel: &mut CancelSignal) {
-    cancel.cancelled().await;
-    if !cancel.is_cancelled() {
-        // The sender was dropped without setting the cancel flag (e.g. `CancelSignal::never()`).
-        std::future::pending::<()>().await;
     }
 }
 
@@ -370,7 +362,7 @@ impl ShellTool {
                 }
                 RunDisposition::TimedOut
             }
-            _ = wait_for_cancel(&mut ctx.cancel) => {
+            _ = ctx.cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 if let Some(h) = stdout_task {
@@ -446,7 +438,7 @@ impl ShellTool {
                 }
                 RunDisposition::TimedOut
             }
-            _ = wait_for_cancel(&mut ctx.cancel) => {
+            _ = ctx.cancel.cancelled() => {
                 let _ = child.kill_tree().await;
                 if let Some(h) = stdout_task {
                     h.abort();
