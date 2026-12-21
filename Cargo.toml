@@ -3,8 +3,9 @@ name = "oms-tool-shell"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Shell execution tool with command risk analyzer and Protobuf stdio RPC server for OMS v2 (RFC-0001 Phase 2)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-shell"
+description = "Workspace shell command tool for OMS"
 
 [dependencies]
 async-trait = "0.1"
