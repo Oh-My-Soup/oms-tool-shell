@@ -159,6 +159,7 @@ fn analyze_words(
         // `[` is a program of its own.
         acc.has_case |= token == "case";
         let is_case_pattern = can_be_pattern && args.is_empty();
+        // The name can still be known, as in `/usr/b?n/sudo`.
         if shell_token.has_pattern && !matches!(token.as_str(), "[" | "[[") && !is_case_pattern {
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
@@ -166,7 +167,6 @@ fn analyze_words(
                 },
                 "detected a file name pattern in command-head position",
             );
-            return;
         }
 
         let program_name = system.program_name(token);

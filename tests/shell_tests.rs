@@ -1129,6 +1129,7 @@ fn analyzer_finds_a_command_wherever_the_shell_looks_for_one() {
         "r\\\nm -rf /",
         "$'\\x72\\155' -rf /",
         "$\"rm\" -rf /",
+        "/b?n/rm -rf /",
         // Redirections and assignments before the program.
         ">&2 rm -rf /",
         "&>log rm -rf /",
