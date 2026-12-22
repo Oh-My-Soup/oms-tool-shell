@@ -5,17 +5,21 @@
 //! - `#![forbid(unsafe_code)]`
 //! - Pre-spawn [`analyze_shell_command`] refuses non-POSIX control characters (`NUL`, `ESC`,
 //!   C0/C1 controls, Unicode bidi overrides) before any process is spawned.
+//! - Commands run in an OS sandbox by default ([`ShellSandbox`]). A call that needs the network or
+//!   the whole system must ask for it, and the matching capabilities are what the user approves.
 //! - Clean environment control (`env_clear` + explicit allowlist), bounded output capture
 //!   with explicit `truncated` and `output_incomplete` reporting, and termination of the shell's
-//!   process group on timeout/cancel.
+//!   process group on timeout/cancel. In the sandbox, all processes end with the call.
 
 #![forbid(unsafe_code)]
 
 pub mod policy;
+mod sandbox;
 pub mod tool;
 
 use std::sync::Arc;
 
+pub use oms_contracts::HOST_FILESYSTEM_HANDLE;
 use oms_contracts::{ContractSlot, TrustClass};
 use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
@@ -23,6 +27,7 @@ pub use policy::{
     POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, ShellRisk, WORKSPACE_ROOT_HANDLE,
     analyze_shell_command,
 };
+pub use sandbox::ShellSandbox;
 pub use tool::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, MAX_TIMEOUT_MS,
     SHELL_TOOL_ID, ShellExecutionMode, ShellTool, ShellToolConfig,

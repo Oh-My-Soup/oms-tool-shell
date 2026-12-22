@@ -8,14 +8,14 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
 use oms_sdk::{parse_connection_epoch, run_stdio_server};
-use oms_tool_shell::{ShellExecutionMode, ShellToolConfig, build_rpc_server};
+use oms_tool_shell::{ShellSandbox, ShellToolConfig, build_rpc_server};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
     workspace_dir: PathBuf,
     timeout_ms: Option<u64>,
     max_output_bytes: Option<usize>,
-    confined: bool,
+    sandbox: ShellSandbox,
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -27,7 +27,7 @@ where
     let mut workspace_dir: Option<PathBuf> = None;
     let mut timeout_ms: Option<u64> = None;
     let mut max_output_bytes: Option<usize> = None;
-    let mut confined = false;
+    let mut sandbox = ShellSandbox::default();
 
     while let Some(arg) = iter.next() {
         if arg == "--connection-epoch" {
@@ -70,8 +70,15 @@ where
                 val.parse::<usize>()
                     .map_err(|error| format!("invalid --max-output-bytes `{val}`: {error}"))?,
             );
+        } else if arg == "--sandbox" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --sandbox".to_owned())?;
+            sandbox = parse_sandbox(&val)?;
+        } else if let Some(val) = arg.strip_prefix("--sandbox=") {
+            sandbox = parse_sandbox(val)?;
         } else if arg == "--confined" {
-            confined = true;
+            sandbox = ShellSandbox::Workspace;
         } else {
             return Err(format!("unknown argument `{arg}`"));
         }
@@ -88,8 +95,15 @@ where
         workspace_dir,
         timeout_ms,
         max_output_bytes,
-        confined,
+        sandbox,
     })
+}
+
+fn parse_sandbox(value: &str) -> Result<ShellSandbox, String> {
+    [ShellSandbox::Workspace, ShellSandbox::Off]
+        .into_iter()
+        .find(|sandbox| sandbox.as_str() == value)
+        .ok_or_else(|| format!("invalid --sandbox `{value}`: use `workspace` or `off`"))
 }
 
 fn main() -> ExitCode {
@@ -101,15 +115,12 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut config = ShellToolConfig::new(opts.workspace_dir);
+    let mut config = ShellToolConfig::new(opts.workspace_dir).with_sandbox(opts.sandbox);
     if let Some(ms) = opts.timeout_ms {
         config = config.with_default_timeout_ms(ms);
     }
     if let Some(bytes) = opts.max_output_bytes {
         config = config.with_default_max_output_bytes(bytes);
-    }
-    if opts.confined {
-        config = config.with_execution_mode(ShellExecutionMode::OsConfined);
     }
 
     run_stdio_server(

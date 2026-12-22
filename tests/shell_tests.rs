@@ -10,18 +10,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use oms_confinement::probe_confinement_support;
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode, PublisherId,
     SchedulingClass, SessionId, SpeculationClass, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext, default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, RpcToolClient, SdkError,
+    Tool, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_shell::{
-    MODULE_ID, SHELL_TOOL_ID, ShellExecutionMode, ShellRisk, ShellTool, ShellToolConfig,
-    analyze_shell_command, module_manifest_toml,
+    MODULE_ID, SHELL_TOOL_ID, ShellExecutionMode, ShellRisk, ShellSandbox, ShellTool,
+    ShellToolConfig, analyze_shell_command, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -43,6 +44,17 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    }
+}
+
+/// The default configuration, or one without the sandbox if this kernel does not support it.
+fn shell_config(workspace: &Path) -> ShellToolConfig {
+    let config = ShellToolConfig::new(workspace);
+    if probe_confinement_support().is_ok() {
+        config
+    } else {
+        config.with_sandbox(ShellSandbox::Off)
     }
 }
 
@@ -356,6 +368,34 @@ fn analyzer_reports_a_command_it_cannot_fully_analyze_as_critical() {
 }
 
 #[test]
+fn analyzer_names_the_program_that_needs_the_network() {
+    for (command, expected) in [
+        ("curl https://example.com", Some("curl")),
+        (
+            "cd sub && env A=1 /usr/bin/wget -q example.com",
+            Some("wget"),
+        ),
+        ("echo $(ssh host id)", Some("ssh")),
+        ("rsync -a src/ host:dst/", Some("rsync")),
+        ("rsync -a src/ dst/", None),
+        ("curl --version", None),
+        ("command -v curl", None),
+        ("echo curl", None),
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(analysis.network_program.as_deref(), expected, "{command}");
+        assert_eq!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::NetworkConnect { .. })),
+            expected.is_some(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn analyzer_finishes_quickly_on_deep_nesting_and_long_launcher_chains() {
     let nested = format!("{}rm -rf /{}", "echo $(".repeat(200), ")".repeat(200));
     let unclosed = "echo $(".repeat(50_000);
@@ -436,7 +476,7 @@ fn manifest_parses_and_validates_and_descriptor_matches_contract() {
 #[tokio::test]
 async fn live_execution_normal_command_and_clean_env() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     let out = tool
         .execute(
@@ -482,7 +522,7 @@ async fn live_execution_normal_command_and_clean_env() {
 async fn live_execution_refuses_blocked_control_chars_before_spawn() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let marker = tmp.path().join("should_never_exist");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     let cmd_with_esc = format!("touch {} \x1b[31m", marker.display());
     let err = tool
@@ -511,7 +551,7 @@ async fn live_execution_refuses_blocked_control_chars_before_spawn() {
 #[tokio::test]
 async fn live_execution_enforces_timeout_and_kills_process() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     let start = Instant::now();
     let out = tool
@@ -541,13 +581,14 @@ async fn live_execution_enforces_timeout_and_kills_process() {
 #[tokio::test]
 async fn live_execution_cancels_and_terminates_in_flight_command() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let ctx = ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(25)),
         cancel: cancel_signal,
+        earlier_settled: EarlierSettled::default(),
     };
 
     tokio::spawn(async move {
@@ -577,7 +618,7 @@ async fn live_execution_cancels_and_terminates_in_flight_command() {
 #[tokio::test]
 async fn timeout_kills_background_descendants() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     let out = tool
         .execute(
@@ -601,7 +642,7 @@ async fn timeout_kills_background_descendants() {
 #[tokio::test]
 async fn cancellation_kills_background_descendants() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
     let pid_file = tmp.path().join("pid");
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
@@ -609,6 +650,7 @@ async fn cancellation_kills_background_descendants() {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(41)),
         cancel: cancel_signal,
+        earlier_settled: EarlierSettled::default(),
     };
     let (result, background) = tokio::join!(
         tool.execute(
@@ -632,7 +674,7 @@ async fn cancellation_kills_background_descendants() {
 #[tokio::test]
 async fn dropping_the_call_kills_background_descendants() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
     let pid_file = tmp.path().join("pid");
 
     // `select!` drops the unfinished call as soon as the pid is known.
@@ -651,9 +693,9 @@ async fn dropping_the_call_kills_background_descendants() {
 }
 
 #[tokio::test]
-async fn background_process_survives_normal_exit_and_marks_output_incomplete() {
+async fn background_process_without_sandbox_survives_normal_exit_and_marks_output_incomplete() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()).with_sandbox(ShellSandbox::Off));
 
     let out = tool
         .execute(
@@ -696,7 +738,7 @@ async fn background_process_survives_normal_exit_and_marks_output_incomplete() {
 #[tokio::test]
 async fn live_execution_enforces_bounded_output_truncation_cap() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(tmp.path()));
+    let tool = ShellTool::new(shell_config(tmp.path()));
 
     // Generate 2000 bytes of stdout while capping output at 64 bytes.
     let out = tool
@@ -723,6 +765,9 @@ async fn live_execution_enforces_bounded_output_truncation_cap() {
 
 #[tokio::test]
 async fn live_execution_os_confined_mode_runs_and_kills_on_timeout() {
+    if probe_confinement_support().is_err() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(
         ShellToolConfig::new(tmp.path()).with_execution_mode(ShellExecutionMode::OsConfined),
@@ -774,6 +819,8 @@ async fn rpc_tool_server_client_roundtrip_over_stdio_binary() {
         .arg("3")
         .arg("--workspace-dir")
         .arg(tmp.path())
+        .arg("--sandbox")
+        .arg(shell_config(tmp.path()).sandbox.as_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1000,7 +1047,7 @@ async fn h7_working_subdir_symlink_escape_rejected_fail_closed() {
     // Legitimate subdir inside workspace
     std::fs::create_dir_all(ws.join("legit_sub")).expect("create legit_sub");
 
-    let tool = ShellTool::new(ShellToolConfig::new(&ws));
+    let tool = ShellTool::new(shell_config(&ws));
 
     let err_escape = tool
         .execute(
@@ -1059,4 +1106,25 @@ async fn h7_working_subdir_symlink_escape_rejected_fail_closed() {
             .unwrap()
             .contains("legit_sub")
     );
+}
+
+#[test]
+fn only_commands_that_write_conflict_with_other_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    let writes = |command: &str| {
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert_eq!(
+            footprint.read_resources.len() + footprint.write_resources.len(),
+            1
+        );
+        !footprint.write_resources.is_empty()
+    };
+    for command in ["echo a > out.txt", "rm out.txt", "mv a b"] {
+        assert!(writes(command), "{command}");
+    }
+    for command in ["cat out.txt", "rg pattern src", "cargo test"] {
+        assert!(!writes(command), "{command}");
+    }
 }

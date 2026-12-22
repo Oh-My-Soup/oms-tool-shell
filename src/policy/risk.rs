@@ -68,6 +68,9 @@ pub struct ShellCommandAnalysis {
     pub requires_explicit_prompt: bool,
     pub derived_capabilities: Vec<CapabilitySpec>,
     pub reasons: Vec<String>,
+    /// First program found that needs the network, such as `curl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_program: Option<String>,
 }
 
 impl ShellCommandAnalysis {
@@ -93,6 +96,7 @@ pub(super) struct AnalysisAccumulator {
     pub(super) reasons: Vec<String>,
     pub(super) needs_fs_write: bool,
     pub(super) needs_network: bool,
+    pub(super) network_program: Option<String>,
     pub(super) blocked_control_chars: bool,
     /// Bytes scanned and copied so far, see [`MAX_ANALYSIS_BYTES`].
     used_bytes: usize,

@@ -126,6 +126,7 @@ pub fn analyze_shell_command(cmd: &str) -> ShellCommandAnalysis {
         requires_explicit_prompt,
         derived_capabilities,
         reasons: acc.reasons,
+        network_program: acc.network_program,
     }
 }
 
@@ -208,6 +209,21 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
     }
 }
 
+/// Whether the command connects to other hosts. `command -v curl` and `curl --version` do not, and
+/// neither does `rsync` between local paths.
+fn is_network_command(bin: &str, args: &[String]) -> bool {
+    match bin {
+        "curl" | "wget" | "fetch" | "nc" | "ncat" | "netcat" | "ssh" | "scp" | "sftp" => {
+            !args.is_empty()
+                && !matches!(args, [only] if matches!(only.as_str(), "--version" | "-V" | "--help" | "-h"))
+        }
+        "rsync" => args
+            .iter()
+            .any(|arg| !arg.starts_with('-') && arg.contains(':')),
+        _ => false,
+    }
+}
+
 fn analyze_simple_command(
     raw_stage: &str,
     tokenized: &TokenizedStage,
@@ -256,11 +272,9 @@ fn analyze_simple_command(
         let bin = command_basename(token);
 
         // Track network-capable commands.
-        if matches!(
-            bin,
-            "curl" | "wget" | "fetch" | "nc" | "ncat" | "netcat" | "ssh" | "scp" | "sftp" | "rsync"
-        ) {
+        if is_network_command(bin, args) {
             acc.needs_network = true;
+            acc.network_program.get_or_insert_with(|| bin.to_owned());
         }
 
         // Track filesystem-mutating commands.

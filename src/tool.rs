@@ -10,19 +10,23 @@ use std::{
 
 use async_trait::async_trait;
 use oms_confinement::{
-    CaptureEnd, CapturedOutput, ConfinementPolicy, StdioConfig, capture_output, spawn_clean_env,
+    CaptureEnd, CapturedOutput, StdioConfig, capture_output, spawn_clean_env,
     spawn_confined_with_stdio,
 };
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, ContractError,
+    FsConstraints, HOST_FILESYSTEM_HANDLE, MountMode, RelativeResourcePath, ResourceHandleId,
+    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext, sanitize_terminal_text};
 use serde::Deserialize;
 
-use crate::policy::{
-    POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE, analyze_shell_command,
+use crate::{
+    policy::{
+        POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE,
+        analyze_shell_command,
+    },
+    sandbox::{ShellSandbox, prepare_sandbox, sandbox_error, unsandboxed_env},
 };
 
 /// Canonical tool identifier advertised by [`ShellTool`].
@@ -40,18 +44,13 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Hard upper bound on combined stdout+stderr capture budget in bytes (512 KiB).
 pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
 
-/// Execution backend mode for [`ShellTool`].
+/// How the process of a command is started. [`ShellSandbox`] is the setting that chooses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellExecutionMode {
-    /// Clean-environment workspace-scoped process, started with `oms_confinement::spawn_clean_env`.
-    /// Allows executing standard workspace tools (e.g. `ls`, `cat`, `git`, `sleep`) inside `workspace_dir`.
-    /// The shell leads its own process group, which is killed on timeout, on cancellation and when
-    /// the call is dropped. After a normal exit, background processes keep running. A command that
-    /// prompts on `/dev/tty`, such as `sudo`, stops until the timeout.
-    #[default]
+    /// Without a sandbox, as with [`ShellSandbox::Off`].
     CleanEnvProcess,
-    /// Fail-closed Linux OS confinement via `oms_confinement::spawn_confined_with_stdio`
-    /// with process-group `kill_tree()` cleanup and read-write access strictly scoped to `workspace_dir`.
+    /// In a sandbox, as with [`ShellSandbox::Workspace`].
+    #[default]
     OsConfined,
 }
 
@@ -68,14 +67,17 @@ pub struct ShellToolConfig {
     pub default_max_output_bytes: usize,
     /// Explicit environment variable allowlist passed to spawned shell commands.
     pub allowed_env: Vec<(String, String)>,
-    /// Execution backend mode (`CleanEnvProcess` or `OsConfined`).
-    pub execution_mode: ShellExecutionMode,
-    /// Whether OS-confined mode allows network access (defaults to `false`).
+    /// Whether commands run in a sandbox (defaults to `ShellSandbox::Workspace`).
+    pub sandbox: ShellSandbox,
+    /// Whether every sandboxed command has network access without asking (defaults to `false`).
     pub allow_network: bool,
+    /// Whether calls are approved without asking the user (defaults to `false`). A call then
+    /// cannot leave the sandbox, because nobody would see that it asked to.
+    pub automatic_approval: bool,
 }
 
 impl ShellToolConfig {
-    /// Create a clean-environment [`ShellToolConfig`] anchored at `workspace_dir`.
+    /// Create a [`ShellToolConfig`] that runs sandboxed commands in `workspace_dir`.
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         let workspace_dir = workspace_dir.into();
         let home_str = workspace_dir.to_string_lossy().into_owned();
@@ -91,8 +93,9 @@ impl ShellToolConfig {
                 ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
                 ("TERM".to_owned(), "dumb".to_owned()),
             ],
-            execution_mode: ShellExecutionMode::CleanEnvProcess,
+            sandbox: ShellSandbox::default(),
             allow_network: false,
+            automatic_approval: false,
         }
     }
 
@@ -114,12 +117,37 @@ impl ShellToolConfig {
         self
     }
 
-    /// Configure the execution backend mode (`CleanEnvProcess` or `OsConfined`).
-    pub fn with_execution_mode(mut self, mode: ShellExecutionMode) -> Self {
-        self.execution_mode = mode;
+    /// Choose whether commands run in a sandbox.
+    pub fn with_sandbox(mut self, sandbox: ShellSandbox) -> Self {
+        self.sandbox = sandbox;
         self
     }
+
+    /// State whether calls are approved without asking the user.
+    pub fn with_automatic_approval(mut self, automatic: bool) -> Self {
+        self.automatic_approval = automatic;
+        self
+    }
+
+    /// Choose the sandbox by how the process is started. Same as [`Self::with_sandbox`].
+    pub fn with_execution_mode(self, mode: ShellExecutionMode) -> Self {
+        self.with_sandbox(match mode {
+            ShellExecutionMode::CleanEnvProcess => ShellSandbox::Off,
+            ShellExecutionMode::OsConfined => ShellSandbox::Workspace,
+        })
+    }
 }
+
+const SANDBOXED_DESCRIPTION: &str = "Execute a POSIX shell command in the workspace directory. Commands run in a sandbox: they can read and write the workspace and the temporary directory in TMPDIR, and run system programs and installed toolchains. They have no network and cannot see other files of the user, such as SSH keys. Shared memory in /dev/shm is not available, so Python multiprocessing locks, queues and process pools fail. All processes end with the call, including background jobs. Set `network` for a command that needs the network.";
+
+/// Added to [`SANDBOXED_DESCRIPTION`] if the user is asked about each call.
+const UNSANDBOXED_CALLS_DESCRIPTION: &str = " Set `unsandboxed` for a command that needs more, for example to download dependencies to ~/.cargo or to push with an SSH key.";
+
+/// Added to [`SANDBOXED_DESCRIPTION`] if calls are approved automatically.
+const SANDBOX_ONLY_DESCRIPTION: &str =
+    " Calls are approved automatically, so `unsandboxed` is refused.";
+
+const UNSANDBOXED_DESCRIPTION: &str = "Execute a POSIX shell command in the workspace directory. The sandbox is off: commands run with all rights of the user, including the network and all files. Background processes keep running after the command exits.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +159,115 @@ struct ShellInput {
     max_output_bytes: Option<usize>,
     #[serde(default)]
     working_subdir: Option<String>,
+    #[serde(default)]
+    network: bool,
+    #[serde(default)]
+    unsandboxed: bool,
+}
+
+impl ShellInput {
+    fn parse(arguments: &serde_json::Value) -> Result<Self, SdkError> {
+        Self::deserialize(arguments).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid shell tool arguments: {error}"))
+        })
+    }
+}
+
+/// What the command of one call may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallAuthority {
+    Sandboxed { network: bool },
+    Unsandboxed,
+}
+
+impl CallAuthority {
+    const fn has_network(self) -> bool {
+        match self {
+            Self::Sandboxed { network } => network,
+            Self::Unsandboxed => true,
+        }
+    }
+
+    const fn sandbox(self) -> ShellSandbox {
+        match self {
+            Self::Sandboxed { .. } => ShellSandbox::Workspace,
+            Self::Unsandboxed => ShellSandbox::Off,
+        }
+    }
+
+    const fn files_handle(self) -> &'static str {
+        match self {
+            Self::Sandboxed { .. } => WORKSPACE_ROOT_HANDLE,
+            Self::Unsandboxed => HOST_FILESYSTEM_HANDLE,
+        }
+    }
+
+    fn capabilities(self) -> Result<Vec<CapabilitySpec>, ContractError> {
+        let files = ResourceHandleId::new(self.files_handle())?;
+        Ok(vec![
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE)?],
+                allow_network: self.has_network(),
+            },
+            CapabilitySpec::FsRead {
+                root_handle: files.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: files,
+                subpath: None,
+                max_write_bytes: None,
+            },
+        ])
+    }
+
+    /// Refuse a call that asks for more than the runtime granted. An empty list comes from a
+    /// caller that does not check capabilities, because the runtime always grants the workspace.
+    fn check_granted(self, granted: &[CapabilitySpec]) -> Result<(), SdkError> {
+        if granted.is_empty() {
+            return Ok(());
+        }
+        let network_granted = granted.iter().any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::ProcessSpawn {
+                    allow_network: true,
+                    ..
+                }
+            )
+        });
+        let files_granted = granted.iter().any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::FsWrite { root_handle, .. }
+                    if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+            )
+        });
+        if self.has_network() && !network_granted {
+            return Err(SdkError::CapabilityDenied(
+                "network access was not granted for this shell command".to_owned(),
+            ));
+        }
+        if self == Self::Unsandboxed && !files_granted {
+            return Err(SdkError::CapabilityDenied(
+                "running without the sandbox was not granted for this shell command".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// When the capture of a command stops.
+#[derive(Debug, Clone, Copy)]
+struct CaptureLimits {
+    timeout: Duration,
+    max_output_bytes: usize,
 }
 
 /// Slot 3 POSIX shell execution tool (`oms_sdk::Tool`).
@@ -148,6 +285,53 @@ impl ShellTool {
     /// Borrow the tool's configuration.
     pub fn config(&self) -> &ShellToolConfig {
         &self.config
+    }
+
+    fn default_authority(&self) -> CallAuthority {
+        match self.config.sandbox {
+            ShellSandbox::Workspace => CallAuthority::Sandboxed {
+                network: self.config.allow_network,
+            },
+            ShellSandbox::Off => CallAuthority::Unsandboxed,
+        }
+    }
+
+    /// Analyze the command and decide what it may do. Refuses commands that cannot succeed or must
+    /// not run, before the user is asked and before any process starts.
+    fn check_command(
+        &self,
+        input: &ShellInput,
+    ) -> Result<(ShellCommandAnalysis, CallAuthority), SdkError> {
+        if input.command.trim().is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "shell command must not be empty".into(),
+            ));
+        }
+        let analysis = analyze_shell_command(&input.command);
+        if analysis.is_blocked() {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused shell command before spawn due to blocked control characters: {}",
+                analysis.reasons.join("; ")
+            )));
+        }
+
+        if input.unsandboxed
+            && self.config.automatic_approval
+            && self.config.sandbox == ShellSandbox::Workspace
+        {
+            return Err(SdkError::CapabilityDenied(
+                "calls are approved automatically, so this command cannot leave the sandbox. Only the user can change that, with `shell_sandbox = \"off\"` in the user config.toml."
+                    .to_owned(),
+            ));
+        }
+        let authority = match self.default_authority() {
+            CallAuthority::Sandboxed { .. } if input.unsandboxed => CallAuthority::Unsandboxed,
+            CallAuthority::Sandboxed { network } => CallAuthority::Sandboxed {
+                network: network || input.network,
+            },
+            CallAuthority::Unsandboxed => CallAuthority::Unsandboxed,
+        };
+        Ok((analysis, authority))
     }
 
     fn resolve_cwd(&self, working_subdir: Option<&str>) -> Result<PathBuf, SdkError> {
@@ -213,80 +397,48 @@ impl ShellTool {
 
     async fn run_process(
         &self,
-        command: &str,
+        input: &ShellInput,
+        authority: CallAuthority,
         cwd: &Path,
-        timeout: Duration,
-        max_output_bytes: usize,
+        limits: CaptureLimits,
         invocation: &ToolInvocation,
         ctx: &mut ToolExecutionContext,
     ) -> Result<ProcessOutcome, SdkError> {
-        match self.config.execution_mode {
-            ShellExecutionMode::CleanEnvProcess => {
-                self.run_clean_env(command, cwd, timeout, max_output_bytes, ctx)
-                    .await
+        let CaptureLimits {
+            timeout,
+            max_output_bytes,
+        } = limits;
+        let args = ["-c", input.command.as_str()];
+        let streams = StdioConfig::NullStdinPipedOutputs;
+        let cancelled = ctx.cancel.cancelled();
+        let captured = match authority {
+            CallAuthority::Sandboxed { network } => {
+                let domain = format!(
+                    "oms-tool-shell:session-{}:branch-{}",
+                    invocation.session_id.as_u64(),
+                    invocation.branch_id.as_u64()
+                );
+                // Keeps the private directory until the command and its processes have ended.
+                let sandbox = prepare_sandbox(&self.config, cwd, domain, network).await?;
+                let child = spawn_confined_with_stdio(&sandbox.policy, args, streams)
+                    .map_err(|error| sandbox_error(&error))?;
+                capture_output(child, timeout, max_output_bytes, cancelled).await
             }
-            ShellExecutionMode::OsConfined => {
-                self.run_os_confined(command, cwd, timeout, max_output_bytes, invocation, ctx)
-                    .await
+            CallAuthority::Unsandboxed => {
+                let child = spawn_clean_env(
+                    &self.config.shell_program,
+                    args,
+                    Some(cwd),
+                    &unsandboxed_env(&self.config),
+                    streams,
+                )
+                .map_err(|error| {
+                    SdkError::Internal(format!("failed to spawn shell command: {error}"))
+                })?;
+                capture_output(child, timeout, max_output_bytes, cancelled).await
             }
         }
-    }
-
-    async fn run_clean_env(
-        &self,
-        command: &str,
-        cwd: &Path,
-        timeout: Duration,
-        max_output_bytes: usize,
-        ctx: &mut ToolExecutionContext,
-    ) -> Result<ProcessOutcome, SdkError> {
-        let child = spawn_clean_env(
-            &self.config.shell_program,
-            ["-c", command],
-            Some(cwd),
-            &self.config.allowed_env,
-            StdioConfig::NullStdinPipedOutputs,
-        )
-        .map_err(|error| SdkError::Internal(format!("failed to spawn shell command: {error}")))?;
-        let captured = capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled())
-            .await
-            .map_err(|error| {
-                SdkError::Internal(format!("failed waiting on shell child: {error}"))
-            })?;
-        Ok(finalize_outcome(&captured))
-    }
-
-    async fn run_os_confined(
-        &self,
-        command: &str,
-        cwd: &Path,
-        timeout: Duration,
-        max_output_bytes: usize,
-        invocation: &ToolInvocation,
-        ctx: &mut ToolExecutionContext,
-    ) -> Result<ProcessOutcome, SdkError> {
-        let domain = format!(
-            "oms-tool-shell:session-{}:branch-{}",
-            invocation.session_id.as_u64(),
-            invocation.branch_id.as_u64()
-        );
-        let policy = ConfinementPolicy::new(&self.config.shell_program, domain)
-            .with_read_write_path(&self.config.workspace_dir)
-            .with_working_dir(cwd)
-            .with_allowed_env(self.config.allowed_env.clone())
-            .with_allow_network(self.config.allow_network)
-            .with_allow_subprocess(true);
-
-        let child =
-            spawn_confined_with_stdio(&policy, ["-c", command], StdioConfig::NullStdinPipedOutputs)
-                .map_err(|error| {
-                    SdkError::CapabilityDenied(format!("confinement spawn failed: {error}"))
-                })?;
-        let captured = capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled())
-            .await
-            .map_err(|error| {
-                SdkError::Internal(format!("failed waiting on confined shell: {error}"))
-            })?;
+        .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
         Ok(finalize_outcome(&captured))
     }
 }
@@ -308,6 +460,63 @@ struct ProcessOutcome {
     output_incomplete: bool,
 }
 
+/// Remove terminal control sequences from program output. A carriage return that redraws a line,
+/// as in a progress display, becomes a line break so that the texts stay apart.
+fn plain_text(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    if text.contains('\r') {
+        sanitize_terminal_text(&text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        sanitize_terminal_text(&text)
+    }
+}
+
+/// Texts in the output of a failed command that can come from the limits of the sandbox.
+const SANDBOX_ERROR_TEXTS: &[&str] = &[
+    "Permission denied",
+    "permission denied",
+    "Operation not permitted",
+    "EACCES",
+    "EPERM",
+    "Could not resolve",
+    "Couldn't resolve",
+    "name resolution",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+];
+
+/// Explain the sandbox after a failure that it may have caused.
+fn sandbox_hint(
+    outcome: &ProcessOutcome,
+    analysis: &ShellCommandAnalysis,
+    authority: CallAuthority,
+    automatic_approval: bool,
+) -> Option<String> {
+    let CallAuthority::Sandboxed { network } = authority else {
+        return None;
+    };
+    let failed = outcome.exit_code != Some(0) && !outcome.timed_out;
+    let may_be_sandbox = (analysis.network_program.is_some() && !network)
+        || SANDBOX_ERROR_TEXTS
+            .iter()
+            .any(|text| outcome.stderr.contains(text) || outcome.stdout.contains(text));
+    if !failed || !may_be_sandbox {
+        return None;
+    }
+    let no_network = if network { "" } else { "it has no network, " };
+    let advice = match (network, automatic_approval) {
+        (false, false) => {
+            " If the command needs more, set \"network\": true or \"unsandboxed\": true."
+        }
+        (false, true) => " If the command needs the network, set \"network\": true.",
+        (true, false) => " If the command needs more, set \"unsandboxed\": true.",
+        (true, true) => "",
+    };
+    Some(format!(
+        "[the sandbox may have caused this error: {no_network}only the workspace and TMPDIR are writable, and other files of the user are hidden.{advice}]"
+    ))
+}
+
 fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
     let (exit_code, timed_out, cancelled, output_incomplete) = match captured.end {
         CaptureEnd::Exited {
@@ -321,8 +530,8 @@ fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
         exit_code,
         timed_out,
         cancelled,
-        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        stdout: plain_text(&captured.stdout),
+        stderr: plain_text(&captured.stderr),
         stdout_bytes: captured.stdout_seen_bytes,
         stderr_bytes: captured.stderr_seen_bytes,
         truncated: captured.truncated,
@@ -337,9 +546,11 @@ fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
 fn build_output(
     outcome: &ProcessOutcome,
     analysis: &ShellCommandAnalysis,
+    authority: CallAuthority,
     cwd: &Path,
     timeout_ms: u64,
     max_output_bytes: usize,
+    automatic_approval: bool,
 ) -> ToolOutput {
     let mut rendered = String::new();
     if !outcome.stdout.is_empty() {
@@ -375,7 +586,20 @@ fn build_output(
         if !rendered.is_empty() && !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        rendered.push_str("[output may be incomplete: a background process was still running]");
+        rendered.push_str(match authority {
+            CallAuthority::Sandboxed { .. } => {
+                "[output may be incomplete: a background process was still running and was stopped]"
+            }
+            CallAuthority::Unsandboxed => {
+                "[output may be incomplete: a background process was still running]"
+            }
+        });
+    }
+    if let Some(hint) = sandbox_hint(outcome, analysis, authority, automatic_approval) {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(&hint);
     }
 
     let details_json = serde_json::json!({
@@ -390,6 +614,8 @@ fn build_output(
         "max_output_bytes": max_output_bytes,
         "timeout_ms": timeout_ms,
         "cwd": cwd.to_string_lossy(),
+        "sandbox": authority.sandbox().as_str(),
+        "network": authority.has_network(),
         "approval_severity": analysis.severity,
         "requires_explicit_prompt": analysis.requires_explicit_prompt,
         "reasons": analysis.reasons,
@@ -408,21 +634,24 @@ impl Tool for ShellTool {
     fn descriptor(&self) -> ToolDescriptor {
         #[expect(
             clippy::expect_used,
-            reason = "the constant is a short, non-empty handle without NUL bytes"
+            reason = "the handles are short, non-empty constants without NUL bytes"
         )]
-        let shell_handle =
-            ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE).expect("static handle valid");
-        #[expect(
-            clippy::expect_used,
-            reason = "the constant is a short, non-empty handle without NUL bytes"
-        )]
-        let root_handle =
-            ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        let required_capabilities = self
+            .default_authority()
+            .capabilities()
+            .expect("static handles are valid");
 
         ToolDescriptor {
             tool_id: SHELL_TOOL_ID.to_owned(),
-            description: "Execute a POSIX shell command inside the configured workspace directory with command risk analysis, bounded output capture, and strict timeout termination."
-                .to_owned(),
+            description: match self.config.sandbox {
+                ShellSandbox::Workspace if self.config.automatic_approval => {
+                    [SANDBOXED_DESCRIPTION, SANDBOX_ONLY_DESCRIPTION].concat()
+                }
+                ShellSandbox::Workspace => {
+                    [SANDBOXED_DESCRIPTION, UNSANDBOXED_CALLS_DESCRIPTION].concat()
+                }
+                ShellSandbox::Off => UNSANDBOXED_DESCRIPTION.to_owned(),
+            },
             input_schema_json: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -447,6 +676,14 @@ impl Tool for ShellTool {
                     "working_subdir": {
                         "type": "string",
                         "description": "Optional relative subdirectory beneath the workspace root."
+                    },
+                    "network": {
+                        "type": "boolean",
+                        "description": "Set to true only if the command needs the network. It is part of what is approved. No effect if the sandbox is off."
+                    },
+                    "unsandboxed": {
+                        "type": "boolean",
+                        "description": "Set to true only if the command cannot work in the sandbox. It then runs with all rights of the user, who is asked to approve it. Refused if calls are approved automatically. No effect if the sandbox is off."
                     }
                 },
                 "required": ["command"]
@@ -456,28 +693,39 @@ impl Tool for ShellTool {
             approval_severity: ApprovalSeverity::High,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![shell_handle],
-                    allow_network: self.config.allow_network,
-                },
-                CapabilitySpec::FsRead {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: None,
-                        allow_list_dir: true,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-                CapabilitySpec::FsWrite {
-                    root_handle,
-                    subpath: None,
-                    max_write_bytes: Some(16 * 1024 * 1024),
-                },
-            ],
+            required_capabilities,
         }
+    }
+
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let (_, authority) = self.check_command(&ShellInput::parse(arguments)?)?;
+        Ok(authority.capabilities()?)
+    }
+
+    /// A command that is known to write files waits for earlier commands of the batch, and later
+    /// ones wait for it. All others run side by side, so that several builds or searches do not
+    /// queue up.
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        let input = ShellInput::parse(arguments).ok()?;
+        let workspace = vec![ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).ok()?];
+        let writes = analyze_shell_command(&input.command)
+            .derived_capabilities
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }));
+        Some(if writes {
+            ConflictFootprint {
+                write_resources: workspace,
+                ..ConflictFootprint::default()
+            }
+        } else {
+            ConflictFootprint {
+                read_resources: workspace,
+                ..ConflictFootprint::default()
+            }
+        })
     }
 
     async fn execute(
@@ -491,25 +739,11 @@ impl Tool for ShellTool {
             ));
         }
 
-        let input: ShellInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid shell tool arguments: {error}"))
-            })?;
-
-        if input.command.trim().is_empty() {
-            return Err(SdkError::InvalidArgument(
-                "shell command must not be empty".into(),
-            ));
-        }
+        let input = ShellInput::parse(&invocation.arguments_json)?;
 
         // 1. Analyze command risk BEFORE spawning any process!
-        let analysis = analyze_shell_command(&input.command);
-        if analysis.is_blocked() {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refused shell command before spawn due to blocked control characters: {}",
-                analysis.reasons.join("; ")
-            )));
-        }
+        let (analysis, authority) = self.check_command(&input)?;
+        authority.check_granted(&invocation.granted_capabilities)?;
 
         // 2. Validate bounded timeout, output cap, and optional relative subdir.
         let timeout_ms = match input.timeout_ms {
@@ -540,10 +774,13 @@ impl Tool for ShellTool {
 
         let outcome = self
             .run_process(
-                &input.command,
+                &input,
+                authority,
                 &cwd,
-                Duration::from_millis(timeout_ms),
-                max_output_bytes,
+                CaptureLimits {
+                    timeout: Duration::from_millis(timeout_ms),
+                    max_output_bytes,
+                },
                 &invocation,
                 &mut ctx,
             )
@@ -570,9 +807,11 @@ impl Tool for ShellTool {
         Ok(build_output(
             &outcome,
             &analysis,
+            authority,
             &cwd,
             timeout_ms,
             max_output_bytes,
+            self.config.automatic_approval,
         ))
     }
 }
