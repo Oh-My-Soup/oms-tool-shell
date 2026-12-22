@@ -1144,6 +1144,21 @@ fn analyzer_finds_a_command_wherever_the_shell_looks_for_one() {
         "coproc NAME { rm -rf /; }",
         "echo $((rm -rf /); ls)",
         "echo `echo \\`rm -rf /\\``",
+        "echo ${x:-<(rm -rf /)}",
+        "echo \"$(case x in x) rm -rf /;; esac)\"",
+        "echo \"$( (case x in y) time o esac;; x) rm -rf /;; esac))\"",
+        "echo $(function f { ca\\\nse x in x) rm -rf /;; esac; }; f)",
+        "cat <<EOF\n$('r\\\nm' -rf /)\nEOF",
+        "echo `echo $('r\\\nm' -rf /)`",
+        "coproc NAME if rm -rf /; then :; fi",
+        "x=(a b)c rm -rf /",
+        "x=(\na\n)c rm -rf /",
+        "x=()# rm -rf /",
+        "x=(a)2>file rm -rf /",
+        // Quotes do not protect a command where the shell calculates.
+        "[[ 'a[$(rm -rf /)]' -eq 1 ]]",
+        "let 'a[`rm -rf /`]=1'",
+        ">&'$(rm -rf /)'",
         "alias ll='rm -rf /'",
         "trap 'rm -rf /' EXIT",
         "GIT_PAGER='rm -rf /' git log",
@@ -1171,6 +1186,38 @@ fn analyzer_finds_a_command_wherever_the_shell_looks_for_one() {
             analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
             "{command}: {:?}",
             analysis.risks
+        );
+    }
+}
+
+/// In each command, some shell runs `rm -rf /` where another one sees text.
+#[test]
+fn a_command_that_shells_read_differently_is_critical() {
+    for command in [
+        "echo $(cat <<EOF)\n: '\nEOF\n'; rm -rf / # '",
+        "cat <<EOF \"$(echo x\n)\"; rm -rf /; : \"\nEOF\n)\"",
+        "echo \"$(cat <<EOF\nx\nEOF); rm -rf /; : $(\nEOF\n)\"",
+        "echo ${ echo }; rm -rf /; }",
+        "echo $((: # '\n); rm -rf /) # ')",
+        "echo $((1 + '$(rm -rf /)'))",
+        "((1 + '$(rm -rf /)'))",
+        "(( (1 + (2)) + '$(rm -rf /)' ))",
+        "(( 1 # )); rm -rf /",
+        "(( 1 <<EOF\n)); rm -rf /\nEOF",
+        "echo $['$(rm -rf /)']",
+        "echo ${x['$(rm -rf /)']}",
+        "echo ${x[}'$(rm -rf /)']}",
+        "echo \"${x:-$'\\''}\"; rm -rf / # '",
+        "echo $\\\n(rm -rf /)",
+        "cat <\\\n<EOF\n'\nEOF\nrm -rf / # '",
+        ">\\\n&1 rm -rf /",
+        "x=(a > '\nrm -rf /\n')",
+        "x=(a",
+    ] {
+        assert_eq!(
+            analyze_shell_command(command).severity,
+            ApprovalSeverity::Critical,
+            "{command}"
         );
     }
 }
@@ -1221,6 +1268,11 @@ fn analyzer_sees_programs_that_come_from_the_input_or_the_environment() {
         ("LD_PRELOAD=./x.so ls", ApprovalSeverity::High),
         ("git --config-env=core.pager=X log", ApprovalSeverity::High),
         ("/bin/r? x", ApprovalSeverity::High),
+        ("case x in x) /bin/r*;; esac", ApprovalSeverity::High),
+        (
+            "if (( $# > 1 )) && (( \"$x\" < 3 )); then echo 'a' # b\nfi",
+            ApprovalSeverity::High,
+        ),
         ("{rm,-rf,/}", ApprovalSeverity::High),
         ("awk 'BEGIN { system(\"id\") }'", ApprovalSeverity::High),
         ("echo x >&2file", ApprovalSeverity::Medium),
@@ -1240,7 +1292,9 @@ fn analyzer_leaves_everyday_commands_alone() {
         "echo \"it's\" 'a \"b\"' # don't",
         "cat <<EOF | grep x\nHe said \"hi\" and don't\nEOF",
         "((x = 1 << 2))\necho $((x + 1))",
-        "case $1 in\n  a|b) echo 1 ;;\n  *.txt) echo 2 ;;\n  *) echo 3 ;;\nesac",
+        "((x = 5, y = (x + 1) % 2)) # it's\n((x++))",
+        "case $1 in\n  a|b) echo 1 ;;\n  *.c|*.h) echo 2 ;;\n  *)\n    echo 3 ;;\nesac",
+        "files=(\n  a.txt # it's\n  'b c'\n)\necho \"${files[@]}\" \"${map['key']}\" ${x%[*}",
         "[ -f x ] && [[ $x == *.c ]] || ls *.c",
         "for f in *.c; do cc -c \"$f\"; done",
         "while read -r line; do echo \"$line\"; done < file",

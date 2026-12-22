@@ -18,8 +18,7 @@ const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
 
 const TOO_LONG: &str = "command is too long or too deeply nested to analyze fully";
 
-pub(super) const UNCLEAR_END: &str =
-    "command has a quote or here-document without a clear end, so it cannot be analyzed fully";
+pub(super) const UNCLEAR_END: &str = "command has a quote, substitution or here-document without a clear end, so it cannot be analyzed fully";
 
 /// Categorized risk signal discovered during shell command analysis.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -45,8 +44,8 @@ pub enum ShellRisk {
     DestructiveCommand { pattern: String },
     /// Forbidden non-POSIX control characters (NUL, raw ESC, C0/C1 controls, bidi overrides).
     BlockedControlChars { description: String },
-    /// The command is too long or too deeply nested, or a quote in it has no clear end, so part of
-    /// it was not analyzed.
+    /// The command is too long or too deeply nested, or a quote or a substitution in it has no clear
+    /// end, so part of it was not analyzed.
     AnalysisLimitReached,
 }
 
@@ -119,7 +118,7 @@ pub(super) struct AnalysisAccumulator {
     pub(super) needs_network: bool,
     pub(super) network_program: Option<String>,
     pub(super) blocked_control_chars: bool,
-    /// Whether a `case` came up, so that a word before `)` can be one of its patterns.
+    /// Whether a `case` came up, so that a word before `)` or `|` can be one of its patterns.
     pub(super) has_case: bool,
     /// Bytes scanned and copied so far, see [`MAX_ANALYSIS_BYTES`].
     used_bytes: usize,

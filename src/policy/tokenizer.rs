@@ -2,7 +2,10 @@
 
 use std::{iter::Peekable, mem, slice};
 
-use super::{launcher::is_variable_name, structure_scan::is_blank};
+use super::{
+    launcher::{is_env_assignment, is_variable_name},
+    structure_scan::is_blank,
+};
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -25,7 +28,9 @@ pub(super) struct TokenizedStage {
     /// The words after `<<<`, without their quotes.
     pub(super) here_strings: Vec<String>,
     pub(super) has_here_document: bool,
-    /// Files that the stage opens for writing.
+    /// Whether the stage ends with a `)`, which is not among the tokens.
+    pub(super) ends_with_paren: bool,
+    /// Files that the stage opens for writing, and descriptors that it copies.
     pub(super) output_files: Vec<String>,
 }
 
@@ -150,7 +155,7 @@ enum Quote {
 enum RedirectTarget {
     Output,
     HereString,
-    /// A file to read, a descriptor or the delimiter of a here-document.
+    /// A file to read or the delimiter of a here-document.
     Other,
 }
 
@@ -167,6 +172,15 @@ struct Tokenizer {
     quote: Option<Quote>,
     substitution_depth: usize,
     redirect: Option<RedirectTarget>,
+    array: Option<ArrayPart>,
+}
+
+/// What was read last of an assignment such as `name=(a b)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayPart {
+    Items,
+    /// The `)`. In `name=(a)b command`, the `b` still belongs to the assignment.
+    End,
 }
 
 impl Tokenizer {
@@ -232,7 +246,7 @@ impl Tokenizer {
             ('$', Some('"')) => {}
             // A substitution is part of the word around it.
             ('$' | '<' | '>', Some('(')) => {
-                self.word.has_var_expansion |= ch == '$';
+                self.word.has_var_expansion = true;
                 self.substitution_depth += 1;
                 self.push(ch);
                 self.push('(');
@@ -271,8 +285,17 @@ impl Tokenizer {
             }
             return;
         }
+        let begins_array = ch == '('
+            && !self.is_quoted
+            && is_env_assignment(&self.word.text)
+            && self.word.text.ends_with('=');
         self.end_word();
         self.redirect = None;
+        self.array = match self.array {
+            _ if begins_array => Some(ArrayPart::Items),
+            Some(ArrayPart::Items) if ch == ')' => Some(ArrayPart::End),
+            array => array,
+        };
         self.stage.tokens.push(ShellToken {
             text: ch.to_string(),
             is_operator: true,
@@ -285,6 +308,7 @@ impl Tokenizer {
         // `2>` and `{fd}>` name the descriptor of the redirection.
         let text = self.word.text.as_str();
         let is_descriptor = !self.is_quoted
+            && self.array != Some(ArrayPart::End)
             && (text.chars().all(|ch| ch.is_ascii_digit())
                 || text
                     .strip_prefix('{')
@@ -299,8 +323,8 @@ impl Tokenizer {
         let (target, length) = match rest {
             ['<', '<', '<', ..] => (RedirectTarget::HereString, 3),
             ['<', '<', '-', ..] => (RedirectTarget::Other, 3),
-            ['<', '<' | '&', ..] => (RedirectTarget::Other, 2),
-            ['<', '>', ..] => (RedirectTarget::Output, 2),
+            ['<', '<', ..] => (RedirectTarget::Other, 2),
+            ['<', '&' | '>', ..] => (RedirectTarget::Output, 2),
             ['<', ..] => (RedirectTarget::Other, 1),
             ['&', '>', '>', ..] => (RedirectTarget::Output, 3),
             ['&' | '>', '>' | '|' | '&', ..] => (RedirectTarget::Output, 2),
@@ -340,11 +364,15 @@ impl Tokenizer {
     }
 
     fn end_word(&mut self) {
+        let is_rest_of_array = self.array.take_if(|part| *part == ArrayPart::End).is_some();
         if !self.in_word {
             return;
         }
         let word = mem::take(&mut self.word);
         self.drop_word();
+        if is_rest_of_array {
+            return;
+        }
         match self.redirect.take() {
             None => self.stage.tokens.push(word),
             Some(RedirectTarget::Output) => self.stage.output_files.push(word.text),
@@ -355,11 +383,13 @@ impl Tokenizer {
 
     fn finish(mut self) -> TokenizedStage {
         self.end_word();
+        let is_closing_paren = |token: &ShellToken| token.is_operator && token.text == ")";
+        self.stage.ends_with_paren = self.stage.tokens.last().is_some_and(is_closing_paren);
         let tokens = &mut self.stage.tokens;
         // Without the `)` or `}` at the end, `(rm -rf /)` has the same arguments as `rm -rf /`.
         while tokens
             .last()
-            .is_some_and(|token| (token.is_operator && token.text == ")") || token.text == "}")
+            .is_some_and(|token| is_closing_paren(token) || token.text == "}")
         {
             tokens.pop();
         }

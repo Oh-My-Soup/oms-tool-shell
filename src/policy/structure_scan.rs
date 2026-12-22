@@ -1,9 +1,12 @@
 //! Splits a command line into pipelines and finds substitutions, redirections, here-documents and
 //! background jobs.
 
-use std::mem;
+use std::{iter, mem};
 
-use super::risk::AnalysisAccumulator;
+use super::{
+    host_system::HostSystem, launcher::is_grouping_or_shell_prefix_keyword,
+    risk::AnalysisAccumulator,
+};
 
 /// What one scan found. The stages of the pipelines have no comments and no bodies of
 /// here-documents. A substitution in them is empty, as in `echo $()`, because its content is one of
@@ -19,8 +22,8 @@ pub(super) struct ShellScan {
     pub(super) has_command_substitution: bool,
     pub(super) has_output_redirection: bool,
     pub(super) has_backgrounding: bool,
-    /// Whether a quote or a here-document does not end, or shells disagree on where it ends. What
-    /// follows may then have been taken for text.
+    /// Whether a quote, a substitution or a here-document does not end, or shells disagree on where
+    /// it ends. What follows may then have been taken for text.
     pub(super) has_unclear_end: bool,
 }
 
@@ -63,12 +66,14 @@ enum ScanFrame {
     },
     /// `${…}`
     Parameter {
-        start: usize,
         /// Length of the stage before the opener.
         stage_length: usize,
         in_double_quotes: bool,
         /// Whether `'` stands for itself here.
         has_plain_single_quotes: bool,
+        /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
+        /// it, a shell can expand even the text in single quotes.
+        subscript_depth: Option<usize>,
         has_quotes: bool,
     },
 }
@@ -79,6 +84,20 @@ struct PendingHereDocument {
     strips_tabs: bool,
     /// Whether the shell expands the body. A quote in the delimiter prevents that.
     is_expanded: bool,
+    /// How many frames were open at the `<<`.
+    frame_count: usize,
+}
+
+/// Whether the next word can be a keyword of the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeywordPlace {
+    None,
+    /// At the start of a command.
+    Command,
+    /// Behind `time`, `coproc` or `function`, where an option or a name can come first.
+    AfterPrefix,
+    /// Behind that option or name.
+    AfterName,
 }
 
 /// Blanks between words. Other white space is part of a word for the shell.
@@ -91,6 +110,39 @@ const fn ends_word(ch: char) -> bool {
     is_blank(ch) || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')')
 }
 
+/// The characters as the shell reads them outside of quotes, without the ends of continued lines.
+fn without_continuations(chars: &[char]) -> impl Iterator<Item = char> + '_ {
+    let mut chars = chars.iter().copied().peekable();
+    let mut is_escaped = false;
+    iter::from_fn(move || {
+        loop {
+            let ch = chars.next()?;
+            is_escaped = ch == '\\' && !is_escaped;
+            if !is_escaped || chars.next_if_eq(&'\n').is_none() {
+                return Some(ch);
+            }
+            is_escaped = false;
+        }
+    })
+}
+
+/// How far the arithmetic goes that `chars` begins with, after its `((`. `None` if a shell could read
+/// it as commands with a quote, a comment or a here-document in them, or if it is long.
+fn arithmetic_length(chars: &[char]) -> Option<usize> {
+    const MAX_LENGTH: usize = 256;
+    let mut depth = 0usize;
+    for (length, pair) in chars.windows(2).enumerate().take(MAX_LENGTH) {
+        match pair {
+            [')', ')'] if depth == 0 => return Some(length),
+            [')', _] => depth = depth.checked_sub(1)?,
+            ['$', '('] | ['\'' | '"' | '`' | '\\' | '#' | '\n', _] => return None,
+            ['(', _] => depth += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Scan a command line in one pass, following quotes and substitutions as the shell does, and split
 /// it into lists (`;`, `&`, `&&`, `||`, newline) of pipelines (`|`, `|&`).
 ///
@@ -98,6 +150,12 @@ const fn ends_word(ch: char) -> bool {
 pub(super) fn scan_shell_structure(cmd: &str, acc: &mut AnalysisAccumulator) -> ShellScan {
     let chars: Vec<char> = cmd.chars().collect();
     Scanner::new(&chars, acc).run(None)
+}
+
+/// Find the substitutions in a text that is no command, but that the shell expands.
+pub(super) fn scan_expansions(text: &str, acc: &mut AnalysisAccumulator) -> ShellScan {
+    let chars: Vec<char> = text.chars().collect();
+    Scanner::new(&chars, acc).run(Some(ScanFrame::HereDocument))
 }
 
 struct Scanner<'a> {
@@ -109,6 +167,23 @@ struct Scanner<'a> {
     hiding_frames: usize,
     /// Whether an unquoted `#` at `pos` starts a comment.
     is_word_start: bool,
+    /// Only followed in substitutions.
+    keyword_place: KeywordPlace,
+    /// How many frames and parentheses were open at each `case` that has no `esac` yet. Where it is
+    /// the same number, a `)` ends a pattern.
+    open_cases: Vec<(usize, usize)>,
+    /// Position of the `))` that ends the last `((` which can only be arithmetic.
+    arithmetic_end: usize,
+    /// Each `((` that can begin arithmetic or two subshells, which differ in the meaning of `'`, `#`
+    /// and `<<`: how many frames were open there, and how many parentheses are open in it. The first
+    /// `)` that does not belong to one of those ends the doubt.
+    unclear_parens: Vec<(usize, usize)>,
+    /// The character before `pos`, or the backslash that escapes it.
+    previous: Option<char>,
+    /// Whether the end of a continued line is between `previous` and `pos`.
+    is_continued: bool,
+    /// Whether `pos` is in `name=(…)`, outside of all frames.
+    is_in_array: bool,
     pending_documents: Vec<PendingHereDocument>,
     pipeline: Vec<String>,
     stage: String,
@@ -124,6 +199,13 @@ impl<'a> Scanner<'a> {
             stack: Vec::new(),
             hiding_frames: 0,
             is_word_start: true,
+            keyword_place: KeywordPlace::None,
+            open_cases: Vec::new(),
+            arithmetic_end: 0,
+            unclear_parens: Vec::new(),
+            previous: None,
+            is_continued: false,
+            is_in_array: false,
             pending_documents: Vec::new(),
             pipeline: Vec::new(),
             stage: String::new(),
@@ -146,14 +228,43 @@ impl<'a> Scanner<'a> {
             frame,
             Some(ScanFrame::SingleQuote | ScanFrame::AnsiQuote | ScanFrame::Backtick { .. })
         );
-        if ch == '\\' && self.peek(1) == Some('\n') && !keeps_continuation {
+        if self.continues_line() && !keeps_continuation {
             self.pos += 2;
+            self.is_continued = true;
             return;
         }
+        if mem::take(&mut self.is_continued) {
+            // One operator on two lines, which the scan does not put together.
+            self.scan.has_unclear_end |= matches!(
+                (self.previous, ch),
+                (Some('$'), '(' | '{' | '[' | '\'')
+                    | (Some('<'), '<' | '(' | '&')
+                    | (Some('>'), '(' | '&' | '|')
+            );
+        }
+        if frame.is_none() {
+            self.follow_array(ch);
+        }
+        if matches!(frame, None | Some(ScanFrame::CommandSubstitution { .. })) {
+            match ch {
+                '(' => self.follow_open_paren(),
+                ')' => self.follow_close_paren(),
+                _ => {}
+            }
+        }
+        self.previous = Some(ch);
         match frame {
             Some(ScanFrame::SingleQuote) => {
                 if ch == '\'' {
                     self.stack.pop();
+                } else if matches!(ch, '$' | '`') {
+                    self.scan.has_unclear_end |= matches!(
+                        self.stack.iter().nth_back(1),
+                        Some(ScanFrame::Parameter {
+                            subscript_depth: Some(_),
+                            ..
+                        })
+                    );
                 }
                 self.take(1);
             }
@@ -177,28 +288,57 @@ impl<'a> Scanner<'a> {
                 }
             }
             Some(ScanFrame::Parameter {
-                start,
                 stage_length,
+                in_double_quotes,
                 has_plain_single_quotes,
+                subscript_depth,
                 has_quotes,
-                ..
             }) => {
                 if self.take_escaped(ch) || self.open_expansion(ch) {
                     return;
                 }
-                if ch == '}' {
-                    self.close_parameter(start, stage_length, has_quotes);
-                } else if ch == '"' || (ch == '\'' && !has_plain_single_quotes) {
-                    self.note_quotes_in_parameter();
-                    self.open_quote(ch);
-                } else {
-                    self.take(1);
+                match ch {
+                    '}' => {
+                        self.scan.has_unclear_end |= subscript_depth.is_some();
+                        self.close_parameter(stage_length, has_quotes);
+                    }
+                    '[' | ']' if subscript_depth.is_some() => {
+                        self.set_subscript_depth(match (ch, subscript_depth) {
+                            ('[', Some(depth)) => Some(depth + 1),
+                            (_, Some(depth @ 2..)) => Some(depth - 1),
+                            _ => None,
+                        });
+                        self.take(1);
+                    }
+                    '$' if self.peek(1) == Some('\'') => {
+                        // Not every shell knows this quote, least of all in double quotes.
+                        self.scan.has_unclear_end |= in_double_quotes || subscript_depth.is_some();
+                        self.note_quotes_in_parameter();
+                        self.open_ansi_quote();
+                    }
+                    '$' if self.peek(1) == Some('[') && !in_double_quotes => {
+                        self.scan.has_unclear_end = true;
+                        self.take(1);
+                    }
+                    '\'' if has_plain_single_quotes => self.take(1),
+                    '\'' | '"' => {
+                        self.note_quotes_in_parameter();
+                        self.open_quote(ch);
+                    }
+                    '<' | '>' if !in_double_quotes && self.peek(1) == Some('(') => {
+                        self.open_substitution(2);
+                    }
+                    _ => self.take(1),
                 }
             }
             Some(ScanFrame::Arithmetic { start, paren_depth }) => {
                 self.step_arithmetic(ch, start, paren_depth);
             }
             Some(ScanFrame::CommandSubstitution { start, paren_depth }) => {
+                if self.is_word_start && self.keyword_place != KeywordPlace::None && !ends_word(ch)
+                {
+                    self.read_keyword(paren_depth);
+                }
                 if !self.step_word(ch) {
                     self.step_in_substitution(ch, start, paren_depth);
                 }
@@ -225,11 +365,14 @@ impl<'a> Scanner<'a> {
     }
 
     fn step_arithmetic(&mut self, ch: char, start: usize, paren_depth: usize) {
+        let is_word_start = mem::replace(&mut self.is_word_start, ends_word(ch));
         if self.take_escaped(ch) || self.open_expansion(ch) {
             return;
         }
+        // Shells disagree on whether these begin a quote and a comment in arithmetic.
+        self.scan.has_unclear_end |= ch == '\'' || (ch == '#' && is_word_start);
         match ch {
-            '\'' | '"' => self.open_quote(ch),
+            '"' => self.open_quote(ch),
             '(' => {
                 self.set_paren_depth(paren_depth + 1);
                 self.take(1);
@@ -239,20 +382,105 @@ impl<'a> Scanner<'a> {
                 self.take(1);
             }
             ')' if self.peek(1) == Some(')') => {
+                self.is_word_start = false;
                 self.close_hiding_frame(')', 2);
             }
             ')' => {
-                // `$((a); b)` runs commands. This `)` ends the subshell that they begin with.
+                // `$((a); b)` runs commands in some shells. This `)` ends the subshell that they
+                // begin with.
                 self.scan.has_command_substitution = true;
+                self.scan.has_unclear_end = true;
                 self.stack.pop();
                 self.stack.push(ScanFrame::CommandSubstitution {
                     start: start.saturating_sub(1),
                     paren_depth: 0,
                 });
                 self.is_word_start = true;
+                self.keyword_place = KeywordPlace::Command;
                 self.take(1);
             }
             _ => self.take(1),
+        }
+    }
+
+    /// Follow `name=(…)`, whose items can stand on several lines.
+    fn follow_array(&mut self, ch: char) {
+        if !self.is_in_array {
+            self.is_in_array = ch == '(' && self.previous == Some('=');
+        } else if matches!(ch, ';' | '|' | '&' | '(')
+            || (matches!(ch, '<' | '>') && self.peek(1) != Some('('))
+        {
+            // After an operator, which is an error here, bash goes on with the next line.
+            self.scan.has_unclear_end = true;
+            self.is_in_array = false;
+        }
+    }
+
+    fn follow_open_paren(&mut self) {
+        let frame_count = self.stack.len();
+        if let Some((_, depth)) = self
+            .unclear_parens
+            .last_mut()
+            .filter(|(frames, _)| *frames == frame_count)
+        {
+            *depth += 1;
+        } else if self.previous == Some('(') && !self.is_in_arithmetic() {
+            let rest = self.chars.get(self.pos + 1..).unwrap_or_default();
+            match arithmetic_length(rest) {
+                Some(length) => self.arithmetic_end = self.pos + 1 + length,
+                None => self.unclear_parens.push((frame_count, 0)),
+            }
+        }
+    }
+
+    fn follow_close_paren(&mut self) {
+        let frame_count = self.stack.len();
+        match self.unclear_parens.last_mut() {
+            Some((frames, 0)) if *frames == frame_count => {
+                self.unclear_parens.pop();
+            }
+            Some((frames, depth)) if *frames == frame_count => *depth -= 1,
+            _ => {}
+        }
+    }
+
+    /// Whether the text at `pos` is arithmetic for sure, as in `((x = 1 << 2))`.
+    fn is_in_arithmetic(&self) -> bool {
+        self.pos < self.arithmetic_end
+    }
+
+    fn is_in_unclear_parens(&self) -> bool {
+        self.unclear_parens
+            .last()
+            .is_some_and(|(frames, _)| *frames == self.stack.len())
+    }
+
+    /// Read the word at `pos`, where a keyword can stand, and follow `case … esac`.
+    fn read_keyword(&mut self, paren_depth: usize) {
+        /// No keyword is longer.
+        const MAX_LENGTH: usize = "function".len();
+        let rest = self.chars.get(self.pos..).unwrap_or_default();
+        let word: String = without_continuations(rest)
+            .take_while(|ch| !ends_word(*ch))
+            .take(MAX_LENGTH + 1)
+            .collect();
+        let level = (self.stack.len(), paren_depth);
+        let place = mem::replace(&mut self.keyword_place, KeywordPlace::None);
+        match word.as_str() {
+            "case" => self.open_cases.push(level),
+            "esac" if place == KeywordPlace::Command => {
+                if self.open_cases.last() == Some(&level) {
+                    self.open_cases.pop();
+                }
+            }
+            "time" | "coproc" | "function" => self.keyword_place = KeywordPlace::AfterPrefix,
+            word if is_grouping_or_shell_prefix_keyword(word) => {
+                self.keyword_place = KeywordPlace::Command;
+            }
+            _ if place == KeywordPlace::AfterPrefix => {
+                self.keyword_place = KeywordPlace::AfterName;
+            }
+            _ => {}
         }
     }
 
@@ -264,12 +492,21 @@ impl<'a> Scanner<'a> {
             return true;
         }
         match ch {
-            '\'' | '"' => self.open_quote(ch),
+            '\'' | '"' => {
+                self.scan.has_unclear_end |= ch == '\'' && self.is_in_unclear_parens();
+                self.open_quote(ch);
+            }
             '$' if self.peek(1) == Some('\'') => {
-                self.stack.push(ScanFrame::AnsiQuote);
+                self.scan.has_unclear_end |= self.is_in_unclear_parens();
+                self.open_ansi_quote();
+            }
+            '$' if self.peek(1) == Some('[') => {
+                // Old arithmetic in some shells, and text in others.
+                self.scan.has_unclear_end = true;
                 self.take(2);
             }
             '#' if is_word_start => {
+                self.scan.has_unclear_end |= self.is_in_unclear_parens();
                 while self.peek(0).is_some_and(|next| next != '\n') {
                     self.pos += 1;
                 }
@@ -286,7 +523,8 @@ impl<'a> Scanner<'a> {
                 self.is_word_start = true;
                 self.take(3);
             }
-            '<' if self.peek(1) == Some('<') && !self.is_shift_operator() => {
+            '<' if self.peek(1) == Some('<') && !self.is_in_arithmetic() => {
+                self.scan.has_unclear_end |= self.is_in_unclear_parens();
                 self.open_here_document();
             }
             _ => return false,
@@ -296,6 +534,13 @@ impl<'a> Scanner<'a> {
 
     fn step_in_substitution(&mut self, ch: char, start: usize, paren_depth: usize) {
         self.is_word_start = ends_word(ch);
+        if self.is_word_start {
+            self.keyword_place = if matches!(ch, '<' | '>') {
+                KeywordPlace::None
+            } else {
+                KeywordPlace::Command
+            };
+        }
         match ch {
             '\n' => {
                 self.pos += 1;
@@ -305,23 +550,49 @@ impl<'a> Scanner<'a> {
                 self.set_paren_depth(paren_depth + 1);
                 self.take(1);
             }
+            ')' if self.open_cases.last() == Some(&(self.stack.len(), paren_depth)) => {
+                // The end of a pattern. For the old bash of macOS, it is the end of the substitution.
+                self.scan.has_unclear_end |= self.acc.system == HostSystem::Macos;
+                self.take(1);
+            }
             ')' if paren_depth > 0 => {
                 self.set_paren_depth(paren_depth - 1);
                 self.take(1);
             }
-            ')' => {
-                self.push_slice(start, self.pos);
-                self.is_word_start = false;
-                self.close_hiding_frame(')', 1);
-            }
+            ')' => self.close_substitution(start),
             _ => self.take(1),
         }
+    }
+
+    fn close_substitution(&mut self, start: usize) {
+        self.push_slice(start, self.pos);
+        let frame_count = self.stack.len();
+        let first = self
+            .open_cases
+            .partition_point(|(frames, _)| *frames < frame_count);
+        self.open_cases.truncate(first);
+        let first = self
+            .unclear_parens
+            .partition_point(|(frames, _)| *frames < frame_count);
+        self.unclear_parens.truncate(first);
+        // For some shells, the body of such a here-document follows after the substitution.
+        self.scan.has_unclear_end |= !self.take_documents_of_frame().is_empty();
+        self.is_word_start = false;
+        self.keyword_place = KeywordPlace::None;
+        self.close_hiding_frame(')', 1);
     }
 
     /// Handle an operator or an ordinary character outside of quotes and substitutions.
     fn step_operator(&mut self, ch: char) {
         self.is_word_start = ends_word(ch);
         match ch {
+            '\n' if self.is_in_array => self.take(1),
+            ')' if self.is_in_array => {
+                // What follows directly still belongs to the word.
+                self.is_in_array = false;
+                self.is_word_start = false;
+                self.take(1);
+            }
             '\n' => {
                 self.pos += 1;
                 // A command can continue on the line after `|`.
@@ -390,6 +661,11 @@ impl<'a> Scanner<'a> {
         self.chars.get(self.pos + ahead).copied()
     }
 
+    /// Whether the line that ends at `pos` goes on in the next one.
+    fn continues_line(&self) -> bool {
+        self.peek(0) == Some('\\') && self.peek(1) == Some('\n')
+    }
+
     /// Copy the next `count` characters into the stage, unless a substitution hides them.
     fn take(&mut self, count: usize) {
         for _ in 0..count {
@@ -409,6 +685,11 @@ impl<'a> Scanner<'a> {
             self.take(2);
         }
         is_escaped
+    }
+
+    fn open_ansi_quote(&mut self) {
+        self.stack.push(ScanFrame::AnsiQuote);
+        self.take(2);
     }
 
     fn open_quote(&mut self, ch: char) {
@@ -433,6 +714,7 @@ impl<'a> Scanner<'a> {
                 self.take(2);
                 self.hiding_frames += 1;
                 self.pos += 1;
+                self.is_word_start = true;
                 self.stack.push(ScanFrame::Arithmetic {
                     start: self.pos,
                     paren_depth: 0,
@@ -450,6 +732,7 @@ impl<'a> Scanner<'a> {
         self.take(opener_length);
         self.hiding_frames += 1;
         self.is_word_start = true;
+        self.keyword_place = KeywordPlace::Command;
         self.stack.push(ScanFrame::CommandSubstitution {
             start: self.pos,
             paren_depth: 0,
@@ -470,32 +753,26 @@ impl<'a> Scanner<'a> {
         );
         let stage_length = self.stage.len();
         self.take(2);
-        let rest = self.chars.get(self.pos..).unwrap_or_default();
+        let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
+        if rest.next().is_some_and(|ch| is_blank(ch) || ch == '|') {
+            // Newer shells run `${ command; }` and `${| command; }`, up to a `}` in the place of a
+            // command. For others it is an error.
+            self.scan.has_command_substitution = true;
+            self.scan.has_unclear_end = true;
+        }
         // In double quotes, `'` is special in patterns, as in `"${x%'}'}"`, but not in other words.
-        let operator = rest
-            .iter()
-            .skip(1)
-            .find(|ch| !(ch.is_ascii_alphanumeric() || **ch == '_'));
+        let operator = rest.find(|ch| !(ch.is_ascii_alphanumeric() || *ch == '_'));
         self.stack.push(ScanFrame::Parameter {
-            start: self.pos,
             stage_length,
             in_double_quotes,
             has_plain_single_quotes: in_double_quotes
                 && !matches!(operator, Some('#' | '%' | '/' | '^' | ',')),
+            subscript_depth: (operator == Some('[')).then_some(0),
             has_quotes: false,
         });
     }
 
-    fn close_parameter(&mut self, start: usize, stage_length: usize, has_quotes: bool) {
-        // `${ command; }` and `${| command; }` run commands in newer shells.
-        if self
-            .chars
-            .get(start)
-            .is_some_and(|ch| is_blank(*ch) || *ch == '|')
-        {
-            self.scan.has_command_substitution = true;
-            self.push_slice(start, self.pos);
-        }
+    fn close_parameter(&mut self, stage_length: usize, has_quotes: bool) {
         self.stack.pop();
         if has_quotes && self.hiding_frames == 0 {
             // The words of the stage must not depend on quotes in here.
@@ -508,6 +785,15 @@ impl<'a> Scanner<'a> {
     fn note_quotes_in_parameter(&mut self) {
         if let Some(ScanFrame::Parameter { has_quotes, .. }) = self.stack.last_mut() {
             *has_quotes = true;
+        }
+    }
+
+    fn set_subscript_depth(&mut self, depth: Option<usize>) {
+        if let Some(ScanFrame::Parameter {
+            subscript_depth, ..
+        }) = self.stack.last_mut()
+        {
+            *subscript_depth = depth;
         }
     }
 
@@ -557,16 +843,6 @@ impl<'a> Scanner<'a> {
         });
     }
 
-    /// Whether the `<<` at `pos` moves bits, as in `((x = 1 << 2))`.
-    fn is_shift_operator(&self) -> bool {
-        let operand = self.chars.get(self.pos + 2..).unwrap_or_default().iter();
-        self.stage.contains("((")
-            && operand
-                .copied()
-                .find(|ch| *ch != ' ')
-                .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '=' | '('))
-    }
-
     /// Read `<<` and the delimiter. The body follows after the end of the line.
     fn open_here_document(&mut self) {
         self.take(2);
@@ -574,8 +850,14 @@ impl<'a> Scanner<'a> {
         if strips_tabs {
             self.take(1);
         }
-        while matches!(self.peek(0), Some(' ' | '\t')) {
-            self.take(1);
+        // The `-` could stand on the next line.
+        self.scan.has_unclear_end |= self.continues_line();
+        while matches!(self.peek(0), Some(' ' | '\t')) || self.continues_line() {
+            if self.continues_line() {
+                self.pos += 2;
+            } else {
+                self.take(1);
+            }
         }
         let mut delimiter = String::new();
         let mut has_quotes = false;
@@ -588,14 +870,18 @@ impl<'a> Scanner<'a> {
                     quote = Some(ch);
                 }
                 (Some(open), _) if ch == open => quote = None,
+                (None | Some('"'), '\\') if self.continues_line() => {
+                    self.pos += 2;
+                    continue;
+                }
                 (None | Some('"'), '\\') => {
                     has_quotes = true;
                     self.take(1);
                     let next = self.peek(0);
-                    if quote.is_some() && !matches!(next, Some('$' | '`' | '"' | '\\' | '\n')) {
+                    if quote.is_some() && !matches!(next, Some('$' | '`' | '"' | '\\')) {
                         delimiter.push(ch);
                     }
-                    delimiter.extend(next.filter(|next| *next != '\n'));
+                    delimiter.extend(next);
                 }
                 _ => {
                     // Shells read an expansion in a delimiter differently.
@@ -610,24 +896,40 @@ impl<'a> Scanner<'a> {
             delimiter,
             strips_tabs,
             is_expanded: !has_quotes,
+            frame_count: self.stack.len(),
         });
+    }
+
+    /// The here-documents that were opened in the current frame and not read yet. Those of the text
+    /// around a substitution begin after the line with its end.
+    fn take_documents_of_frame(&mut self) -> Vec<PendingHereDocument> {
+        let frame_count = self.stack.len();
+        let first = self
+            .pending_documents
+            .partition_point(|document| document.frame_count < frame_count);
+        self.pending_documents.split_off(first)
     }
 
     /// Read the bodies that begin on this line, and scan them for substitutions.
     fn read_here_documents(&mut self) {
-        for document in mem::take(&mut self.pending_documents) {
+        for document in self.take_documents_of_frame() {
             let body = self.skip_body(&document);
             if !self.acc.charge(body.len()) {
                 return;
             }
-            if document.is_expanded {
-                let nested = Scanner::new(body, &mut *self.acc).run(Some(ScanFrame::HereDocument));
+            let text: String = if document.is_expanded {
+                // Even in single quotes, the shell removes the end of a continued line here.
+                let body: Vec<char> = without_continuations(body).collect();
+                let nested = Scanner::new(&body, &mut *self.acc).run(Some(ScanFrame::HereDocument));
                 self.scan.nested_payloads.extend(nested.nested_payloads);
                 self.scan.has_command_substitution |= nested.has_command_substitution;
                 self.scan.has_unclear_end |= nested.has_unclear_end;
-            }
+                body.iter().collect()
+            } else {
+                body.iter().collect()
+            };
             self.scan.nested_payloads.push(NestedPayload {
-                text: body.iter().collect(),
+                text,
                 source: PayloadSource::Input,
             });
         }
@@ -635,7 +937,7 @@ impl<'a> Scanner<'a> {
 
     /// Skip the bodies in a substitution. They are read when its content is analyzed.
     fn skip_here_documents(&mut self) {
-        for document in mem::take(&mut self.pending_documents) {
+        for document in self.take_documents_of_frame() {
             self.skip_body(&document);
         }
     }
@@ -657,14 +959,20 @@ impl<'a> Scanner<'a> {
             } else {
                 0
             };
-            let is_delimiter = !continues_line
-                && line
-                    .iter()
-                    .skip(tabs)
-                    .copied()
-                    .eq(document.delimiter.chars());
-            if is_delimiter {
-                return chars.get(start..line_start).unwrap_or_default();
+            if !continues_line {
+                let mut rest = line.iter().skip(tabs).copied();
+                let begins_with_delimiter =
+                    document.delimiter.chars().all(|ch| rest.next() == Some(ch));
+                match rest.next() {
+                    None if begins_with_delimiter => {
+                        return chars.get(start..line_start).unwrap_or_default();
+                    }
+                    // Some versions of bash accept this at the end of a substitution.
+                    Some(')') if begins_with_delimiter => {
+                        self.scan.has_unclear_end |= document.frame_count > 0;
+                    }
+                    _ => {}
+                }
             }
             let backslashes = line.iter().rev().take_while(|ch| **ch == '\\').count();
             continues_line = document.is_expanded && backslashes % 2 == 1;
@@ -689,6 +997,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn finish(mut self) -> ShellScan {
+        self.scan.has_unclear_end |= self.is_in_array;
         // The content of a substitution that does not end is analyzed all the same.
         for frame in mem::take(&mut self.stack).into_iter().rev() {
             match frame {
@@ -716,9 +1025,12 @@ fn unescape_backticks(content: &[char], in_double_quotes: bool) -> String {
     let mut text = String::with_capacity(content.len());
     let mut chars = content.iter().copied().peekable();
     while let Some(ch) = chars.next() {
-        let is_protected =
-            |next: &char| matches!(next, '`' | '\\' | '$') || (in_double_quotes && *next == '"');
+        let is_protected = |next: &char| {
+            matches!(next, '`' | '\\' | '$' | '\n') || (in_double_quotes && *next == '"')
+        };
         match chars.next_if(|next| ch == '\\' && is_protected(next)) {
+            // The shell removes the end of a continued line here, even in single quotes.
+            Some('\n') => {}
             Some(protected) => text.push(protected),
             None => text.push(ch),
         }

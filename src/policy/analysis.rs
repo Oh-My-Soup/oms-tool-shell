@@ -8,10 +8,10 @@ use oms_contracts::{
 use super::{
     control_chars::detect_blocked_control_chars,
     host_system::HostSystem,
-    launcher::{find_interpreter, reads_program_from_stdin},
+    launcher::{begins_compound_command, find_interpreter, reads_program_from_stdin},
     risk::{AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, UNCLEAR_END},
     simple_command::analyze_simple_command,
-    structure_scan::{PayloadSource, scan_shell_structure},
+    structure_scan::{PayloadSource, ShellScan, scan_expansions, scan_shell_structure},
     tokenizer::{ShellToken, tokenize_command},
 };
 
@@ -160,12 +160,7 @@ pub(super) fn analyze_recursive(
     if scan.has_unclear_end && source == PayloadSource::Commands {
         acc.reach_limit(UNCLEAR_END);
     }
-    if scan.has_command_substitution {
-        acc.add_risk(
-            ShellRisk::CommandSubstitution,
-            "detected shell command substitution (`...`, $(...), or <(...))",
-        );
-    }
+    report_substitution(&scan, acc);
     if scan.has_output_redirection {
         acc.needs_fs_write = true;
         acc.add_risk(
@@ -180,18 +175,15 @@ pub(super) fn analyze_recursive(
         );
     }
 
-    for payload in &scan.nested_payloads {
-        if !payload.text.trim().is_empty() {
-            analyze_recursive(&payload.text, payload.source, depth + 1, acc);
-        }
-    }
+    analyze_payloads(&scan, depth, acc);
 
     // Whether a loop or group that began earlier gets its input from a pipe.
     let mut is_group_fed = false;
     for pipeline in &scan.pipelines {
         for (position, stage) in pipeline.iter().enumerate() {
             let tokenized = tokenize_command(stage);
-            analyze_simple_command(stage, &tokenized, depth, acc);
+            let is_piped = position + 1 < pipeline.len();
+            analyze_simple_command(stage, &tokenized, is_piped, depth, acc);
 
             // Detect pipe-to-shell / pipe-to-interpreter.
             let is_fed = position > 0;
@@ -209,14 +201,37 @@ pub(super) fn analyze_recursive(
     }
 }
 
+/// Analyze the substitutions in a text that is no command, but that the shell expands.
+pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAccumulator) {
+    if acc.may_nest(depth) && acc.charge(text.len()) {
+        let scan = scan_expansions(text, acc);
+        report_substitution(&scan, acc);
+        analyze_payloads(&scan, depth, acc);
+    }
+}
+
+fn report_substitution(scan: &ShellScan, acc: &mut AnalysisAccumulator) {
+    if scan.has_command_substitution {
+        acc.add_risk(
+            ShellRisk::CommandSubstitution,
+            "detected shell command substitution (`...`, $(...), or <(...))",
+        );
+    }
+}
+
+fn analyze_payloads(scan: &ShellScan, depth: usize, acc: &mut AnalysisAccumulator) {
+    for payload in &scan.nested_payloads {
+        if !payload.text.trim().is_empty() {
+            analyze_recursive(&payload.text, payload.source, depth + 1, acc);
+        }
+    }
+}
+
 /// Whether the stage begins a loop, a condition or a group, whose commands share its input.
 fn starts_group(tokens: &[ShellToken]) -> bool {
-    tokens.first().is_some_and(|token| {
-        matches!(
-            token.text.as_str(),
-            "(" | "{" | "case" | "for" | "if" | "select" | "until" | "while"
-        )
-    })
+    tokens
+        .first()
+        .is_some_and(|token| begins_compound_command(&token.text))
 }
 
 #[cfg(test)]

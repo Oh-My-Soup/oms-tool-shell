@@ -20,6 +20,14 @@ pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
     )
 }
 
+/// Whether the word begins a group, a loop or a condition.
+pub(super) fn begins_compound_command(word: &str) -> bool {
+    matches!(
+        word,
+        "(" | "{" | "[[" | "case" | "for" | "if" | "select" | "until" | "while"
+    )
+}
+
 pub(super) fn is_variable_name(text: &str) -> bool {
     text.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
         && text

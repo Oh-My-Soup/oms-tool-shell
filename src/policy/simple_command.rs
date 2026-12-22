@@ -1,15 +1,15 @@
 //! Analyzes one command of a pipeline: its launchers, its program and the arguments.
 
 use super::{
-    analysis::analyze_recursive,
+    analysis::{analyze_expansions, analyze_recursive},
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
     inline_code::{ShellCodeArg, find_inline_code, find_shell_c_payload},
     launcher::{
-        env_split_string, is_env_assignment, is_foreign_shell, is_grouping_or_shell_prefix_keyword,
-        is_pipe_interpreter, is_posix_shell, is_privilege_wrapper, skip_launcher_prefix,
-        split_assignment,
+        begins_compound_command, env_split_string, is_env_assignment, is_foreign_shell,
+        is_grouping_or_shell_prefix_keyword, is_pipe_interpreter, is_posix_shell,
+        is_privilege_wrapper, skip_launcher_prefix, split_assignment,
     },
     risk::{AnalysisAccumulator, ShellRisk},
     structure_scan::PayloadSource,
@@ -61,10 +61,12 @@ fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisA
     }
 }
 
-/// Analyze one stage of a pipeline: its redirections and the commands in it.
+/// Analyze one stage of a pipeline: its redirections and the commands in it. `is_piped` tells
+/// whether another stage follows.
 pub(super) fn analyze_simple_command(
     raw_stage: &str,
     tokenized: &TokenizedStage,
+    is_piped: bool,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
@@ -85,16 +87,25 @@ pub(super) fn analyze_simple_command(
 
     for file in &tokenized.output_files {
         inspect_output_file(file, acc);
+        // `>&'$(command)'` runs the command in spite of the quotes.
+        if has_quoted_command(file) {
+            analyze_expansions(file, depth + 1, acc);
+        }
     }
     for input in &tokenized.here_strings {
         analyze_recursive(input, PayloadSource::Input, depth + 1, acc);
     }
     // A command can follow a `)`, as in `case x in x) command` and `name() { command`.
-    for tokens in tokenized
+    let mut parts = tokenized
         .tokens
         .split(|token| token.is_operator && token.text == ")")
-    {
-        analyze_words(tokens, tokenized, depth, acc);
+        .enumerate()
+        .peekable();
+    while let Some((index, tokens)) = parts.next() {
+        let ends_with_paren = parts.peek().is_some() || tokenized.ends_with_paren;
+        // The patterns of a `case` stand before a `)`, as in `*.c|*.h) command`.
+        let can_be_pattern = acc.has_case && (ends_with_paren || (index == 0 && is_piped));
+        analyze_words(tokens, tokenized, can_be_pattern, depth, acc);
     }
 }
 
@@ -102,6 +113,7 @@ pub(super) fn analyze_simple_command(
 fn analyze_words(
     shell_tokens: &[ShellToken],
     stage: &TokenizedStage,
+    can_be_pattern: bool,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
@@ -117,8 +129,10 @@ fn analyze_words(
             idx += 1;
             continue;
         }
-        // `function name { command` and `coproc NAME { command`.
-        let names_group = args.get(1).is_some_and(|next| next == "{" || next == "(");
+        // `function name { command` and `coproc NAME if command`.
+        let names_group = args
+            .get(1)
+            .is_some_and(|next| begins_compound_command(next));
         if names_group && matches!(token.as_str(), "function" | "coproc") {
             idx += 2;
             continue;
@@ -138,9 +152,13 @@ fn analyze_words(
             );
             return;
         }
-        // `[` is a program of its own, and `*.txt)` alone can be a pattern of a `case`.
+        // The first operand of a `[[` on the line before.
+        if has_command_in_subscript(token) {
+            analyze_expansions(token, depth + 1, acc);
+        }
+        // `[` is a program of its own.
         acc.has_case |= token == "case";
-        let is_case_pattern = acc.has_case && args.is_empty();
+        let is_case_pattern = can_be_pattern && args.is_empty();
         if shell_token.has_pattern && !matches!(token.as_str(), "[" | "[[") && !is_case_pattern {
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
@@ -407,9 +425,29 @@ fn inspect_command_text(
                 analyze_recursive(&code, PayloadSource::Input, depth + 1, acc);
             }
         }
+        // They run the command in a subscript such as `a[$(command)]`, even if quotes protect it.
+        "[" | "[[" | "declare" | "export" | "let" | "local" | "mapfile" | "printf" | "read"
+        | "readarray" | "readonly" | "test" | "typeset" | "unset" | "wait" => {
+            for arg in args.iter().filter(|arg| has_command_in_subscript(arg)) {
+                analyze_expansions(arg, depth + 1, acc);
+            }
+            return false;
+        }
         _ => return false,
     }
     true
+}
+
+/// Whether the text has a `[` with a substitution behind it.
+fn has_command_in_subscript(text: &str) -> bool {
+    text.split_once('[')
+        .is_some_and(|(_, subscript)| has_quoted_command(subscript))
+}
+
+/// Whether the text has a substitution that quotes protected from the shell. One that they did not
+/// protect is empty here.
+fn has_quoted_command(text: &str) -> bool {
+    text.replace("$()", "").contains("$(") || text.replace("``", "").contains('`')
 }
 
 /// Analyze the commands behind `-exec`, `-execdir`, `-ok` and `-okdir`.
@@ -439,7 +477,7 @@ fn inspect_find_actions(
         if !acc.may_nest(depth + 1) {
             return;
         }
-        analyze_words(command, stage, depth + 1, acc);
+        analyze_words(command, stage, false, depth + 1, acc);
         rest = after;
     }
 }

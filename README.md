@@ -16,7 +16,7 @@ It exposes one tool, `shell`:
 - Terminal control sequences are removed from the output.
 - Commands cannot prompt on the terminal. Without the sandbox, one that tries, such as `sudo` asking for a password, stops until the timeout.
 - In the sandbox, background processes are killed when the command exits. Without it, they keep running and their later output is not collected. If one still had the output open, the result says so and sets `output_incomplete`.
-- Commands containing forbidden control characters are refused. Other detected risks are reported in the result and do not block the command. A command that is too long or too deeply nested to analyze fully, or that has a quote without a clear end, is reported as critical.
+- Commands containing forbidden control characters are refused. Other detected risks are reported in the result and do not block the command. A command that is too long or too deeply nested to analyze fully, or that shells read differently, for example because of a quote without a clear end, is reported as critical.
 - The terminal UI asks before every command unless you pass `--auto-approve` or `--yolo`. The prompt shows the command with secrets redacted. Long commands are cut, with a note of how many bytes are missing. All arguments together show at most 4 KiB.
 - `oms-next run` and `oms-next acp` refuse commands unless you pass `--auto-approve` (or `--yolo` with `run`).
 
