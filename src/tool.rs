@@ -2,23 +2,27 @@
 //! execution with strict timeouts, bounded stdout/stderr capture, clean environment control,
 //! and pre-spawn control-character refusal (RFC-0001 §4.3, §4.4 Slot 3).
 
-use crate::policy::{
-    analyze_shell_command, ShellCommandAnalysis, POSIX_SHELL_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE,
+use std::{
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined_with_stdio, ConfinementPolicy, StdioConfig};
+use oms_confinement::{ConfinementPolicy, StdioConfig, spawn_confined_with_stdio};
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
+    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
+    ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::policy::{
+    POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE, analyze_shell_command,
+};
 
 /// Canonical tool identifier advertised by [`ShellTool`].
 pub const SHELL_TOOL_ID: &str = "shell";
@@ -77,10 +81,7 @@ impl ShellToolConfig {
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             default_max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             allowed_env: vec![
-                (
-                    "PATH".to_owned(),
-                    "/usr/local/bin:/usr/bin:/bin".to_owned(),
-                ),
+                ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
                 ("HOME".to_owned(), home_str),
                 ("LANG".to_owned(), "C.UTF-8".to_owned()),
                 ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
@@ -399,12 +400,11 @@ impl ShellTool {
             .with_allow_network(self.config.allow_network)
             .with_allow_subprocess(true);
 
-        let mut child = spawn_confined_with_stdio(
-            &policy,
-            ["-c", command],
-            StdioConfig::NullStdinPipedOutputs,
-        )
-        .map_err(|e| SdkError::CapabilityDenied(format!("confinement spawn failed: {e}")))?;
+        let mut child =
+            spawn_confined_with_stdio(&policy, ["-c", command], StdioConfig::NullStdinPipedOutputs)
+                .map_err(|e| {
+                    SdkError::CapabilityDenied(format!("confinement spawn failed: {e}"))
+                })?;
 
         let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
         let stdout_task = child.take_stdout().map(|out| {
@@ -525,9 +525,7 @@ fn build_output(
         if !rendered.is_empty() && !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        rendered.push_str(&format!(
-            "[output truncated to {max_output_bytes} bytes]"
-        ));
+        rendered.push_str(&format!("[output truncated to {max_output_bytes} bytes]"));
     }
     let is_error = outcome.timed_out || outcome.exit_code != Some(0);
     if rendered.is_empty() && is_error {
@@ -638,10 +636,8 @@ impl Tool for ShellTool {
             ));
         }
 
-        let input: ShellInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid shell tool arguments: {e}"))
-            })?;
+        let input: ShellInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid shell tool arguments: {e}")))?;
 
         if input.command.trim().is_empty() {
             return Err(SdkError::InvalidArgument(
@@ -662,9 +658,7 @@ impl Tool for ShellTool {
         let timeout_ms = match input.timeout_ms {
             None => self.config.default_timeout_ms,
             Some(0) => {
-                return Err(SdkError::InvalidArgument(
-                    "timeout_ms must be >= 1".into(),
-                ));
+                return Err(SdkError::InvalidArgument("timeout_ms must be >= 1".into()));
             }
             Some(ms) => ms.min(MAX_TIMEOUT_MS),
         };

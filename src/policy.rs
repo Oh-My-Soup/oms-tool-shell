@@ -7,12 +7,13 @@
 //! Produces an immutable [`ShellCommandAnalysis`] with user-facing [`ApprovalSeverity`]
 //! (UX ordering only) alongside derived resource-scoped [`CapabilitySpec`] requirements.
 
+use std::collections::BTreeSet;
+
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, FsConstraints, NetworkProtocol, RedirectPolicy,
     ResourceHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// Default opaque handle representing the authorized workspace root.
 pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
@@ -222,7 +223,9 @@ fn detect_blocked_control_chars(cmd: &str) -> Option<String> {
             return Some("raw ESC escape character (U+001B)".to_owned());
         }
         if is_bidi_control(ch) {
-            return Some(format!("Unicode bidirectional control character (U+{cp:04X})"));
+            return Some(format!(
+                "Unicode bidirectional control character (U+{cp:04X})"
+            ));
         }
         if (cp < 0x20 && !matches!(ch, '\t' | '\n' | '\r')) || cp == 0x7F {
             return Some(format!("non-POSIX C0 control character (U+{cp:04X})"));
@@ -327,9 +330,16 @@ struct ShellScan {
 enum ScanFrame {
     SingleQuote,
     DoubleQuote,
-    CmdSubst { start_idx: usize, paren_depth: usize },
-    ArithSubst { paren_depth: usize },
-    Backtick { start_idx: usize },
+    CmdSubst {
+        start_idx: usize,
+        paren_depth: usize,
+    },
+    ArithSubst {
+        paren_depth: usize,
+    },
+    Backtick {
+        start_idx: usize,
+    },
 }
 
 /// Stack-based quote- and substitution-aware scan splitting a command line into list clauses
@@ -1150,10 +1160,7 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
     }
 
     // Trim trailing standalone grouping delimiters `)` / `}` so `(rm -rf /)` exposes `/` cleanly.
-    while matches!(
-        filtered.last().map(|t| t.text.as_str()),
-        Some(")" | "}")
-    ) {
+    while matches!(filtered.last().map(|t| t.text.as_str()), Some(")" | "}")) {
         filtered.pop();
     }
 
@@ -1363,7 +1370,8 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
             }
             (i < tokens.len()).then_some(i)
         }
-        "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox" | "time" => {
+        "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
+        | "time" => {
             while i < tokens.len() && tokens[i].starts_with('-') {
                 i += 1;
             }
@@ -1749,8 +1757,8 @@ fn has_short_or_long_exec_flag(
             return true;
         }
         if arg.starts_with("--") {
-            let takes_next = !arg.contains('=')
-                && value_taking_long_flags.iter().any(|vf| arg == vf);
+            let takes_next =
+                !arg.contains('=') && value_taking_long_flags.iter().any(|vf| arg == vf);
             i += if takes_next { 2 } else { 1 };
             continue;
         }
@@ -1857,7 +1865,10 @@ fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAcc
     // 2. Filesystem/disk formatting & shredding tools (`mkfs`, `mkfs.*`, `wipefs`, `fdisk`, `parted`, `shred`).
     if bin == "mkfs"
         || bin.starts_with("mkfs.")
-        || matches!(bin, "mke2fs" | "wipefs" | "fdisk" | "parted" | "sfdisk" | "shred")
+        || matches!(
+            bin,
+            "mke2fs" | "wipefs" | "fdisk" | "parted" | "sfdisk" | "shred"
+        )
     {
         acc.needs_fs_write = true;
         acc.add_risk(

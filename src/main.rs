@@ -3,12 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
-use oms_tool_shell::{build_rpc_server, ShellExecutionMode, ShellToolConfig};
-use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::Duration;
+use oms_tool_shell::{ShellExecutionMode, ShellToolConfig, build_rpc_server};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
@@ -79,8 +77,9 @@ where
 
     let workspace_dir = match workspace_dir {
         Some(dir) => dir,
-        None => env::current_dir()
-            .map_err(|e| format!("failed to determine current directory: {e}"))?,
+        None => {
+            env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?
+        }
     };
 
     Ok(CliOptions {

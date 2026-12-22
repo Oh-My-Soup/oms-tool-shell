@@ -13,20 +13,19 @@
 pub mod policy;
 pub mod tool;
 
-pub use policy::{
-    analyze_shell_command, ShellCommandAnalysis, ShellRisk, POSIX_SHELL_PROGRAM_HANDLE,
-    WORKSPACE_ROOT_HANDLE,
-};
-pub use tool::{
-    ShellExecutionMode, ShellTool, ShellToolConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
-    MAX_OUTPUT_BYTES_CAP, MAX_TIMEOUT_MS, SHELL_TOOL_ID,
-};
+use std::sync::Arc;
 
 use oms_contracts::{ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
+use oms_sdk::{RpcToolServer, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
+pub use policy::{
+    POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, ShellRisk, WORKSPACE_ROOT_HANDLE,
+    analyze_shell_command,
+};
+pub use tool::{
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, MAX_TIMEOUT_MS,
+    SHELL_TOOL_ID, ShellExecutionMode, ShellTool, ShellToolConfig,
+};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-shell";
