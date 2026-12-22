@@ -4,12 +4,6 @@
 
 #![cfg(unix)]
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    reason = "test code"
-)]
 
 use std::{
     fs,

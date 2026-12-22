@@ -977,11 +977,11 @@ async fn rpc_tool_server_client_roundtrip_over_stdio_binary() {
 }
 
 // ============================================================================
-// Security Regression Tests (H6, H7)
+// Commands and paths that try to get past the checks
 // ============================================================================
 
 #[test]
-fn h6_shell_policy_catches_grouping_keywords_pipe_stderr_ifs_nested_quotes_and_exec_flags() {
+fn analyzer_catches_grouping_keywords_pipe_stderr_ifs_nested_quotes_and_exec_flags() {
     // 1. Subshell / brace grouping and shell keywords around dangerous commands
     for (cmd, expected_kind) in [
         ("(rm -rf /)", "destructive"),
@@ -1257,7 +1257,7 @@ fn analyzer_leaves_everyday_commands_alone() {
 
 #[cfg(unix)] // Making a link needs a privilege on Windows.
 #[tokio::test]
-async fn h7_working_subdir_symlink_escape_rejected_fail_closed() {
+async fn a_working_subdir_that_leaves_the_workspace_is_refused() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().expect("tempdir");
