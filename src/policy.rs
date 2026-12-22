@@ -15,6 +15,7 @@ mod host_system;
 mod inline_code;
 mod launcher;
 mod risk;
+mod simple_command;
 mod structure_scan;
 mod tokenizer;
 
