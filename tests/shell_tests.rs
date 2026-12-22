@@ -1214,6 +1214,7 @@ fn a_command_that_shells_read_differently_is_critical() {
         ">\\\n&1 rm -rf /",
         "x=(a > '\nrm -rf /\n')",
         "x=(a",
+        "x=()rm -rf /",
     ] {
         assert_eq!(
             analyze_shell_command(command).severity,

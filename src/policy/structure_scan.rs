@@ -581,10 +581,12 @@ impl<'a> Scanner<'a> {
         match ch {
             '\n' if self.is_in_array => self.take(1),
             ')' if self.is_in_array => {
-                // What follows directly still belongs to the word.
+                // What follows directly still belongs to the word for bash. For ksh and zsh, it is
+                // the start of a command.
                 self.is_in_array = false;
                 self.is_word_start = false;
                 self.take(1);
+                self.scan.has_unclear_end |= self.peek(0).is_some_and(|next| !ends_word(next));
             }
             '\n' => {
                 self.pos += 1;
