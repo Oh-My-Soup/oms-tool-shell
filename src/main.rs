@@ -2,6 +2,7 @@
 //! (RFC-0001 v5, §4.4 Slot 3, Phase 2).
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -48,12 +49,12 @@ where
                 .ok_or_else(|| "missing value for --timeout-ms".to_owned())?;
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--timeout-ms=") {
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else if arg == "--max-output-bytes" {
             let val = iter
@@ -61,12 +62,12 @@ where
                 .ok_or_else(|| "missing value for --max-output-bytes".to_owned())?;
             max_output_bytes = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-output-bytes `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-output-bytes `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--max-output-bytes=") {
             max_output_bytes = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-output-bytes `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-output-bytes `{val}`: {error}"))?,
             );
         } else if arg == "--confined" {
             confined = true;
@@ -77,9 +78,8 @@ where
 
     let workspace_dir = match workspace_dir {
         Some(dir) => dir,
-        None => {
-            env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?
-        }
+        None => env::current_dir()
+            .map_err(|error| format!("failed to determine current directory: {error}"))?,
     };
 
     Ok(CliOptions {
@@ -94,7 +94,7 @@ where
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -103,7 +103,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(opts) => opts,
         Err(msg) => {
             eprintln!("oms-tool-shell: {msg}");
             return ExitCode::from(2);

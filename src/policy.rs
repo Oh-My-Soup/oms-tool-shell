@@ -89,7 +89,7 @@ impl ShellCommandAnalysis {
             || self
                 .risks
                 .iter()
-                .any(|r| matches!(r, ShellRisk::BlockedControlChars { .. }))
+                .any(|risk| matches!(risk, ShellRisk::BlockedControlChars { .. }))
     }
 
     /// Returns `true` if any detected risk satisfies `predicate`.
@@ -159,8 +159,16 @@ pub fn analyze_shell_command(cmd: &str) -> ShellCommandAnalysis {
 
     // 4. Derive resource-scoped capabilities.
     let mut derived_capabilities = Vec::new();
+    #[expect(
+        clippy::expect_used,
+        reason = "the constant is a short, non-empty handle without NUL bytes"
+    )]
     let shell_handle =
         ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE).expect("static handle is valid");
+    #[expect(
+        clippy::expect_used,
+        reason = "the constant is a short, non-empty handle without NUL bytes"
+    )]
     let workspace_handle =
         ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle is valid");
 
@@ -254,7 +262,7 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
     }
 
     // Check fork bomb signature early.
-    let compact: String = cmd.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: String = cmd.chars().filter(|ch| !ch.is_whitespace()).collect();
     if compact.contains(":(){:|:&};:") || compact.contains(":(){:|:&};") {
         acc.add_risk(
             ShellRisk::DestructiveCommand {
@@ -303,7 +311,7 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
 
         // Detect pipe-to-shell / pipe-to-interpreter across multi-stage pipelines.
         if pipeline.len() >= 2 {
-            for downstream in &pipeline[1..] {
+            for downstream in pipeline.iter().skip(1) {
                 let tokenized = tokenize_command(downstream);
                 if let Some(target) = unwrap_pipe_shell_target(&tokenized.tokens) {
                     acc.add_risk(
@@ -342,6 +350,12 @@ enum ScanFrame {
     },
 }
 
+fn previous_char(chars: &[char], idx: usize) -> Option<char> {
+    idx.checked_sub(1)
+        .and_then(|previous| chars.get(previous))
+        .copied()
+}
+
 /// Stack-based quote- and substitution-aware scan splitting a command line into list clauses
 /// (`;`, `&&`, `||`, `\n`) and pipelines (`|`, `|&`), tracking nested `$(...)` quote stacks,
 /// and extracting `$(...)`, `` `...` ``, `<(...)`/`>(...)`, and `<<<` payloads for recursive analysis.
@@ -360,9 +374,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
     let mut has_output_redirection = false;
     let mut has_backgrounding = false;
 
-    while i < len {
-        let ch = chars[i];
-
+    while let Some(&ch) = chars.get(i) {
         match stack.last().copied() {
             Some(ScanFrame::SingleQuote) => {
                 current_stage.push(ch);
@@ -373,9 +385,9 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 continue;
             }
             Some(ScanFrame::DoubleQuote) => {
-                if ch == '\\' && i + 1 < len {
+                if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                     current_stage.push(ch);
-                    current_stage.push(chars[i + 1]);
+                    current_stage.push(next);
                     i += 2;
                     continue;
                 }
@@ -392,8 +404,8 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     i += 1;
                     continue;
                 }
-                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
-                    if i + 2 < len && chars[i + 2] == '(' {
+                if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                    if chars.get(i + 2) == Some(&'(') {
                         stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
                         current_stage.push_str("$((");
                         i += 3;
@@ -413,13 +425,17 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 continue;
             }
             Some(ScanFrame::Backtick { start_idx }) => {
-                if ch == '\\' && i + 1 < len {
+                if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                     current_stage.push(ch);
-                    current_stage.push(chars[i + 1]);
+                    current_stage.push(next);
                     i += 2;
                     continue;
                 }
                 if ch == '`' {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
+                    )]
                     let payload: String = chars[start_idx..i].iter().collect();
                     nested_payloads.push(payload);
                     stack.pop();
@@ -432,9 +448,9 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 continue;
             }
             Some(ScanFrame::ArithSubst { paren_depth }) => {
-                if ch == '\\' && i + 1 < len {
+                if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                     current_stage.push(ch);
-                    current_stage.push(chars[i + 1]);
+                    current_stage.push(next);
                     i += 2;
                     continue;
                 }
@@ -457,8 +473,8 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     i += 1;
                     continue;
                 }
-                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
-                    if i + 2 < len && chars[i + 2] == '(' {
+                if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                    if chars.get(i + 2) == Some(&'(') {
                         stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
                         current_stage.push_str("$((");
                         i += 3;
@@ -474,8 +490,8 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     continue;
                 }
                 if ch == '(' {
-                    if let Some(ScanFrame::ArithSubst { paren_depth: d }) = stack.last_mut() {
-                        *d += 1;
+                    if let Some(ScanFrame::ArithSubst { paren_depth: depth }) = stack.last_mut() {
+                        *depth += 1;
                     }
                     current_stage.push(ch);
                     i += 1;
@@ -483,12 +499,13 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 }
                 if ch == ')' {
                     if paren_depth > 0 {
-                        if let Some(ScanFrame::ArithSubst { paren_depth: d }) = stack.last_mut() {
-                            *d -= 1;
+                        if let Some(ScanFrame::ArithSubst { paren_depth: depth }) = stack.last_mut()
+                        {
+                            *depth -= 1;
                         }
                         current_stage.push(ch);
                         i += 1;
-                    } else if i + 1 < len && chars[i + 1] == ')' {
+                    } else if chars.get(i + 1) == Some(&')') {
                         stack.pop();
                         current_stage.push_str("))");
                         i += 2;
@@ -507,9 +524,9 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 start_idx,
                 paren_depth,
             }) => {
-                if ch == '\\' && i + 1 < len {
+                if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                     current_stage.push(ch);
-                    current_stage.push(chars[i + 1]);
+                    current_stage.push(next);
                     i += 2;
                     continue;
                 }
@@ -532,8 +549,8 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     i += 1;
                     continue;
                 }
-                if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
-                    if i + 2 < len && chars[i + 2] == '(' {
+                if ch == '$' && chars.get(i + 1) == Some(&'(') {
+                    if chars.get(i + 2) == Some(&'(') {
                         stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
                         current_stage.push_str("$((");
                         i += 3;
@@ -548,7 +565,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     }
                     continue;
                 }
-                if matches!(ch, '<' | '>') && i + 1 < len && chars[i + 1] == '(' {
+                if matches!(ch, '<' | '>') && chars.get(i + 1) == Some(&'(') {
                     has_command_substitution = true;
                     stack.push(ScanFrame::CmdSubst {
                         start_idx: i + 2,
@@ -560,8 +577,11 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     continue;
                 }
                 if ch == '(' {
-                    if let Some(ScanFrame::CmdSubst { paren_depth: d, .. }) = stack.last_mut() {
-                        *d += 1;
+                    if let Some(ScanFrame::CmdSubst {
+                        paren_depth: depth, ..
+                    }) = stack.last_mut()
+                    {
+                        *depth += 1;
                     }
                     current_stage.push(ch);
                     i += 1;
@@ -569,10 +589,17 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 }
                 if ch == ')' {
                     if paren_depth > 0 {
-                        if let Some(ScanFrame::CmdSubst { paren_depth: d, .. }) = stack.last_mut() {
-                            *d -= 1;
+                        if let Some(ScanFrame::CmdSubst {
+                            paren_depth: depth, ..
+                        }) = stack.last_mut()
+                        {
+                            *depth -= 1;
                         }
                     } else {
+                        #[expect(
+                            clippy::indexing_slicing,
+                            reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
+                        )]
                         let payload: String = chars[start_idx..i].iter().collect();
                         nested_payloads.push(payload);
                         stack.pop();
@@ -589,9 +616,9 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
         }
 
         // Top-level unquoted context (`stack.is_empty()`).
-        if ch == '\\' && i + 1 < len {
+        if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
             current_stage.push(ch);
-            current_stage.push(chars[i + 1]);
+            current_stage.push(next);
             i += 2;
             continue;
         }
@@ -610,9 +637,9 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
             continue;
         }
 
-        if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+        if ch == '#' && previous_char(&chars, i).is_none_or(char::is_whitespace) {
             // Comment until newline.
-            while i < len && chars[i] != '\n' {
+            while chars.get(i).is_some_and(|next| *next != '\n') {
                 i += 1;
             }
             continue;
@@ -626,8 +653,8 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
             continue;
         }
 
-        if ch == '$' && i + 1 < len && chars[i + 1] == '(' {
-            if i + 2 < len && chars[i + 2] == '(' {
+        if ch == '$' && chars.get(i + 1) == Some(&'(') {
+            if chars.get(i + 2) == Some(&'(') {
                 stack.push(ScanFrame::ArithSubst { paren_depth: 0 });
                 current_stage.push_str("$((");
                 i += 3;
@@ -644,7 +671,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
         }
 
         // Process substitution: `<(...)` or `>(...)`
-        if matches!(ch, '<' | '>') && i + 1 < len && chars[i + 1] == '(' {
+        if matches!(ch, '<' | '>') && chars.get(i + 1) == Some(&'(') {
             has_command_substitution = true;
             stack.push(ScanFrame::CmdSubst {
                 start_idx: i + 2,
@@ -657,7 +684,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
         }
 
         // Here-string `<<<`: capture its payload for recursive classification!
-        if ch == '<' && i + 2 < len && chars[i + 1] == '<' && chars[i + 2] == '<' {
+        if ch == '<' && chars.get(i + 1) == Some(&'<') && chars.get(i + 2) == Some(&'<') {
             current_stage.push_str("<<<");
             i += 3;
             let (raw_slice, payload, next_i) = extract_herestring_word(&chars, i);
@@ -671,10 +698,10 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
 
         // Output redirection: `>`, `>>`, `>|`, `&>`, `&>>` (excluding harmless fd dups like `2>&1`, `>&2`, `>&-`).
         if ch == '>' {
-            let is_fd_dup = i + 1 < len
-                && chars[i + 1] == '&'
-                && i + 2 < len
-                && (chars[i + 2].is_ascii_digit() || chars[i + 2] == '-');
+            let is_fd_dup = chars.get(i + 1) == Some(&'&')
+                && chars
+                    .get(i + 2)
+                    .is_some_and(|next| next.is_ascii_digit() || *next == '-');
             if !is_fd_dup {
                 has_output_redirection = true;
             }
@@ -685,7 +712,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
 
         // Pipe (`|` or `|&`) vs logical OR (`||`).
         if ch == '|' {
-            if i + 1 < len && chars[i + 1] == '|' {
+            if chars.get(i + 1) == Some(&'|') {
                 push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
                 i += 2;
                 continue;
@@ -695,29 +722,25 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                 current_pipeline.push(trimmed);
             }
             current_stage.clear();
-            i += if i + 1 < len && chars[i + 1] == '&' {
-                2
-            } else {
-                1
-            };
+            i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 };
             continue;
         }
 
         // Background (`&`) vs logical AND (`&&`) vs combined redirect (`&>`).
         if ch == '&' {
-            if i + 1 < len && chars[i + 1] == '&' {
+            if chars.get(i + 1) == Some(&'&') {
                 push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
                 i += 2;
                 continue;
             }
-            if i + 1 < len && chars[i + 1] == '>' {
+            if chars.get(i + 1) == Some(&'>') {
                 has_output_redirection = true;
                 current_stage.push(ch);
-                current_stage.push(chars[i + 1]);
+                current_stage.push('>');
                 i += 2;
                 continue;
             }
-            let prev_is_redir = i > 0 && matches!(chars[i - 1], '>' | '<');
+            let prev_is_redir = matches!(previous_char(&chars, i), Some('>' | '<'));
             if !prev_is_redir {
                 has_backgrounding = true;
                 push_stage_and_pipeline(&mut current_stage, &mut current_pipeline, &mut pipelines);
@@ -743,7 +766,7 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
             ScanFrame::CmdSubst { start_idx, .. } | ScanFrame::Backtick { start_idx }
                 if start_idx < len =>
             {
-                nested_payloads.push(chars[start_idx..len].iter().collect());
+                nested_payloads.push(chars.iter().skip(start_idx).collect());
             }
             _ => {}
         }
@@ -762,20 +785,18 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
 
 /// Extract a single here-string word following `<<<`, returning `(raw_chars, unquoted_payload, next_idx)`.
 fn extract_herestring_word(chars: &[char], start: usize) -> (String, String, usize) {
-    let len = chars.len();
     let mut i = start;
     let mut raw = String::new();
     let mut payload = String::new();
 
-    while i < len && matches!(chars[i], ' ' | '\t') {
-        raw.push(chars[i]);
+    while let Some(&blank @ (' ' | '\t')) = chars.get(i) {
+        raw.push(blank);
         i += 1;
     }
 
     let mut in_single = false;
     let mut in_double = false;
-    while i < len {
-        let ch = chars[i];
+    while let Some(&ch) = chars.get(i) {
         if in_single {
             raw.push(ch);
             if ch == '\'' {
@@ -787,10 +808,10 @@ fn extract_herestring_word(chars: &[char], start: usize) -> (String, String, usi
             continue;
         }
         if in_double {
-            if ch == '\\' && i + 1 < len {
+            if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                 raw.push(ch);
-                raw.push(chars[i + 1]);
-                payload.push(chars[i + 1]);
+                raw.push(next);
+                payload.push(next);
                 i += 2;
                 continue;
             }
@@ -803,10 +824,10 @@ fn extract_herestring_word(chars: &[char], start: usize) -> (String, String, usi
             i += 1;
             continue;
         }
-        if ch == '\\' && i + 1 < len {
+        if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
             raw.push(ch);
-            raw.push(chars[i + 1]);
-            payload.push(chars[i + 1]);
+            raw.push(next);
+            payload.push(next);
             i += 2;
             continue;
         }
@@ -860,38 +881,22 @@ struct TokenizedStage {
 }
 
 fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
-    let len = chars.len();
-    if idx >= len || chars[idx] != '$' {
-        return false;
+    let is_name_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    match chars.get(idx..) {
+        // `$IFS` (not followed by alphanumeric or `_`)
+        Some(['$', 'I', 'F', 'S', rest @ ..]) => {
+            rest.first().is_none_or(|next| !is_name_char(*next))
+        }
+        // `${IFS}` or `${IFS:...}` / `${IFS-...}`
+        Some(['$', '{', 'I', 'F', 'S', next, ..]) => !is_name_char(*next),
+        _ => false,
     }
-    // `$IFS` (not followed by alphanumeric or `_`)
-    if idx + 3 < len
-        && chars[idx + 1] == 'I'
-        && chars[idx + 2] == 'F'
-        && chars[idx + 3] == 'S'
-        && (idx + 4 >= len || !(chars[idx + 4].is_ascii_alphanumeric() || chars[idx + 4] == '_'))
-    {
-        return true;
-    }
-    // `${IFS}` or `${IFS:...}` / `${IFS-...}`
-    if idx + 4 < len
-        && chars[idx + 1] == '{'
-        && chars[idx + 2] == 'I'
-        && chars[idx + 3] == 'F'
-        && chars[idx + 4] == 'S'
-        && (idx + 5 < len && !chars[idx + 5].is_ascii_alphanumeric() && chars[idx + 5] != '_')
-    {
-        return true;
-    }
-    false
 }
 
 fn starts_var_expansion(chars: &[char], idx: usize) -> bool {
-    let len = chars.len();
-    if idx + 1 >= len || chars[idx] != '$' {
+    let Some(&['$', next, ..]) = chars.get(idx..) else {
         return false;
-    }
-    let next = chars[idx + 1];
+    };
     next == '{'
         || next == '('
         || next.is_ascii_alphabetic()
@@ -910,8 +915,7 @@ fn expand_unquoted_ifs(stage: &str) -> String {
     let mut in_single = false;
     let mut in_double = false;
 
-    while i < len {
-        let ch = chars[i];
+    while let Some(&ch) = chars.get(i) {
         if in_single {
             out.push(ch);
             if ch == '\'' {
@@ -921,9 +925,9 @@ fn expand_unquoted_ifs(stage: &str) -> String {
             continue;
         }
         if in_double {
-            if ch == '\\' && i + 1 < len {
+            if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
                 out.push(ch);
-                out.push(chars[i + 1]);
+                out.push(next);
                 i += 2;
                 continue;
             }
@@ -934,9 +938,9 @@ fn expand_unquoted_ifs(stage: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == '\\' && i + 1 < len {
+        if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
             out.push(ch);
-            out.push(chars[i + 1]);
+            out.push(next);
             i += 2;
             continue;
         }
@@ -954,9 +958,9 @@ fn expand_unquoted_ifs(stage: &str) -> String {
         }
         if starts_ifs_expansion(&chars, i) {
             out.push(' ');
-            if i + 1 < len && chars[i + 1] == '{' {
+            if chars.get(i + 1) == Some(&'{') {
                 i += 2;
-                while i < len && chars[i] != '}' {
+                while chars.get(i).is_some_and(|next| *next != '}') {
                     i += 1;
                 }
                 if i < len {
@@ -978,7 +982,6 @@ fn expand_unquoted_ifs(stage: &str) -> String {
 /// and their immediate target tokens so command/arg inspection stays accurate.
 fn tokenize_command(stage: &str) -> TokenizedStage {
     let chars: Vec<char> = stage.chars().collect();
-    let len = chars.len();
     let mut i = 0usize;
     let mut raw_tokens: Vec<ShellToken> = Vec::new();
     let mut cur = String::new();
@@ -1002,8 +1005,7 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
             }
         };
 
-    while i < len {
-        let ch = chars[i];
+    while let Some(&ch) = chars.get(i) {
         if in_single {
             if ch == '\'' {
                 in_single = false;
@@ -1014,8 +1016,8 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
             continue;
         }
         if in_double {
-            if ch == '\\' && i + 1 < len {
-                cur.push(chars[i + 1]);
+            if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
+                cur.push(next);
                 i += 2;
                 continue;
             }
@@ -1031,8 +1033,8 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
             continue;
         }
 
-        if ch == '\\' && i + 1 < len {
-            cur.push(chars[i + 1]);
+        if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
+            cur.push(next);
             i += 2;
             continue;
         }
@@ -1053,7 +1055,7 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
         }
 
         // Preserve `$(...)`, `<(...)`, `>(...)` as part of the current token rather than splitting parens.
-        if (ch == '$' || ch == '<' || ch == '>') && i + 1 < len && chars[i + 1] == '(' {
+        if (ch == '$' || ch == '<' || ch == '>') && chars.get(i + 1) == Some(&'(') {
             if ch == '$' {
                 cur_var = true;
             }
@@ -1097,7 +1099,7 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
         }
 
         if matches!(ch, '>' | '<') && subst_paren_depth == 0 {
-            if !cur.is_empty() && !cur.chars().all(|c| c.is_ascii_digit()) {
+            if !cur.is_empty() && !cur.chars().all(|digit| digit.is_ascii_digit()) {
                 flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
             } else {
                 cur.clear();
@@ -1108,8 +1110,8 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
             let mut op = String::new();
             op.push(ch);
             i += 1;
-            while i < len && matches!(chars[i], '>' | '<' | '&' | '|' | '-') {
-                op.push(chars[i]);
+            while let Some(&next @ ('>' | '<' | '&' | '|' | '-')) = chars.get(i) {
+                op.push(next);
                 i += 1;
             }
             if op == "<<<" {
@@ -1141,8 +1143,7 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
     // Filter out redirection operators and their target filenames.
     let mut filtered = Vec::with_capacity(raw_tokens.len());
     let mut idx = 0usize;
-    while idx < raw_tokens.len() {
-        let tok = &raw_tokens[idx];
+    while let Some(tok) = raw_tokens.get(idx) {
         if tok.text.starts_with('>') || tok.text.starts_with('<') || tok.text.starts_with("&>") {
             // If redirection has no attached target (like `>` followed by `out.txt`), skip target too.
             if matches!(
@@ -1160,7 +1161,10 @@ fn tokenize_command(stage: &str) -> TokenizedStage {
     }
 
     // Trim trailing standalone grouping delimiters `)` / `}` so `(rm -rf /)` exposes `/` cleanly.
-    while matches!(filtered.last().map(|t| t.text.as_str()), Some(")" | "}")) {
+    while matches!(
+        filtered.last().map(|tok| tok.text.as_str()),
+        Some(")" | "}")
+    ) {
         filtered.pop();
     }
 
@@ -1201,8 +1205,10 @@ fn is_env_assignment(token: &str) -> bool {
         && name
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn is_posix_shell(bin: &str) -> bool {
@@ -1231,7 +1237,7 @@ fn is_python_bin(bin: &str) -> bool {
         return true;
     }
     if let Some(rest) = bin.strip_prefix("python") {
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
     } else {
         false
     }
@@ -1254,12 +1260,14 @@ fn is_pipe_interpreter(bin: &str) -> bool {
 /// `sudo`/`env`/`command`/`builtin`/`exec`/`nice`) to check if stdin is being piped
 /// directly into a shell or script interpreter.
 fn unwrap_pipe_shell_target(tokens: &[ShellToken]) -> Option<String> {
-    let text_tokens: Vec<String> = tokens.iter().map(|t| t.text.clone()).collect();
+    let text_tokens: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
     let mut hops = 0usize;
-    while idx < text_tokens.len() && hops < 16 {
+    while hops < 16 {
         hops += 1;
-        let tok = &text_tokens[idx];
+        let Some(tok) = text_tokens.get(idx) else {
+            break;
+        };
         if is_env_assignment(tok) || is_grouping_or_shell_prefix_keyword(tok) {
             idx += 1;
             continue;
@@ -1282,8 +1290,7 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
     let mut i = start_idx + 1;
     match bin {
         "sudo" | "doas" | "su" | "pkexec" | "runuser" => {
-            while i < tokens.len() {
-                let arg = &tokens[i];
+            while let Some(arg) = tokens.get(i) {
                 if arg == "--" {
                     i += 1;
                     break;
@@ -1319,8 +1326,7 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
             (i < tokens.len()).then_some(i)
         }
         "env" => {
-            while i < tokens.len() {
-                let arg = &tokens[i];
+            while let Some(arg) = tokens.get(i) {
                 if arg == "--" || arg == "-" {
                     i += 1;
                     break;
@@ -1342,11 +1348,8 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
             (i < tokens.len()).then_some(i)
         }
         "timeout" | "gtimeout" => {
-            while i < tokens.len() && tokens[i].starts_with('-') {
-                let takes_val = matches!(
-                    tokens[i].as_str(),
-                    "-s" | "--signal" | "-k" | "--kill-after"
-                );
+            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
+                let takes_val = matches!(flag.as_str(), "-s" | "--signal" | "-k" | "--kill-after");
                 i += if takes_val { 2 } else { 1 };
             }
             // Skip duration positional.
@@ -1354,16 +1357,16 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
             (i < tokens.len()).then_some(i)
         }
         "nice" => {
-            while i < tokens.len() && tokens[i].starts_with('-') {
-                let takes_val = matches!(tokens[i].as_str(), "-n" | "--adjustment");
+            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
+                let takes_val = matches!(flag.as_str(), "-n" | "--adjustment");
                 i += if takes_val { 2 } else { 1 };
             }
             (i < tokens.len()).then_some(i)
         }
         "stdbuf" => {
-            while i < tokens.len() && tokens[i].starts_with('-') {
+            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
                 let takes_val = matches!(
-                    tokens[i].as_str(),
+                    flag.as_str(),
                     "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
                 );
                 i += if takes_val { 2 } else { 1 };
@@ -1372,14 +1375,14 @@ fn skip_launcher_prefix(bin: &str, tokens: &[String], start_idx: usize) -> Optio
         }
         "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
         | "time" => {
-            while i < tokens.len() && tokens[i].starts_with('-') {
+            while tokens.get(i).is_some_and(|token| token.starts_with('-')) {
                 i += 1;
             }
             (i < tokens.len()).then_some(i)
         }
         "exec" => {
-            while i < tokens.len() && tokens[i].starts_with('-') {
-                let takes_val = tokens[i] == "-a";
+            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
+                let takes_val = flag == "-a";
                 i += if takes_val { 2 } else { 1 };
             }
             (i < tokens.len()).then_some(i)
@@ -1398,7 +1401,7 @@ fn analyze_simple_command(
 
     // Escalate unquoted `$IFS` / `${IFS}` obfuscation to at least High and re-classify
     // after expanding `$IFS` into word separators so `rm${IFS}-rf${IFS}/` classifies as Critical!
-    if shell_tokens.iter().any(|t| t.has_unquoted_ifs) {
+    if shell_tokens.iter().any(|tok| tok.has_unquoted_ifs) {
         acc.add_risk(
             ShellRisk::LauncherWrapper {
                 wrapper: "$IFS".to_owned(),
@@ -1411,18 +1414,24 @@ fn analyze_simple_command(
         }
     }
 
-    let tokens: Vec<String> = shell_tokens.iter().map(|t| t.text.clone()).collect();
+    let tokens: Vec<String> = shell_tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
     let mut unwrap_hops = 0usize;
-    while idx < tokens.len() && unwrap_hops < 16 {
+    while unwrap_hops < 16 {
         unwrap_hops += 1;
-        if is_env_assignment(&tokens[idx]) || is_grouping_or_shell_prefix_keyword(&tokens[idx]) {
+        let (Some(shell_token), Some((token, args))) = (
+            shell_tokens.get(idx),
+            tokens.get(idx..).and_then(<[String]>::split_first),
+        ) else {
+            break;
+        };
+        if is_env_assignment(token) || is_grouping_or_shell_prefix_keyword(token) {
             idx += 1;
             continue;
         }
 
         // Dynamic variable expansion in command-head position (`$cmd ...`, `${CMD} ...`) -> escalate to High!
-        if shell_tokens[idx].has_var_expansion {
+        if shell_token.has_var_expansion {
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
                     wrapper: "dynamic-command".to_owned(),
@@ -1432,8 +1441,7 @@ fn analyze_simple_command(
             return;
         }
 
-        let bin = command_basename(&tokens[idx]);
-        let args = &tokens[idx + 1..];
+        let bin = command_basename(token);
 
         // Track network-capable commands.
         if matches!(
@@ -1465,11 +1473,11 @@ fn analyze_simple_command(
 
         // `env` launcher wrapper (when wrapping a target command or using `-S`/`--split-string`).
         if bin == "env" {
-            let has_split_flag = args.iter().any(|a| {
-                a == "-S"
-                    || a == "--split-string"
-                    || a.starts_with("--split-string=")
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('S'))
+            let has_split_flag = args.iter().any(|arg| {
+                arg == "-S"
+                    || arg == "--split-string"
+                    || arg.starts_with("--split-string=")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('S'))
             });
             let next_cmd = skip_launcher_prefix(bin, &tokens, idx);
             if has_split_flag || next_cmd.is_some() {
@@ -1563,7 +1571,7 @@ fn analyze_simple_command(
                     },
                     format!("detected nested shell wrapper `{bin} -c`"),
                 );
-                if let Some(code) = payload {
+                if let ShellCodeArg::Code(code) = payload {
                     analyze_recursive(code, depth + 1, acc);
                 }
             }
@@ -1684,7 +1692,7 @@ fn analyze_simple_command(
         if bin == "find" {
             if args
                 .iter()
-                .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+                .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
             {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
@@ -1702,21 +1710,31 @@ fn analyze_simple_command(
     }
 }
 
-fn find_shell_c_payload(args: &[String]) -> Option<Option<&str>> {
+enum ShellCodeArg<'a> {
+    Code(&'a str),
+    Missing,
+}
+
+impl<'a> ShellCodeArg<'a> {
+    fn at(args: &'a [String], idx: usize) -> Self {
+        args.get(idx).map_or(Self::Missing, |code| Self::Code(code))
+    }
+}
+
+fn find_shell_c_payload(args: &[String]) -> Option<ShellCodeArg<'_>> {
     let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
+    while let Some(arg) = args.get(i) {
         if arg == "--" {
             break;
         }
         if arg == "-c" || arg == "--command" {
-            return Some(args.get(i + 1).map(String::as_str));
+            return Some(ShellCodeArg::at(args, i + 1));
         }
         if let Some(rest) = arg.strip_prefix("--command=") {
-            return Some(Some(rest));
+            return Some(ShellCodeArg::Code(rest));
         }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c') {
-            return Some(args.get(i + 1).map(String::as_str));
+        if short_flag_cluster(arg).is_some_and(|flags| flags.contains('c')) {
+            return Some(ShellCodeArg::at(args, i + 1));
         }
         // Stop scanning options at first non-option positional.
         if !arg.starts_with('-') && !arg.starts_with('+') {
@@ -1734,6 +1752,11 @@ fn find_shell_c_payload(args: &[String]) -> Option<Option<&str>> {
     None
 }
 
+fn short_flag_cluster(arg: &str) -> Option<&str> {
+    arg.strip_prefix('-')
+        .filter(|flags| !flags.starts_with('-'))
+}
+
 fn has_short_or_long_exec_flag(
     args: &[String],
     short_flags: &[char],
@@ -1742,8 +1765,7 @@ fn has_short_or_long_exec_flag(
     value_taking_long_flags: &[&str],
 ) -> bool {
     let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
+    while let Some(arg) = args.get(i) {
         if arg == "--" {
             break;
         }
@@ -1763,13 +1785,13 @@ fn has_short_or_long_exec_flag(
             continue;
         }
         // Short flag cluster (e.g. `-W`, `-Wignore`, `-r`, `-uc`)
-        let flag_chars: Vec<char> = arg[1..].chars().collect();
+        let flag_chars: Vec<char> = arg.chars().skip(1).collect();
         let mut consumes_next = false;
-        for (pos, &c) in flag_chars.iter().enumerate() {
-            if short_flags.contains(&c) {
+        for (pos, flag) in flag_chars.iter().enumerate() {
+            if short_flags.contains(flag) {
                 return true;
             }
-            if value_taking_short_flags.contains(&c) {
+            if value_taking_short_flags.contains(flag) {
                 // If this value-taking flag is the last char in the token (e.g. `-W ignore`),
                 // the following argument belongs to this option rather than being a script file;
                 // otherwise the remainder of this token is its attached value (e.g. `-Wignore`).
@@ -1809,11 +1831,11 @@ fn is_mutating_command(bin: &str, args: &[String]) -> bool {
     {
         return true;
     }
-    if bin == "sed" && args.iter().any(|a| a == "-i" || a.starts_with("-i")) {
+    if bin == "sed" && args.iter().any(|arg| arg == "-i" || arg.starts_with("-i")) {
         return true;
     }
     if bin == "git" {
-        if let Some(sub) = args.iter().find(|a| !a.starts_with('-')) {
+        if let Some(sub) = args.iter().find(|arg| !arg.starts_with('-')) {
             return matches!(
                 sub.as_str(),
                 "reset" | "clean" | "checkout" | "switch" | "commit" | "push" | "merge" | "rebase"
@@ -1839,11 +1861,11 @@ fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAcc
                 recursive = true;
             } else if arg == "--force" {
                 force = true;
-            } else if arg.starts_with('-') && !arg.starts_with("--") {
-                if arg[1..].contains('r') || arg[1..].contains('R') {
+            } else if let Some(flags) = short_flag_cluster(arg) {
+                if flags.contains('r') || flags.contains('R') {
                     recursive = true;
                 }
-                if arg[1..].contains('f') {
+                if flags.contains('f') {
                     force = true;
                 }
             } else if matches!(arg.as_str(), "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}") {
@@ -1851,7 +1873,7 @@ fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAcc
             }
         }
 
-        if (recursive && force) || (recursive && dangerous_target) || dangerous_target {
+        if (recursive && force) || dangerous_target {
             acc.add_risk(
                 ShellRisk::DestructiveCommand {
                     pattern: "rm -rf".to_owned(),
@@ -1885,7 +1907,7 @@ fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAcc
         acc.needs_fs_write = true;
         if args
             .iter()
-            .any(|a| a.starts_with("of=/dev/") || a == "of=/")
+            .any(|arg| arg.starts_with("of=/dev/") || arg == "of=/")
         {
             acc.add_risk(
                 ShellRisk::DestructiveCommand {
@@ -1899,12 +1921,12 @@ fn inspect_destructive_command(bin: &str, args: &[String], acc: &mut AnalysisAcc
 
     // 4. Recursive `chmod` / `chown` targeting root `/`.
     if matches!(bin, "chmod" | "chown") {
-        let recursive = args.iter().any(|a| {
-            a == "-R"
-                || a == "--recursive"
-                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('R'))
+        let recursive = args.iter().any(|arg| {
+            arg == "-R"
+                || arg == "--recursive"
+                || short_flag_cluster(arg).is_some_and(|flags| flags.contains('R'))
         });
-        let targets_root = args.iter().any(|a| a == "/" || a == "/*");
+        let targets_root = args.iter().any(|arg| arg == "/" || arg == "/*");
         if recursive && targets_root {
             acc.needs_fs_write = true;
             acc.add_risk(

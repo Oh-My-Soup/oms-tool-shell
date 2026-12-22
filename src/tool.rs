@@ -3,6 +3,7 @@
 //! and pre-spawn control-character refusal (RFC-0001 §4.3, §4.4 Slot 3).
 
 use std::{
+    fmt::Write as _,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -157,12 +158,10 @@ impl BoundedCapture {
     fn push_stdout(&mut self, chunk: &[u8]) {
         self.total_seen_stdout = self.total_seen_stdout.saturating_add(chunk.len() as u64);
         let remaining = self.limit.saturating_sub(self.total_captured);
-        let take = remaining.min(chunk.len());
-        if take > 0 {
-            self.stdout.extend_from_slice(&chunk[..take]);
-            self.total_captured += take;
-        }
-        if take < chunk.len() {
+        let (kept, dropped) = chunk.split_at(remaining.min(chunk.len()));
+        self.stdout.extend_from_slice(kept);
+        self.total_captured += kept.len();
+        if !dropped.is_empty() {
             self.truncated = true;
         }
     }
@@ -170,12 +169,10 @@ impl BoundedCapture {
     fn push_stderr(&mut self, chunk: &[u8]) {
         self.total_seen_stderr = self.total_seen_stderr.saturating_add(chunk.len() as u64);
         let remaining = self.limit.saturating_sub(self.total_captured);
-        let take = remaining.min(chunk.len());
-        if take > 0 {
-            self.stderr.extend_from_slice(&chunk[..take]);
-            self.total_captured += take;
-        }
-        if take < chunk.len() {
+        let (kept, dropped) = chunk.split_at(remaining.min(chunk.len()));
+        self.stderr.extend_from_slice(kept);
+        self.total_captured += kept.len();
+        if !dropped.is_empty() {
             self.truncated = true;
         }
     }
@@ -189,17 +186,21 @@ async fn drain_stream<R: AsyncRead + Unpin>(
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf).await {
-            Ok(0) => break,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "a read never reports more bytes than the buffer holds"
+                )]
+                let chunk = &buf[..n];
                 if let Ok(mut guard) = capture.lock() {
                     if is_stdout {
-                        guard.push_stdout(&buf[..n]);
+                        guard.push_stdout(chunk);
                     } else {
-                        guard.push_stderr(&buf[..n]);
+                        guard.push_stderr(chunk);
                     }
                 }
             }
-            Err(_) => break,
         }
     }
 }
@@ -229,9 +230,9 @@ impl ShellTool {
                 base.display()
             )));
         }
-        let canon_base = std::fs::canonicalize(base).map_err(|e| {
+        let canon_base = std::fs::canonicalize(base).map_err(|error| {
             SdkError::InvalidArgument(format!(
-                "failed canonicalizing workspace_dir `{}`: {e}",
+                "failed canonicalizing workspace_dir `{}`: {error}",
                 base.display()
             ))
         })?;
@@ -252,15 +253,15 @@ impl ShellTool {
                         rel.as_str()
                     ))
                 })?;
-                let canon_candidate = std::fs::canonicalize(&candidate).map_err(|e| {
+                let canon_candidate = std::fs::canonicalize(&candidate).map_err(|error| {
                     if meta.file_type().is_symlink() {
                         SdkError::CapabilityDenied(format!(
-                            "working_subdir `{}` is an unresolvable or escaping symlink: {e}",
+                            "working_subdir `{}` is an unresolvable or escaping symlink: {error}",
                             rel.as_str()
                         ))
                     } else {
                         SdkError::NotFound(format!(
-                            "working_subdir `{}` does not exist within workspace: {e}",
+                            "working_subdir `{}` does not exist within workspace: {error}",
                             rel.as_str()
                         ))
                     }
@@ -303,6 +304,10 @@ impl ShellTool {
         }
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the outcome is already decided, so draining output and stopping the child are best effort, and kill_on_drop retries the kill"
+    )]
     async fn run_clean_env(
         &self,
         command: &str,
@@ -321,13 +326,13 @@ impl ShellTool {
             .kill_on_drop(true)
             .env_clear();
 
-        for (k, v) in &self.config.allowed_env {
-            cmd.env(k, v);
+        for (name, value) in &self.config.allowed_env {
+            cmd.env(name, value);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| SdkError::Internal(format!("failed to spawn shell command: {e}")))?;
+        let mut child = cmd.spawn().map_err(|error| {
+            SdkError::Internal(format!("failed to spawn shell command: {error}"))
+        })?;
 
         let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
         let stdout_task = child.stdout.take().map(|out| {
@@ -342,43 +347,47 @@ impl ShellTool {
         let outcome = tokio::select! {
             wait_res = child.wait() => {
                 let status = wait_res
-                    .map_err(|e| SdkError::Internal(format!("failed waiting on shell child: {e}")))?;
+                    .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
                 // Give stream drainers a short grace window to finish buffered pipe bytes.
-                if let Some(h) = stdout_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                if let Some(task) = stdout_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                 }
-                if let Some(h) = stderr_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                 }
                 RunDisposition::Exited(status)
             }
-            _ = tokio::time::sleep(timeout) => {
+            () = tokio::time::sleep(timeout) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if let Some(h) = stdout_task {
-                    h.abort();
+                if let Some(task) = stdout_task {
+                    task.abort();
                 }
-                if let Some(h) = stderr_task {
-                    h.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
                 }
                 RunDisposition::TimedOut
             }
-            _ = ctx.cancel.cancelled() => {
+            () = ctx.cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                if let Some(h) = stdout_task {
-                    h.abort();
+                if let Some(task) = stdout_task {
+                    task.abort();
                 }
-                if let Some(h) = stderr_task {
-                    h.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
                 }
                 RunDisposition::Cancelled
             }
         };
 
-        Ok(finalize_outcome(outcome, &capture))
+        Ok(finalize_outcome(&outcome, &capture))
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the outcome is already decided, so draining output and stopping the child are best effort, and dropping the confined child retries the kill"
+    )]
     async fn run_os_confined(
         &self,
         command: &str,
@@ -402,8 +411,8 @@ impl ShellTool {
 
         let mut child =
             spawn_confined_with_stdio(&policy, ["-c", command], StdioConfig::NullStdinPipedOutputs)
-                .map_err(|e| {
-                    SdkError::CapabilityDenied(format!("confinement spawn failed: {e}"))
+                .map_err(|error| {
+                    SdkError::CapabilityDenied(format!("confinement spawn failed: {error}"))
                 })?;
 
         let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
@@ -419,38 +428,38 @@ impl ShellTool {
         let outcome = tokio::select! {
             wait_res = child.wait() => {
                 let status = wait_res
-                    .map_err(|e| SdkError::Internal(format!("failed waiting on confined shell: {e}")))?;
-                if let Some(h) = stdout_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                    .map_err(|error| SdkError::Internal(format!("failed waiting on confined shell: {error}")))?;
+                if let Some(task) = stdout_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                 }
-                if let Some(h) = stderr_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                if let Some(task) = stderr_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                 }
                 RunDisposition::Exited(status)
             }
-            _ = tokio::time::sleep(timeout) => {
+            () = tokio::time::sleep(timeout) => {
                 let _ = child.kill_tree().await;
-                if let Some(h) = stdout_task {
-                    h.abort();
+                if let Some(task) = stdout_task {
+                    task.abort();
                 }
-                if let Some(h) = stderr_task {
-                    h.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
                 }
                 RunDisposition::TimedOut
             }
-            _ = ctx.cancel.cancelled() => {
+            () = ctx.cancel.cancelled() => {
                 let _ = child.kill_tree().await;
-                if let Some(h) = stdout_task {
-                    h.abort();
+                if let Some(task) = stdout_task {
+                    task.abort();
                 }
-                if let Some(h) = stderr_task {
-                    h.abort();
+                if let Some(task) = stderr_task {
+                    task.abort();
                 }
                 RunDisposition::Cancelled
             }
         };
 
-        Ok(finalize_outcome(outcome, &capture))
+        Ok(finalize_outcome(&outcome, &capture))
     }
 }
 
@@ -472,9 +481,13 @@ struct ProcessOutcome {
 }
 
 fn finalize_outcome(
-    disposition: RunDisposition,
+    disposition: &RunDisposition,
     capture: &Arc<Mutex<BoundedCapture>>,
 ) -> ProcessOutcome {
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned if a drain task already panicked while holding it"
+    )]
     let guard = capture.lock().expect("capture mutex not poisoned");
     let stdout = String::from_utf8_lossy(&guard.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&guard.stderr).into_owned();
@@ -495,8 +508,12 @@ fn finalize_outcome(
     }
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "writing to a String cannot fail"
+)]
 fn build_output(
-    outcome: ProcessOutcome,
+    outcome: &ProcessOutcome,
     analysis: &ShellCommandAnalysis,
     cwd: &Path,
     timeout_ms: u64,
@@ -517,15 +534,16 @@ fn build_output(
         if !rendered.is_empty() && !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        rendered.push_str(&format!(
+        let _ = write!(
+            rendered,
             "[command timed out after {timeout_ms}ms and was terminated]"
-        ));
+        );
     }
     if outcome.truncated {
         if !rendered.is_empty() && !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        rendered.push_str(&format!("[output truncated to {max_output_bytes} bytes]"));
+        let _ = write!(rendered, "[output truncated to {max_output_bytes} bytes]");
     }
     let is_error = outcome.timed_out || outcome.exit_code != Some(0);
     if rendered.is_empty() && is_error {
@@ -559,8 +577,16 @@ fn build_output(
 #[async_trait]
 impl Tool for ShellTool {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the constant is a short, non-empty handle without NUL bytes"
+        )]
         let shell_handle =
             ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE).expect("static handle valid");
+        #[expect(
+            clippy::expect_used,
+            reason = "the constant is a short, non-empty handle without NUL bytes"
+        )]
         let root_handle =
             ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
 
@@ -636,8 +662,10 @@ impl Tool for ShellTool {
             ));
         }
 
-        let input: ShellInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid shell tool arguments: {e}")))?;
+        let input: ShellInput =
+            serde_json::from_value(invocation.arguments_json.clone()).map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid shell tool arguments: {error}"))
+            })?;
 
         if input.command.trim().is_empty() {
             return Err(SdkError::InvalidArgument(
@@ -669,7 +697,7 @@ impl Tool for ShellTool {
                     "max_output_bytes must be >= 1".into(),
                 ));
             }
-            Some(b) => b.min(MAX_OUTPUT_BYTES_CAP),
+            Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
         };
         let cwd = self.resolve_cwd(input.working_subdir.as_deref())?;
 
@@ -711,7 +739,7 @@ impl Tool for ShellTool {
             .await?;
 
         Ok(build_output(
-            outcome,
+            &outcome,
             &analysis,
             &cwd,
             timeout_ms,
