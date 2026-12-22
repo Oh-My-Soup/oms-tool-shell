@@ -11,6 +11,7 @@
 mod analysis;
 mod control_chars;
 mod destructive;
+mod git_command;
 mod host_system;
 mod inline_code;
 mod launcher;

@@ -3,9 +3,12 @@
 mod macos;
 mod windows;
 
+use std::slice;
+
 use super::{
+    git_command::is_mutating_git_command,
     host_system::HostSystem,
-    inline_code::short_flag_cluster,
+    inline_code::{is_long_option, short_flag_cluster},
     risk::{AnalysisAccumulator, ShellRisk},
 };
 
@@ -30,22 +33,120 @@ pub(super) fn is_mutating_command(bin: &str, args: &[String]) -> bool {
             | "mkfs"
             | "fdisk"
             | "parted"
+            | "unlink"
+            | "rsync"
     ) || bin.starts_with("mkfs.")
     {
         return true;
     }
-    if bin == "sed" && args.iter().any(|arg| arg == "-i" || arg.starts_with("-i")) {
-        return true;
+    match bin {
+        "sed" => args.iter().any(|arg| edits_in_place(arg)),
+        "find" => args
+            .iter()
+            .any(|arg| arg == "-delete" || arg == "-fls" || arg.starts_with("-fprint")),
+        "git" => is_mutating_git_command(args),
+        _ => false,
     }
-    if bin == "git" {
-        if let Some(sub) = args.iter().find(|arg| !arg.starts_with('-')) {
-            return matches!(
-                sub.as_str(),
-                "reset" | "clean" | "checkout" | "switch" | "commit" | "push" | "merge" | "rebase"
-            );
+}
+
+/// Whether the option of `sed` is `-i`, alone or behind others as in `-Ei`.
+fn edits_in_place(arg: &str) -> bool {
+    is_long_option(arg, "--in-place")
+        || short_flag_cluster(arg).is_some_and(|flags| {
+            // The rest of the argument is the value of these.
+            flags
+                .split(['e', 'f', 'l'])
+                .next()
+                .is_some_and(|flags| flags.contains('i'))
+        })
+}
+
+/// Folders of the system, and those that contain the home directories.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "Applications",
+    "Library",
+    "System",
+    "Users",
+    "bin",
+    "boot",
+    "dev",
+    "etc",
+    "home",
+    "lib",
+    "lib64",
+    "opt",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "srv",
+    "sys",
+    "usr",
+    "var",
+];
+
+/// The parts of a path, without `.` and with every `..` resolved as far as the text allows. A path
+/// from the root begins with an empty part.
+fn path_parts(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    if path.starts_with('/') {
+        parts.push("");
+    }
+    for part in path.split('/') {
+        match (part, parts.last()) {
+            ("" | ".", _) | ("..", Some(&"")) => {}
+            ("..", Some(last)) if *last != ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
         }
     }
-    false
+    parts
+}
+
+/// Whether the path, or everything in it, is a folder that no command should change as a whole: the
+/// root, a folder of the system, a home directory or a parent of the current directory.
+fn is_protected_target(path: &str, system: HostSystem) -> bool {
+    let mut parts = path_parts(path);
+    if parts
+        .last()
+        .is_some_and(|last| !last.is_empty() && last.chars().all(|ch| matches!(ch, '*' | '.')))
+        && parts.last() != Some(&"..")
+    {
+        parts.pop();
+    }
+    let is_protected = match parts.as_slice() {
+        ["" | "$HOME" | "${HOME}"] | ["", "home" | "Users", _] => true,
+        ["", folder] => SYSTEM_FOLDERS.contains(folder),
+        [first] if first.starts_with('~') => true,
+        [first, rest @ ..] => *first == ".." && rest.iter().all(|part| *part == ".."),
+        [] => false,
+    };
+    is_protected || (system == HostSystem::Windows && windows::is_dangerous_target(path))
+}
+
+/// Devices that take or give data and hold none.
+const HARMLESS_DEVICES: &[&str] = &[
+    "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout", "tty",
+    "urandom", "zero",
+];
+
+/// Whether writing to the path can overwrite a disk.
+fn is_device(path: &str) -> bool {
+    matches!(path_parts(path).as_slice(), ["", "dev", device, ..] if !HARMLESS_DEVICES.contains(device))
+}
+
+/// Report output that goes straight to a device, as in `cat image > /dev/sda`.
+pub(super) fn inspect_output_file(path: &str, acc: &mut AnalysisAccumulator) {
+    if is_device(path) {
+        acc.needs_fs_write = true;
+        acc.add_risk(
+            ShellRisk::DestructiveCommand {
+                pattern: "> /dev/".to_owned(),
+            },
+            "detected destructive raw device write (`> /dev/...`)",
+        );
+    }
 }
 
 pub(super) fn inspect_destructive_command(
@@ -54,11 +155,6 @@ pub(super) fn inspect_destructive_command(
     acc: &mut AnalysisAccumulator,
 ) {
     let system = acc.system;
-    let is_system_root = |arg: &str| {
-        matches!(arg, "/" | "/*")
-            || (system == HostSystem::Windows && windows::is_dangerous_target(arg))
-    };
-
     // 1. `rm -rf` / recursive forced delete / deleting root or home.
     if bin == "rm" {
         acc.needs_fs_write = true;
@@ -70,9 +166,9 @@ pub(super) fn inspect_destructive_command(
             if arg == "--" {
                 continue;
             }
-            if arg == "--recursive" {
+            if is_long_option(arg, "--recursive") {
                 recursive = true;
-            } else if arg == "--force" {
+            } else if is_long_option(arg, "--force") {
                 force = true;
             } else if let Some(flags) = short_flag_cluster(arg) {
                 if flags.contains('r') || flags.contains('R') {
@@ -81,9 +177,7 @@ pub(super) fn inspect_destructive_command(
                 if flags.contains('f') {
                     force = true;
                 }
-            } else if is_system_root(arg)
-                || matches!(arg.as_str(), "~" | "~/" | "$HOME" | "${HOME}")
-            {
+            } else if is_protected_target(arg, system) {
                 dangerous_target = true;
             }
         }
@@ -104,7 +198,17 @@ pub(super) fn inspect_destructive_command(
         || bin.starts_with("mkfs.")
         || matches!(
             bin,
-            "mke2fs" | "wipefs" | "fdisk" | "parted" | "sfdisk" | "shred"
+            "blkdiscard"
+                | "cfdisk"
+                | "fdisk"
+                | "gdisk"
+                | "mke2fs"
+                | "mkswap"
+                | "parted"
+                | "sfdisk"
+                | "sgdisk"
+                | "shred"
+                | "wipefs"
         )
     {
         acc.needs_fs_write = true;
@@ -122,7 +226,8 @@ pub(super) fn inspect_destructive_command(
         acc.needs_fs_write = true;
         if args
             .iter()
-            .any(|arg| arg.starts_with("of=/dev/") || arg == "of=/")
+            .filter_map(|arg| arg.strip_prefix("of="))
+            .any(|file| matches!(path_parts(file).as_slice(), [""] | ["", "dev", _, ..]))
         {
             acc.add_risk(
                 ShellRisk::DestructiveCommand {
@@ -134,14 +239,36 @@ pub(super) fn inspect_destructive_command(
         return;
     }
 
-    // 4. Recursive `chmod` / `chown` targeting root `/`.
-    if matches!(bin, "chmod" | "chown") {
+    // `tee` and `cp` write to a device like a redirection does.
+    let written_files = match bin {
+        "tee" => args,
+        "cp" | "mv" => args
+            .split_last()
+            .map_or(&[][..], |(last, _)| slice::from_ref(last)),
+        _ => &[],
+    };
+    for file in written_files {
+        inspect_output_file(file, acc);
+    }
+
+    // `find` deletes everything that it finds, like `rm -r`.
+    if bin == "find" && args.iter().any(|arg| arg == "-delete") {
+        acc.add_risk(
+            ShellRisk::DestructiveCommand {
+                pattern: "find -delete".to_owned(),
+            },
+            "detected destructive `find -delete` operation",
+        );
+        return;
+    }
+
+    // 4. Recursive `chmod` / `chown` / `chgrp` of the root or another protected folder.
+    if matches!(bin, "chmod" | "chown" | "chgrp") {
         let recursive = args.iter().any(|arg| {
-            arg == "-R"
-                || arg == "--recursive"
+            is_long_option(arg, "--recursive")
                 || short_flag_cluster(arg).is_some_and(|flags| flags.contains('R'))
         });
-        let targets_root = args.iter().any(|arg| is_system_root(arg));
+        let targets_root = args.iter().any(|arg| is_protected_target(arg, system));
         if recursive && targets_root {
             acc.needs_fs_write = true;
             acc.add_risk(

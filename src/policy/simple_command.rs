@@ -2,16 +2,18 @@
 
 use super::{
     analysis::analyze_recursive,
-    destructive::{inspect_destructive_command, is_mutating_command},
+    destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
+    git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
-    inline_code::{ShellCodeArg, find_shell_c_payload, has_short_or_long_exec_flag},
+    inline_code::{ShellCodeArg, find_inline_code, find_shell_c_payload},
     launcher::{
-        is_env_assignment, is_foreign_shell, is_grouping_or_shell_prefix_keyword,
-        is_pipe_interpreter, is_posix_shell, is_privilege_wrapper, is_python_bin,
-        skip_launcher_prefix,
+        env_split_string, is_env_assignment, is_foreign_shell, is_grouping_or_shell_prefix_keyword,
+        is_pipe_interpreter, is_posix_shell, is_privilege_wrapper, skip_launcher_prefix,
+        split_assignment,
     },
     risk::{AnalysisAccumulator, ShellRisk},
-    tokenizer::{TokenizedStage, expand_unquoted_ifs},
+    structure_scan::PayloadSource,
+    tokenizer::{ShellToken, TokenizedStage, expand_unquoted_ifs},
 };
 
 /// Whether the command connects to other hosts. `command -v curl` and `curl --version` do not, and
@@ -29,18 +31,46 @@ fn is_network_command(bin: &str, args: &[String]) -> bool {
     }
 }
 
+/// Variables that make another program load and run a file.
+const CODE_LOADING_VARIABLES: &[&str] = &[
+    "BASH_ENV",
+    "DYLD_INSERT_LIBRARIES",
+    "LD_AUDIT",
+    "LD_PRELOAD",
+];
+
+/// Whether programs run the value of the variable as a command, as `git` does with `GIT_PAGER`.
+fn holds_command(variable: &str) -> bool {
+    [
+        "ASKPASS", "COMMAND", "DIFF", "EDITOR", "PAGER", "SSH", "VISUAL",
+    ]
+    .iter()
+    .any(|ending| variable.ends_with(ending))
+}
+
+fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisAccumulator) {
+    if CODE_LOADING_VARIABLES.contains(&name) {
+        acc.add_risk(
+            ShellRisk::LauncherWrapper {
+                wrapper: name.to_owned(),
+            },
+            format!("detected `{name}`, which makes programs run the code of a file"),
+        );
+    } else if holds_command(name) {
+        analyze_recursive(value, PayloadSource::Input, depth + 1, acc);
+    }
+}
+
+/// Analyze one stage of a pipeline: its redirections and the commands in it.
 pub(super) fn analyze_simple_command(
     raw_stage: &str,
     tokenized: &TokenizedStage,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let shell_tokens = &tokenized.tokens;
-    let system = acc.system;
-
     // Escalate unquoted `$IFS` / `${IFS}` obfuscation to at least High and re-classify
     // after expanding `$IFS` into word separators so `rm${IFS}-rf${IFS}/` classifies as Critical!
-    if shell_tokens.iter().any(|tok| tok.has_unquoted_ifs) {
+    if tokenized.tokens.iter().any(|tok| tok.has_unquoted_ifs) {
         acc.add_risk(
             ShellRisk::LauncherWrapper {
                 wrapper: "$IFS".to_owned(),
@@ -49,28 +79,74 @@ pub(super) fn analyze_simple_command(
         );
         let expanded = expand_unquoted_ifs(raw_stage);
         if expanded != raw_stage {
-            analyze_recursive(&expanded, depth + 1, acc);
+            analyze_recursive(&expanded, PayloadSource::Input, depth + 1, acc);
         }
     }
 
+    for file in &tokenized.output_files {
+        inspect_output_file(file, acc);
+    }
+    for input in &tokenized.here_strings {
+        analyze_recursive(input, PayloadSource::Input, depth + 1, acc);
+    }
+    // A command can follow a `)`, as in `case x in x) command` and `name() { command`.
+    for tokens in tokenized
+        .tokens
+        .split(|token| token.is_operator && token.text == ")")
+    {
+        analyze_words(tokens, tokenized, depth, acc);
+    }
+}
+
+/// Analyze a program with its arguments, behind any number of keywords, assignments and launchers.
+fn analyze_words(
+    shell_tokens: &[ShellToken],
+    stage: &TokenizedStage,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    let system = acc.system;
     let tokens: Vec<String> = shell_tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
     while let (Some(shell_token), Some((token, args))) = (
         shell_tokens.get(idx),
         tokens.get(idx..).and_then(<[String]>::split_first),
     ) {
-        if is_env_assignment(token) || is_grouping_or_shell_prefix_keyword(token) {
+        if let Some((name, value)) = split_assignment(token) {
+            inspect_assignment(name, value, depth, acc);
+            idx += 1;
+            continue;
+        }
+        // `function name { command` and `coproc NAME { command`.
+        let names_group = args.get(1).is_some_and(|next| next == "{" || next == "(");
+        if names_group && matches!(token.as_str(), "function" | "coproc") {
+            idx += 2;
+            continue;
+        }
+        if is_grouping_or_shell_prefix_keyword(token) {
             idx += 1;
             continue;
         }
 
-        // Dynamic variable expansion in command-head position (`$cmd ...`, `${CMD} ...`) -> escalate to High!
+        // The shell chooses the program when it runs (`$cmd ...`, `r? ...`) -> escalate to High!
         if shell_token.has_var_expansion {
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
                     wrapper: "dynamic-command".to_owned(),
                 },
                 "detected dynamic variable expansion in command-head position",
+            );
+            return;
+        }
+        // `[` is a program of its own, and `*.txt)` alone can be a pattern of a `case`.
+        acc.has_case |= token == "case";
+        let is_case_pattern = acc.has_case && args.is_empty();
+        if shell_token.has_pattern && !matches!(token.as_str(), "[" | "[[") && !is_case_pattern {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "pattern".to_owned(),
+                },
+                "detected a file name pattern in command-head position",
             );
             return;
         }
@@ -97,53 +173,39 @@ pub(super) fn analyze_simple_command(
                 },
                 format!("detected privilege escalation wrapper `{bin}`"),
             );
-            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
-                idx = next_idx;
-                continue;
+            // `su user -c 'command'`
+            if matches!(bin, "su" | "runuser") {
+                let mut words = args.iter().skip_while(|arg| *arg != "-c");
+                if let Some(code) = words.nth(1) {
+                    analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
+                }
             }
+        }
+
+        // Commands that take the text of another command.
+        if inspect_command_text(bin, args, depth, acc) {
             return;
         }
 
-        // `env` launcher wrapper (when wrapping a target command or using `-S`/`--split-string`).
+        // `env` launcher wrapper when wrapping a target command.
         if bin == "env" {
-            let next_cmd = skip_launcher_prefix(bin, &tokens, idx);
-            // Look for the flag only when no command follows, so that a long chain of `env` does
-            // not read all remaining arguments at every step.
-            if next_cmd.is_some()
-                || args.iter().any(|arg| {
-                    arg == "-S"
-                        || arg == "--split-string"
-                        || arg.starts_with("--split-string=")
-                        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('S'))
-                })
-            {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: "env".to_owned(),
-                    },
-                    "detected `env` launcher wrapper",
-                );
-            }
-            if let Some(next_idx) = next_cmd {
-                idx = next_idx;
-                continue;
-            }
-            return;
-        }
-
-        // `eval` / `exec` / `xargs` launcher wrappers.
-        if bin == "eval" {
+            let next_cmd = skip_launcher_prefix(bin, &tokens, idx).filter(|next_idx| {
+                tokens
+                    .iter()
+                    .skip(*next_idx)
+                    .any(|token| !is_env_assignment(token))
+            });
+            let Some(next_idx) = next_cmd else {
+                return;
+            };
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
-                    wrapper: "eval".to_owned(),
+                    wrapper: "env".to_owned(),
                 },
-                "detected dynamic shell `eval` execution",
+                "detected `env` launcher wrapper",
             );
-            let joined = args.join(" ");
-            if !joined.is_empty() {
-                analyze_recursive(&joined, depth + 1, acc);
-            }
-            return;
+            idx = next_idx;
+            continue;
         }
         if bin == "exec" {
             acc.add_risk(
@@ -152,11 +214,6 @@ pub(super) fn analyze_simple_command(
                 },
                 "detected process-replacing `exec` wrapper",
             );
-            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
-                idx = next_idx;
-                continue;
-            }
-            return;
         }
         if bin == "xargs" {
             acc.add_risk(
@@ -165,38 +222,37 @@ pub(super) fn analyze_simple_command(
                 },
                 "detected `xargs` indirect command launcher",
             );
-            return;
         }
 
-        // Other transparent launchers (`timeout`, `nice`, `nohup`, `setsid`, `stdbuf`, `busybox`, `command`, `builtin`).
-        if matches!(
-            bin,
-            "timeout"
-                | "gtimeout"
-                | "nice"
-                | "nohup"
-                | "setsid"
-                | "stdbuf"
-                | "busybox"
-                | "command"
-                | "builtin"
-        ) || (system == HostSystem::Windows && bin == "winpty")
-        {
-            if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
-                idx = next_idx;
-                continue;
+        // The options and the program of a launcher, such as `timeout`, `nice` and `sudo`.
+        if let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) {
+            // `flock file -c 'command'`
+            if let (true, Some([flag, code, ..])) = (bin == "flock", tokens.get(next_idx..)) {
+                if flag == "-c" || flag == "--command" {
+                    analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
+                    return;
+                }
             }
-            return;
+            idx = next_idx;
+            continue;
         }
 
-        // Feeding a here-string `<<<` into a shell or script interpreter executes inline code!
-        if tokenized.has_herestring && is_pipe_interpreter(bin, system) {
-            acc.add_risk(
-                ShellRisk::LauncherWrapper {
-                    wrapper: format!("{bin} <<<"),
-                },
-                format!("detected here-string execution into interpreter `{bin} <<<`"),
-            );
+        // Feeding a here-string `<<<` or a here-document `<<` into a shell or script interpreter
+        // executes inline code!
+        if is_pipe_interpreter(bin, system) {
+            for (operator, name, is_used) in [
+                ("<<<", "here-string", !stage.here_strings.is_empty()),
+                ("<<", "here-document", stage.has_here_document),
+            ] {
+                if is_used {
+                    acc.add_risk(
+                        ShellRisk::LauncherWrapper {
+                            wrapper: format!("{bin} {operator}"),
+                        },
+                        format!("detected {name} execution into interpreter `{bin} {operator}`"),
+                    );
+                }
+            }
         }
 
         if is_foreign_shell(bin, system) {
@@ -221,164 +277,169 @@ pub(super) fn analyze_simple_command(
                     format!("detected nested shell wrapper `{bin} -c`"),
                 );
                 if let ShellCodeArg::Code(code) = payload {
-                    analyze_recursive(code, depth + 1, acc);
+                    analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
                 }
             }
             return;
         }
 
-        // Python inline execution (`python -c`, `python3 -W ignore -c`).
-        if is_python_bin(bin, system) {
-            if has_short_or_long_exec_flag(
-                args,
-                &['c'],
-                &[],
-                &['W', 'X', 'Q'],
-                &["--check-hash-based-pycs"],
-            ) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: format!("{bin} -c"),
-                    },
-                    format!("detected inline interpreter execution `{bin} -c`"),
-                );
-            }
-            return;
-        }
-
         // AppleScript, which can run shell commands and ask for an administrator password.
-        if system == HostSystem::Macos && bin == "osascript" {
-            if args.iter().any(|arg| {
+        if system == HostSystem::Macos
+            && bin == "osascript"
+            && args.iter().any(|arg| {
                 arg.to_ascii_lowercase()
                     .contains("with administrator privileges")
-            }) {
-                acc.add_risk(
-                    ShellRisk::PrivilegeEscalation {
-                        wrapper: "osascript".to_owned(),
-                    },
-                    "detected AppleScript that asks for administrator privileges",
-                );
-            }
-            if has_short_or_long_exec_flag(args, &['e'], &[], &['l', 's'], &[]) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: "osascript -e".to_owned(),
-                    },
-                    "detected inline interpreter execution `osascript -e`",
-                );
-            }
+            })
+        {
+            acc.add_risk(
+                ShellRisk::PrivilegeEscalation {
+                    wrapper: "osascript".to_owned(),
+                },
+                "detected AppleScript that asks for administrator privileges",
+            );
+        }
+
+        // Code in an argument (`python -c`, `perl -e`, `node -r fs -e`).
+        if let Some(wrapper) = find_inline_code(bin, args, system) {
+            let reason = format!("detected inline interpreter execution `{wrapper}`");
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: wrapper.into_owned(),
+                },
+                reason,
+            );
             return;
         }
 
-        // Perl inline execution (`perl -e`, `perl -E`).
-        if bin == "perl" {
-            if has_short_or_long_exec_flag(
-                args,
-                &['e', 'E'],
-                &[],
-                &['I', 'M', 'm', 'x', 'C', 'd'],
-                &[],
-            ) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: "perl -e".to_owned(),
-                    },
-                    "detected inline interpreter execution `perl -e`",
-                );
-            }
-            return;
-        }
-
-        // Node/Bun/Ruby/Lua/PHP inline execution (`node -r fs -e`, `node --eval`, etc.).
-        if matches!(bin, "node" | "nodejs" | "bun") {
-            if has_short_or_long_exec_flag(
-                args,
-                &['e', 'p'],
-                &["--eval", "--print"],
-                &['r', 'C'],
-                &[
-                    "--require",
-                    "--import",
-                    "--loader",
-                    "--experimental-loader",
-                    "--conditions",
-                    "--env-file",
-                    "--env-file-if-exists",
-                    "--inspect",
-                    "--inspect-brk",
-                    "--max-old-space-size",
-                    "--openssl-config",
-                    "--redirect-warnings",
-                    "--title",
-                    "--v8-pool-size",
-                    "--watch-path",
-                    "--preload",
-                    "--cwd",
-                    "--config",
-                ],
-            ) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: format!("{bin} -e"),
-                    },
-                    format!("detected inline interpreter execution `{bin} -e`"),
-                );
-            }
-            return;
-        }
-        if matches!(bin, "ruby" | "lua" | "luajit") {
-            if has_short_or_long_exec_flag(
-                args,
-                &['e'],
-                &["--eval"],
-                &['I', 'r', 'C', 'E', 'F', 'K', 'l'],
-                &["--encoding", "--external-encoding", "--internal-encoding"],
-            ) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: format!("{bin} -e"),
-                    },
-                    format!("detected inline interpreter execution `{bin} -e`"),
-                );
-            }
-            return;
-        }
-        if bin == "php" {
-            if has_short_or_long_exec_flag(
-                args,
-                &['r', 'R', 'B', 'E'],
-                &[],
-                &['c', 'd', 'z'],
-                &["--define", "--php-ini"],
-            ) {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: "php -r".to_owned(),
-                    },
-                    "detected inline interpreter execution `php -r`",
-                );
-            }
-            return;
-        }
-
-        // `find ... -exec / -execdir / -ok / -okdir`
         if bin == "find" {
-            if args
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-            {
-                acc.add_risk(
-                    ShellRisk::LauncherWrapper {
-                        wrapper: "find -exec".to_owned(),
-                    },
-                    "detected `find -exec` command launcher",
-                );
-            }
-            return;
+            inspect_find_actions(
+                shell_tokens.get(idx..).unwrap_or_default(),
+                stage,
+                depth,
+                acc,
+            );
         }
 
         // Destructive commands (`rm -rf`, `mkfs`, `dd of=/dev/`, etc.).
         inspect_destructive_command(bin, args, acc);
         return;
+    }
+}
+
+/// Analyze the commands that a program takes as text, such as those of `eval`, `trap` and `watch`.
+/// Returns `true` if the program does nothing else.
+fn inspect_command_text(
+    bin: &str,
+    args: &[String],
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) -> bool {
+    let analyze = |code: &str, acc: &mut AnalysisAccumulator| {
+        analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
+    };
+    match bin {
+        "eval" => {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "eval".to_owned(),
+                },
+                "detected dynamic shell `eval` execution",
+            );
+            let words = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+            analyze(&words.join(" "), acc);
+        }
+        "env" => {
+            let Some(code) = env_split_string(args) else {
+                return false;
+            };
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "env".to_owned(),
+                },
+                "detected `env` launcher wrapper",
+            );
+            analyze(&code, acc);
+        }
+        "alias" => {
+            for (_, code) in args.iter().filter_map(|arg| arg.split_once('=')) {
+                analyze(code, acc);
+            }
+        }
+        "trap" => {
+            if let Some(code) = args.iter().find(|arg| !arg.starts_with('-')) {
+                analyze(code, acc);
+            }
+        }
+        "script" => {
+            if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
+                analyze(code, acc);
+            }
+        }
+        // They join their arguments and run the text in a shell, on this or another computer.
+        "watch" | "ssh" => {
+            let words: Vec<String> = [bin.to_owned()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect();
+            if let Some(start) = skip_launcher_prefix(bin, &words, 0) {
+                analyze(&words.get(start..).unwrap_or_default().join(" "), acc);
+            }
+            // `ssh -o ProxyCommand=…` runs a command on this computer.
+            for arg in args {
+                let option = arg.strip_prefix("-o").unwrap_or(arg);
+                if let Some((name, code)) = option.split_once(['=', ' ']) {
+                    if name.trim().to_ascii_lowercase().ends_with("command") {
+                        analyze(code, acc);
+                    }
+                }
+            }
+        }
+        "git" => {
+            if has_hidden_setting(args) {
+                acc.add_risk(
+                    ShellRisk::LauncherWrapper {
+                        wrapper: "git --config-env".to_owned(),
+                    },
+                    "detected a Git setting from the environment, which can name a command",
+                );
+            }
+            for code in embedded_commands(args) {
+                analyze_recursive(&code, PayloadSource::Input, depth + 1, acc);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Analyze the commands behind `-exec`, `-execdir`, `-ok` and `-okdir`.
+fn inspect_find_actions(
+    tokens: &[ShellToken],
+    stage: &TokenizedStage,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    let is_action =
+        |token: &ShellToken| matches!(token.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+    let mut rest = tokens;
+    while let Some(action) = rest.iter().position(is_action) {
+        acc.add_risk(
+            ShellRisk::LauncherWrapper {
+                wrapper: "find -exec".to_owned(),
+            },
+            "detected `find -exec` command launcher",
+        );
+        rest = rest.get(action + 1..).unwrap_or_default();
+        let end = rest
+            .iter()
+            .position(|token| matches!(token.text.as_str(), ";" | "+"))
+            .unwrap_or(rest.len());
+        let (command, after) = rest.split_at(end);
+        // The command of a `find` can be another `find`.
+        if !acc.may_nest(depth + 1) {
+            return;
+        }
+        analyze_words(command, stage, depth + 1, acc);
+        rest = after;
     }
 }

@@ -1,45 +1,175 @@
 //! Finds inline code passed to a shell or script interpreter, as in `sh -c` and `perl -e`.
 
+use std::borrow::Cow;
+
+use super::{
+    host_system::HostSystem,
+    launcher::{is_python_bin, without_version},
+};
+
+/// Code given to `sh -c`.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum ShellCodeArg<'a> {
     Code(&'a str),
     Missing,
 }
 
-impl<'a> ShellCodeArg<'a> {
-    fn at(args: &'a [String], idx: usize) -> Self {
-        args.get(idx).map_or(Self::Missing, |code| Self::Code(code))
-    }
-}
-
+/// Find the code of `sh -c`. It is the first argument after all options, as in
+/// `bash -c -x 'code'` and `bash -ceo pipefail 'code'`.
 pub(super) fn find_shell_c_payload(args: &[String]) -> Option<ShellCodeArg<'_>> {
-    let mut i = 0usize;
-    while let Some(arg) = args.get(i) {
+    let mut has_flag = false;
+    let mut idx = 0usize;
+    while let Some(arg) = args
+        .get(idx)
+        .filter(|arg| arg.starts_with(['-', '+']) && arg.len() > 1)
+    {
+        idx += 1;
         if arg == "--" {
             break;
         }
-        if arg == "-c" || arg == "--command" {
-            return Some(ShellCodeArg::at(args, i + 1));
+        if let Some(code) = arg
+            .strip_prefix("--command=")
+            .or_else(|| arg.strip_prefix("--commands="))
+        {
+            return Some(ShellCodeArg::Code(code));
         }
-        if let Some(rest) = arg.strip_prefix("--command=") {
-            return Some(ShellCodeArg::Code(rest));
-        }
-        if short_flag_cluster(arg).is_some_and(|flags| flags.contains('c')) {
-            return Some(ShellCodeArg::at(args, i + 1));
-        }
-        // Stop scanning options at first non-option positional.
-        if !arg.starts_with('-') && !arg.starts_with('+') {
-            break;
-        }
-        if matches!(
-            arg.as_str(),
-            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
-        ) {
-            i += 2;
+        let takes_next = if arg.starts_with("--") {
+            has_flag |= matches!(arg.as_str(), "--command" | "--commands");
+            matches!(arg.as_str(), "--rcfile" | "--init-file")
         } else {
-            i += 1;
-        }
+            has_flag |= short_flag_cluster(arg).is_some_and(|flags| flags.contains('c'));
+            arg.ends_with(['o', 'O'])
+        };
+        idx += usize::from(takes_next);
     }
-    None
+    has_flag.then(|| {
+        args.get(idx)
+            .map_or(ShellCodeArg::Missing, |code| ShellCodeArg::Code(code))
+    })
+}
+
+/// How an interpreter takes a program from its command line.
+struct InlineCodeOptions {
+    /// Interpreter and option, for the user.
+    label: Cow<'static, str>,
+    short_flags: &'static [char],
+    long_flags: &'static [&'static str],
+    value_taking_short_flags: &'static [char],
+    value_taking_long_flags: &'static [&'static str],
+}
+
+impl InlineCodeOptions {
+    fn of(bin: &str, system: HostSystem) -> Option<Self> {
+        if is_python_bin(bin, system) {
+            return Some(Self {
+                label: format!("{bin} -c").into(),
+                short_flags: &['c'],
+                long_flags: &[],
+                value_taking_short_flags: &['W', 'X', 'Q'],
+                value_taking_long_flags: &["--check-hash-based-pycs"],
+            });
+        }
+        Some(match without_version(bin) {
+            "osascript" if system == HostSystem::Macos => Self {
+                label: "osascript -e".into(),
+                short_flags: &['e'],
+                long_flags: &[],
+                value_taking_short_flags: &['l', 's'],
+                value_taking_long_flags: &[],
+            },
+            "perl" => Self {
+                label: "perl -e".into(),
+                short_flags: &['e', 'E'],
+                long_flags: &[],
+                value_taking_short_flags: &['I', 'M', 'm', 'x', 'C', 'd'],
+                value_taking_long_flags: &[],
+            },
+            "node" | "nodejs" | "bun" => Self {
+                label: format!("{bin} -e").into(),
+                short_flags: &['e', 'p'],
+                long_flags: &["--eval", "--print"],
+                value_taking_short_flags: &['r', 'C'],
+                value_taking_long_flags: &[
+                    "--require",
+                    "--import",
+                    "--loader",
+                    "--experimental-loader",
+                    "--conditions",
+                    "--env-file",
+                    "--env-file-if-exists",
+                    "--inspect",
+                    "--inspect-brk",
+                    "--max-old-space-size",
+                    "--openssl-config",
+                    "--redirect-warnings",
+                    "--title",
+                    "--v8-pool-size",
+                    "--watch-path",
+                    "--preload",
+                    "--cwd",
+                    "--config",
+                ],
+            },
+            "ruby" | "lua" | "luajit" => Self {
+                label: format!("{bin} -e").into(),
+                short_flags: &['e'],
+                long_flags: &["--eval"],
+                value_taking_short_flags: &['I', 'r', 'C', 'E', 'F', 'K', 'l'],
+                value_taking_long_flags: &[
+                    "--encoding",
+                    "--external-encoding",
+                    "--internal-encoding",
+                ],
+            },
+            "php" => Self {
+                label: "php -r".into(),
+                short_flags: &['r', 'R', 'B', 'E'],
+                long_flags: &[],
+                value_taking_short_flags: &['c', 'd', 'z'],
+                value_taking_long_flags: &["--define", "--php-ini"],
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// The interpreter and the option, such as `perl -e`, if the arguments of `bin` contain a program
+/// that can start others.
+pub(super) fn find_inline_code(
+    bin: &str,
+    args: &[String],
+    system: HostSystem,
+) -> Option<Cow<'static, str>> {
+    if bin == "deno" {
+        return (args.first()? == "eval").then_some("deno eval".into());
+    }
+    if matches!(bin, "awk" | "gawk" | "mawk" | "nawk") {
+        // Most programs of awk only print fields, but these parts of one run a shell.
+        return args
+            .iter()
+            .any(|arg| {
+                let compact: String = arg.split_whitespace().collect();
+                ["system(", "|\"", "\"|", "|getline", "|&"]
+                    .iter()
+                    .any(|part| compact.contains(part))
+            })
+            .then(|| format!("{bin} system()").into());
+    }
+    let options = InlineCodeOptions::of(bin, system)?;
+    has_short_or_long_exec_flag(
+        args,
+        options.short_flags,
+        options.long_flags,
+        options.value_taking_short_flags,
+        options.value_taking_long_flags,
+    )
+    .then_some(options.label)
+}
+
+/// Whether `arg` is the long option `name`, which can be shortened and have a value after `=`.
+pub(super) fn is_long_option(arg: &str, name: &str) -> bool {
+    let arg = arg.split_once('=').map_or(arg, |(option, _)| option);
+    arg.len() > 2 && name.starts_with(arg)
 }
 
 pub(super) fn short_flag_cluster(arg: &str) -> Option<&str> {
@@ -47,7 +177,7 @@ pub(super) fn short_flag_cluster(arg: &str) -> Option<&str> {
         .filter(|flags| !flags.starts_with('-'))
 }
 
-pub(super) fn has_short_or_long_exec_flag(
+fn has_short_or_long_exec_flag(
     args: &[String],
     short_flags: &[char],
     long_flags: &[&str],

@@ -8,11 +8,11 @@ use oms_contracts::{
 use super::{
     control_chars::detect_blocked_control_chars,
     host_system::HostSystem,
-    launcher::unwrap_pipe_shell_target,
-    risk::{AnalysisAccumulator, ShellCommandAnalysis, ShellRisk},
+    launcher::{find_interpreter, reads_program_from_stdin},
+    risk::{AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, UNCLEAR_END},
     simple_command::analyze_simple_command,
-    structure_scan::scan_shell_structure,
-    tokenizer::tokenize_command,
+    structure_scan::{PayloadSource, scan_shell_structure},
+    tokenizer::{ShellToken, tokenize_command},
 };
 
 /// Default opaque handle representing the authorized workspace root.
@@ -20,10 +20,6 @@ pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
 /// Default opaque handle representing the POSIX shell program.
 pub const POSIX_SHELL_PROGRAM_HANDLE: &str = "posix-shell";
-
-/// Maximum recursion depth when inspecting nested `-c` / launcher payloads. A command that goes
-/// deeper is reported as [`ShellRisk::AnalysisLimitReached`].
-const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
 
 /// Analyze a POSIX shell command string for control-character smuggling, launcher/privilege
 /// wrappers, pipe-to-shell, destructive operations, command substitution, redirections,
@@ -51,7 +47,7 @@ fn analyze_on_system(cmd: &str, system: HostSystem) -> ShellCommandAnalysis {
     // 2. Analyze shell syntax and command structure (even if control chars were flagged,
     //    so diagnostics remain comprehensive).
     if !acc.blocked_control_chars {
-        analyze_recursive(cmd, 0, &mut acc);
+        analyze_recursive(cmd, PayloadSource::Commands, 0, &mut acc);
     }
 
     // 3. Determine highest severity and primary risk.
@@ -133,16 +129,17 @@ fn analyze_on_system(cmd: &str, system: HostSystem) -> ShellCommandAnalysis {
     }
 }
 
-pub(super) fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
+pub(super) fn analyze_recursive(
+    cmd: &str,
+    source: PayloadSource,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
     // One scan returns the payloads of every nesting level, so the same text comes up many times.
     if acc.analyzed.get(cmd).is_some_and(|seen| *seen <= depth) {
         return;
     }
-    if depth >= MAX_NESTED_ANALYSIS_DEPTH {
-        acc.reach_limit();
-        return;
-    }
-    if !acc.charge(cmd.len()) {
+    if !acc.may_nest(depth) || !acc.charge(cmd.len()) {
         return;
     }
     acc.analyzed.insert(cmd.to_owned(), depth);
@@ -160,6 +157,9 @@ pub(super) fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccum
 
     let scan = scan_shell_structure(cmd, acc);
 
+    if scan.has_unclear_end && source == PayloadSource::Commands {
+        acc.reach_limit(UNCLEAR_END);
+    }
     if scan.has_command_substitution {
         acc.add_risk(
             ShellRisk::CommandSubstitution,
@@ -181,35 +181,42 @@ pub(super) fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccum
     }
 
     for payload in &scan.nested_payloads {
-        if !payload.trim().is_empty() {
-            analyze_recursive(payload, depth + 1, acc);
+        if !payload.text.trim().is_empty() {
+            analyze_recursive(&payload.text, payload.source, depth + 1, acc);
         }
     }
 
+    // Whether a loop or group that began earlier gets its input from a pipe.
+    let mut is_group_fed = false;
     for pipeline in &scan.pipelines {
-        // Analyze each pipeline stage independently.
-        for stage in pipeline {
+        for (position, stage) in pipeline.iter().enumerate() {
             let tokenized = tokenize_command(stage);
-            if !tokenized.tokens.is_empty() {
-                analyze_simple_command(stage, &tokenized, depth, acc);
-            }
-        }
+            analyze_simple_command(stage, &tokenized, depth, acc);
 
-        // Detect pipe-to-shell / pipe-to-interpreter across multi-stage pipelines.
-        if pipeline.len() >= 2 {
-            for downstream in pipeline.iter().skip(1) {
-                let tokenized = tokenize_command(downstream);
-                if let Some(target) = unwrap_pipe_shell_target(&tokenized.tokens, acc.system) {
-                    acc.add_risk(
-                        ShellRisk::PipeToShell {
-                            target: target.clone(),
-                        },
-                        format!("detected pipe-to-shell/interpreter execution (`| {target}`)"),
-                    );
+            // Detect pipe-to-shell / pipe-to-interpreter.
+            let is_fed = position > 0;
+            if is_fed || is_group_fed {
+                if let Some((target, args)) = find_interpreter(&tokenized.tokens, acc.system) {
+                    if is_fed || reads_program_from_stdin(&args) {
+                        let reason =
+                            format!("detected pipe-to-shell/interpreter execution (`| {target}`)");
+                        acc.add_risk(ShellRisk::PipeToShell { target }, reason);
+                    }
                 }
             }
+            is_group_fed |= is_fed && starts_group(&tokenized.tokens);
         }
     }
+}
+
+/// Whether the stage begins a loop, a condition or a group, whose commands share its input.
+fn starts_group(tokens: &[ShellToken]) -> bool {
+    tokens.first().is_some_and(|token| {
+        matches!(
+            token.text.as_str(),
+            "(" | "{" | "case" | "for" | "if" | "select" | "until" | "while"
+        )
+    })
 }
 
 #[cfg(test)]

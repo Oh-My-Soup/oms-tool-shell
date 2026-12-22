@@ -1,15 +1,32 @@
 //! Splits one pipeline stage into words, without its redirections, and expands `$IFS`.
 
-#[derive(Debug, Clone)]
+use std::{iter::Peekable, mem, slice};
+
+use super::{launcher::is_variable_name, structure_scan::is_blank};
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a word can have any combination of them"
+)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ShellToken {
     pub(super) text: String,
+    /// Whether this is a `(` or `)` that groups commands, and not a word.
+    pub(super) is_operator: bool,
     pub(super) has_var_expansion: bool,
     pub(super) has_unquoted_ifs: bool,
+    /// Whether the shell may replace the word by others, as in `r?` and `{rm,-rf}`.
+    pub(super) has_pattern: bool,
 }
 
+#[derive(Default)]
 pub(super) struct TokenizedStage {
     pub(super) tokens: Vec<ShellToken>,
-    pub(super) has_herestring: bool,
+    /// The words after `<<<`, without their quotes.
+    pub(super) here_strings: Vec<String>,
+    pub(super) has_here_document: bool,
+    /// Files that the stage opens for writing.
+    pub(super) output_files: Vec<String>,
 }
 
 fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
@@ -109,199 +126,278 @@ pub(super) fn expand_unquoted_ifs(stage: &str) -> String {
     out
 }
 
-/// Tokenize a single shell command stage into arguments with expansion metadata,
-/// splitting unquoted grouping parentheses `(`, `)` and skipping redirection operators
-/// and their immediate target tokens so command/arg inspection stays accurate.
+/// Split a command into words as the shell does, but without expanding anything.
+///
+/// The target of a redirection is no word of the command, wherever it stands: `>&2 rm x` runs `rm`.
 pub(super) fn tokenize_command(stage: &str) -> TokenizedStage {
     let chars: Vec<char> = stage.chars().collect();
+    let mut tokenizer = Tokenizer::default();
     let mut i = 0usize;
-    let mut raw_tokens: Vec<ShellToken> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_var = false;
-    let mut cur_ifs = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut subst_paren_depth = 0usize;
-    let mut has_herestring = false;
+    while i < chars.len() {
+        i += tokenizer.read(&chars, i);
+    }
+    tokenizer.finish()
+}
 
-    let flush_cur =
-        |raw: &mut Vec<ShellToken>, text: &mut String, has_var: &mut bool, has_ifs: &mut bool| {
-            if !text.is_empty() {
-                raw.push(ShellToken {
-                    text: std::mem::take(text),
-                    has_var_expansion: *has_var,
-                    has_unquoted_ifs: *has_ifs,
-                });
-                *has_var = false;
-                *has_ifs = false;
-            }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quote {
+    Single,
+    Double,
+}
+
+/// What the word after a redirection operator is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectTarget {
+    Output,
+    HereString,
+    /// A file to read, a descriptor or the delimiter of a here-document.
+    Other,
+}
+
+#[derive(Default)]
+struct Tokenizer {
+    stage: TokenizedStage,
+    word: ShellToken,
+    /// Whether a word has begun. It can be empty, as in `""`.
+    in_word: bool,
+    /// Whether part of the word is quoted, so that it is no descriptor of a redirection.
+    is_quoted: bool,
+    /// Whether an unquoted `{` is open in the word.
+    in_braces: bool,
+    quote: Option<Quote>,
+    substitution_depth: usize,
+    redirect: Option<RedirectTarget>,
+}
+
+impl Tokenizer {
+    /// Read from `chars[i]` on and return how many characters were used.
+    fn read(&mut self, chars: &[char], i: usize) -> usize {
+        let rest = chars.get(i..).unwrap_or_default();
+        let Some((&ch, after)) = rest.split_first() else {
+            return 1;
         };
-
-    while let Some(&ch) = chars.get(i) {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
-                cur.push(next);
-                i += 2;
-                continue;
-            }
-            if ch == '"' {
-                in_double = false;
-            } else {
-                if starts_var_expansion(&chars, i) {
-                    cur_var = true;
+        let next = after.first().copied();
+        match self.quote {
+            Some(Quote::Single) => {
+                if ch == '\'' {
+                    self.quote = None;
+                } else {
+                    self.word.text.push(ch);
                 }
-                cur.push(ch);
+                return 1;
             }
-            i += 1;
-            continue;
-        }
-
-        if let ('\\', Some(&next)) = (ch, chars.get(i + 1)) {
-            cur.push(next);
-            i += 2;
-            continue;
-        }
-        if ch == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-            i += 1;
-            continue;
-        }
-        if ch.is_whitespace() && subst_paren_depth == 0 {
-            flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
-            i += 1;
-            continue;
-        }
-
-        // Preserve `$(...)`, `<(...)`, `>(...)` as part of the current token rather than splitting parens.
-        if (ch == '$' || ch == '<' || ch == '>') && chars.get(i + 1) == Some(&'(') {
-            if ch == '$' {
-                cur_var = true;
+            Some(Quote::Double) => {
+                return match (ch, next) {
+                    ('"', _) => {
+                        self.quote = None;
+                        1
+                    }
+                    ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
+                        self.word.text.push(escaped);
+                        2
+                    }
+                    _ => {
+                        self.word.has_var_expansion |= ch == '`' || starts_var_expansion(chars, i);
+                        self.word.text.push(ch);
+                        1
+                    }
+                };
             }
-            subst_paren_depth += 1;
-            cur.push(ch);
-            cur.push('(');
-            i += 2;
-            continue;
+            None => {}
         }
-
-        // Split unquoted subshell grouping parentheses `(` and `)` into standalone tokens!
-        if ch == '(' {
-            if subst_paren_depth > 0 {
-                subst_paren_depth += 1;
-                cur.push(ch);
-            } else {
-                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
-                raw_tokens.push(ShellToken {
-                    text: "(".to_owned(),
-                    has_var_expansion: false,
-                    has_unquoted_ifs: false,
-                });
+        if self.substitution_depth == 0 {
+            if is_blank(ch) {
+                self.end_word();
+                return 1;
             }
-            i += 1;
-            continue;
-        }
-        if ch == ')' {
-            if subst_paren_depth > 0 {
-                subst_paren_depth -= 1;
-                cur.push(ch);
-            } else {
-                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
-                raw_tokens.push(ShellToken {
-                    text: ")".to_owned(),
-                    has_var_expansion: false,
-                    has_unquoted_ifs: false,
-                });
-            }
-            i += 1;
-            continue;
-        }
-
-        if matches!(ch, '>' | '<') && subst_paren_depth == 0 {
-            if !cur.is_empty() && !cur.chars().all(|digit| digit.is_ascii_digit()) {
-                flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
-            } else {
-                cur.clear();
-                cur_var = false;
-                cur_ifs = false;
-            }
-            // Consume redirection operator token (`>`, `>>`, `<<<`, `2>&1`, etc.)
-            let mut op = String::new();
-            op.push(ch);
-            i += 1;
-            while let Some(&next @ ('>' | '<' | '&' | '|' | '-')) = chars.get(i) {
-                op.push(next);
-                i += 1;
-            }
-            if op == "<<<" {
-                has_herestring = true;
-            }
-            raw_tokens.push(ShellToken {
-                text: op,
-                has_var_expansion: false,
-                has_unquoted_ifs: false,
-            });
-            continue;
-        }
-
-        if ch == '$' {
-            if starts_ifs_expansion(&chars, i) {
-                cur_ifs = true;
-                cur_var = true;
-            } else if starts_var_expansion(&chars, i) {
-                cur_var = true;
+            if matches!(ch, '>' | '<') && next != Some('(') || (ch == '&' && next == Some('>')) {
+                return self.read_redirect(rest);
             }
         }
-
-        cur.push(ch);
-        i += 1;
+        match (ch, next) {
+            ('\\', Some(escaped)) => {
+                self.push_quoted(escaped);
+                return 2;
+            }
+            ('\'', _) => self.open_quote(Quote::Single),
+            ('"', _) => self.open_quote(Quote::Double),
+            ('$', Some('\'')) => {
+                self.push_quoted_text();
+                return 2 + read_ansi_quote(
+                    after.get(1..).unwrap_or_default(),
+                    &mut self.word.text,
+                );
+            }
+            // Bash translates the text in `$"…"`, which changes nothing without a catalog.
+            ('$', Some('"')) => {}
+            // A substitution is part of the word around it.
+            ('$' | '<' | '>', Some('(')) => {
+                self.word.has_var_expansion |= ch == '$';
+                self.substitution_depth += 1;
+                self.push(ch);
+                self.push('(');
+                return 2;
+            }
+            ('(' | ')', _) => self.read_paren(ch),
+            _ => self.read_plain(chars, i, ch, next),
+        }
+        1
     }
 
-    flush_cur(&mut raw_tokens, &mut cur, &mut cur_var, &mut cur_ifs);
-
-    // Filter out redirection operators and their target filenames.
-    let mut filtered = Vec::with_capacity(raw_tokens.len());
-    let mut idx = 0usize;
-    while let Some(tok) = raw_tokens.get(idx) {
-        if tok.text.starts_with('>') || tok.text.starts_with('<') || tok.text.starts_with("&>") {
-            // If redirection has no attached target (like `>` followed by `out.txt`), skip target too.
-            if matches!(
-                tok.text.as_str(),
-                ">" | ">>" | ">|" | "<" | "<<" | "<<<" | "&>" | "&>>"
-            ) {
-                idx += 2;
-            } else {
-                idx += 1;
-            }
-            continue;
+    fn read_plain(&mut self, chars: &[char], i: usize, ch: char, next: Option<char>) {
+        if starts_ifs_expansion(chars, i) {
+            self.word.has_unquoted_ifs = true;
+            self.word.has_var_expansion = true;
+        } else if ch == '`' || starts_var_expansion(chars, i) {
+            self.word.has_var_expansion = true;
         }
-        filtered.push(tok.clone());
-        idx += 1;
+        match ch {
+            '*' | '?' | '[' => self.word.has_pattern = true,
+            '{' => self.in_braces = true,
+            ',' if self.in_braces => self.word.has_pattern = true,
+            '.' if self.in_braces && next == Some('.') => self.word.has_pattern = true,
+            _ => {}
+        }
+        self.push(ch);
     }
 
-    // Trim trailing standalone grouping delimiters `)` / `}` so `(rm -rf /)` exposes `/` cleanly.
-    while matches!(
-        filtered.last().map(|tok| tok.text.as_str()),
-        Some(")" | "}")
-    ) {
-        filtered.pop();
+    fn read_paren(&mut self, ch: char) {
+        if self.substitution_depth > 0 {
+            self.push(ch);
+            if ch == '(' {
+                self.substitution_depth += 1;
+            } else {
+                self.substitution_depth -= 1;
+            }
+            return;
+        }
+        self.end_word();
+        self.redirect = None;
+        self.stage.tokens.push(ShellToken {
+            text: ch.to_string(),
+            is_operator: true,
+            ..ShellToken::default()
+        });
     }
 
-    TokenizedStage {
-        tokens: filtered,
-        has_herestring,
+    /// Read the operator that `rest` begins with. The next word is its target.
+    fn read_redirect(&mut self, rest: &[char]) -> usize {
+        // `2>` and `{fd}>` name the descriptor of the redirection.
+        let text = self.word.text.as_str();
+        let is_descriptor = !self.is_quoted
+            && (text.chars().all(|ch| ch.is_ascii_digit())
+                || text
+                    .strip_prefix('{')
+                    .and_then(|name| name.strip_suffix('}'))
+                    .is_some_and(is_variable_name));
+        if is_descriptor {
+            self.drop_word();
+        } else {
+            self.end_word();
+        }
+
+        let (target, length) = match rest {
+            ['<', '<', '<', ..] => (RedirectTarget::HereString, 3),
+            ['<', '<', '-', ..] => (RedirectTarget::Other, 3),
+            ['<', '<' | '&', ..] => (RedirectTarget::Other, 2),
+            ['<', '>', ..] => (RedirectTarget::Output, 2),
+            ['<', ..] => (RedirectTarget::Other, 1),
+            ['&', '>', '>', ..] => (RedirectTarget::Output, 3),
+            ['&' | '>', '>' | '|' | '&', ..] => (RedirectTarget::Output, 2),
+            _ => (RedirectTarget::Output, 1),
+        };
+        self.stage.has_here_document |=
+            matches!(rest, ['<', '<', ..]) && length > 1 && target == RedirectTarget::Other;
+        self.redirect = Some(target);
+        length
     }
+
+    fn open_quote(&mut self, quote: Quote) {
+        self.push_quoted_text();
+        self.quote = Some(quote);
+    }
+
+    fn push(&mut self, ch: char) {
+        self.in_word = true;
+        self.word.text.push(ch);
+    }
+
+    fn push_quoted(&mut self, ch: char) {
+        self.push_quoted_text();
+        self.word.text.push(ch);
+    }
+
+    fn push_quoted_text(&mut self) {
+        self.in_word = true;
+        self.is_quoted = true;
+    }
+
+    fn drop_word(&mut self) {
+        self.word = ShellToken::default();
+        self.in_word = false;
+        self.is_quoted = false;
+        self.in_braces = false;
+    }
+
+    fn end_word(&mut self) {
+        if !self.in_word {
+            return;
+        }
+        let word = mem::take(&mut self.word);
+        self.drop_word();
+        match self.redirect.take() {
+            None => self.stage.tokens.push(word),
+            Some(RedirectTarget::Output) => self.stage.output_files.push(word.text),
+            Some(RedirectTarget::HereString) => self.stage.here_strings.push(word.text),
+            Some(RedirectTarget::Other) => {}
+        }
+    }
+
+    fn finish(mut self) -> TokenizedStage {
+        self.end_word();
+        let tokens = &mut self.stage.tokens;
+        // Without the `)` or `}` at the end, `(rm -rf /)` has the same arguments as `rm -rf /`.
+        while tokens
+            .last()
+            .is_some_and(|token| (token.is_operator && token.text == ")") || token.text == "}")
+        {
+            tokens.pop();
+        }
+        self.stage
+    }
+}
+
+/// Decode the text of `$'…'` up to the closing quote. Returns how many characters were used.
+fn read_ansi_quote(rest: &[char], text: &mut String) -> usize {
+    let mut chars = rest.iter().peekable();
+    while let Some(&ch) = chars.next() {
+        match ch {
+            '\'' => break,
+            '\\' => text.extend(read_ansi_escape(&mut chars)),
+            _ => text.push(ch),
+        }
+    }
+    rest.len() - chars.len()
+}
+
+/// Decode the escape after a backslash.
+fn read_ansi_escape(chars: &mut Peekable<slice::Iter<'_, char>>) -> Option<char> {
+    let escape = *chars.next()?;
+    let (radix, max_digits, mut value) = match escape {
+        'x' => (16, 2, 0),
+        'u' => (16, 4, 0),
+        'U' => (16, 8, 0),
+        '0'..='7' => (8, 2, escape.to_digit(8)?),
+        'n' => return Some('\n'),
+        't' => return Some('\t'),
+        other => return Some(other),
+    };
+    for _ in 0..max_digits {
+        let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(radix)) else {
+            break;
+        };
+        chars.next();
+        value = value * radix + digit;
+    }
+    char::from_u32(value)
 }

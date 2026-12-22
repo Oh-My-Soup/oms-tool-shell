@@ -16,40 +16,58 @@ pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
             | "do"
             | "while"
             | "until"
-            | "time"
             | "coproc"
     )
 }
 
-pub(super) fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _val)) = token.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-        && name
+pub(super) fn is_variable_name(text: &str) -> bool {
+    text.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+        && text
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// The name and the value of `name=value`, `name+=value` or `name[index]=value`.
+pub(super) fn split_assignment(token: &str) -> Option<(&str, &str)> {
+    let (target, value) = token.split_once('=')?;
+    let target = target.strip_suffix('+').unwrap_or(target);
+    let name = match target.split_once('[') {
+        Some((name, index)) if index.ends_with(']') => name,
+        _ => target,
+    };
+    is_variable_name(name).then_some((name, value))
+}
+
+pub(super) fn is_env_assignment(token: &str) -> bool {
+    split_assignment(token).is_some()
+}
+
+/// The name of an interpreter without its version, so that `bash5.2` is `bash`.
+pub(super) fn without_version(bin: &str) -> &str {
+    match bin.trim_end_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, '.' | '-')) {
+        "" => bin,
+        name => name,
+    }
+}
+
 pub(super) fn is_posix_shell(bin: &str) -> bool {
     matches!(
-        bin,
+        without_version(bin),
         "sh" | "bash"
             | "zsh"
             | "dash"
             | "ash"
             | "ksh"
-            | "ksh93"
+            | "lksh"
             | "mksh"
+            | "oksh"
             | "pdksh"
             | "csh"
             | "tcsh"
             | "fish"
+            | "posh"
             | "rbash"
+            | "yash"
             | "osh"
             | "ysh"
             | "nu"
@@ -73,8 +91,10 @@ pub(super) fn is_python_bin(bin: &str, system: HostSystem) -> bool {
 }
 
 pub(super) fn is_privilege_wrapper(bin: &str, system: HostSystem) -> bool {
-    matches!(bin, "sudo" | "su" | "doas" | "pkexec" | "runuser")
-        || (system == HostSystem::Windows && matches!(bin, "runas" | "gsudo"))
+    matches!(
+        bin,
+        "sudo" | "sudoedit" | "su" | "doas" | "pkexec" | "run0" | "runuser"
+    ) || (system == HostSystem::Windows && matches!(bin, "runas" | "gsudo"))
 }
 
 pub(super) fn is_pipe_interpreter(bin: &str, system: HostSystem) -> bool {
@@ -83,36 +103,211 @@ pub(super) fn is_pipe_interpreter(bin: &str, system: HostSystem) -> bool {
         || is_python_bin(bin, system)
         || (system == HostSystem::Macos && bin == "osascript")
         || matches!(
-            bin,
+            without_version(bin),
             "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit"
         )
 }
 
-/// Inspect a downstream pipeline stage (unwrapping grouping tokens, shell keywords,
-/// `sudo`/`env`/`command`/`builtin`/`exec`/`nice`) to check if stdin is being piped
-/// directly into a shell or script interpreter.
-pub(super) fn unwrap_pipe_shell_target(
+/// Find the shell or script interpreter that a pipeline stage starts, behind grouping tokens, shell
+/// keywords and launchers such as `sudo` and `env`. Returns its name and its arguments.
+pub(super) fn find_interpreter(
     tokens: &[ShellToken],
     system: HostSystem,
-) -> Option<String> {
-    let text_tokens: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
+) -> Option<(String, Vec<String>)> {
+    let words: Vec<String> = tokens.iter().map(|token| token.text.clone()).collect();
     let mut idx = 0usize;
-    while let Some(tok) = text_tokens.get(idx) {
-        if is_env_assignment(tok) || is_grouping_or_shell_prefix_keyword(tok) {
+    while let Some((word, args)) = words.get(idx..).and_then(<[String]>::split_first) {
+        if is_env_assignment(word) || is_grouping_or_shell_prefix_keyword(word) {
             idx += 1;
             continue;
         }
-        let bin = system.program_name(tok);
-        if is_pipe_interpreter(&bin, system) {
-            return Some(bin.into_owned());
+        let bin = system.program_name(word);
+        // `. /dev/stdin` runs what the pipe delivers.
+        let sources_stdin = matches!(bin.as_ref(), "." | "source")
+            && args.first().is_some_and(|file| {
+                matches!(
+                    file.as_str(),
+                    "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
+                )
+            });
+        if sources_stdin || is_pipe_interpreter(&bin, system) {
+            return Some((bin.into_owned(), args.to_vec()));
         }
-        if let Some(next_idx) = skip_launcher_prefix(&bin, &text_tokens, idx) {
-            idx = next_idx;
-            continue;
+        // The program that `xargs` starts gets its input as arguments.
+        if bin == "xargs" {
+            return None;
         }
-        break;
+        idx = skip_launcher_prefix(&bin, &words, idx)?;
     }
     None
+}
+
+/// Whether an interpreter with these arguments reads its program from the standard input.
+pub(super) fn reads_program_from_stdin(args: &[String]) -> bool {
+    args.iter()
+        .all(|arg| arg.starts_with('-') || arg == "/dev/stdin")
+}
+
+/// Options of a program that starts another one.
+#[derive(Clone, Copy)]
+struct LauncherOptions {
+    /// Short options that take a value.
+    short_values: &'static str,
+    /// Long options that take a value.
+    long_values: &'static [&'static str],
+    /// Arguments between the options and the program, such as the time of `timeout`.
+    operands: usize,
+}
+
+impl LauncherOptions {
+    const fn new(
+        short_values: &'static str,
+        long_values: &'static [&'static str],
+        operands: usize,
+    ) -> Self {
+        Self {
+            short_values,
+            long_values,
+            operands,
+        }
+    }
+
+    fn of(bin: &str) -> Option<Self> {
+        Some(match bin {
+            "sudo" | "sudoedit" | "doas" | "su" | "pkexec" | "runuser" | "gsudo" => Self::new(
+                "aCcDgGhpRrTtUuw",
+                &[
+                    "--auth-type",
+                    "--chdir",
+                    "--chroot",
+                    "--close-from",
+                    "--command",
+                    "--command-timeout",
+                    "--group",
+                    "--host",
+                    "--other-user",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--user",
+                ],
+                0,
+            ),
+            "run0" => Self::new(
+                "Dgu",
+                &[
+                    "--background",
+                    "--chdir",
+                    "--description",
+                    "--group",
+                    "--machine",
+                    "--nice",
+                    "--property",
+                    "--setenv",
+                    "--slice",
+                    "--unit",
+                    "--user",
+                ],
+                0,
+            ),
+            "env" => Self::new(
+                "aCPSu",
+                &["--argv0", "--chdir", "--split-string", "--unset"],
+                0,
+            ),
+            "timeout" | "gtimeout" => Self::new("ks", &["--kill-after", "--signal"], 1),
+            "nice" => Self::new("n", &["--adjustment"], 0),
+            "ionice" => Self::new("cnPpu", &["--class", "--classdata"], 0),
+            "chrt" => Self::new(
+                "DPpT",
+                &["--sched-deadline", "--sched-period", "--sched-runtime"],
+                1,
+            ),
+            "taskset" => Self::new("", &[], 1),
+            "stdbuf" => Self::new("eio", &["--error", "--input", "--output"], 0),
+            "time" => Self::new("fo", &["--format", "--output"], 0),
+            "exec" => Self::new("a", &[], 0),
+            "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
+            | "toybox" | "winpty" => Self::new("", &[], 0),
+            "chroot" => Self::new("", &["--groups", "--userspec"], 1),
+            "unshare" => Self::new(
+                "GRSw",
+                &[
+                    "--boottime",
+                    "--map-group",
+                    "--map-groups",
+                    "--map-user",
+                    "--map-users",
+                    "--monotonic",
+                    "--propagation",
+                    "--root",
+                    "--setgid",
+                    "--setgroups",
+                    "--setuid",
+                    "--wd",
+                ],
+                0,
+            ),
+            "flock" => Self::new("Ew", &["--conflict-exit-code", "--timeout", "--wait"], 1),
+            "strace" => Self::new(
+                "abEeIOoPpSsUuX",
+                &[
+                    "--attach",
+                    "--columns",
+                    "--env",
+                    "--interruptible",
+                    "--output",
+                    "--string-limit",
+                    "--trace",
+                    "--trace-path",
+                    "--user",
+                ],
+                0,
+            ),
+            "ltrace" => Self::new(
+                "aADeFlnopsuwx",
+                &["--align", "--config", "--indent", "--library", "--output"],
+                0,
+            ),
+            "watch" => Self::new("nq", &["--equexit", "--interval"], 0),
+            "xargs" => Self::new(
+                "adEILnPRSs",
+                &[
+                    "--arg-file",
+                    "--delimiter",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-procs",
+                    "--process-slot-var",
+                ],
+                0,
+            ),
+            "ssh" => Self::new("BbcDEeFIiJLlmOoPpQRSWw", &[], 1),
+            _ => return None,
+        })
+    }
+
+    /// Whether the value of `option` is the next argument. A long option can be shortened, and
+    /// short options can share one argument.
+    fn takes_next(self, option: &str) -> bool {
+        if option.starts_with("--") {
+            return self.long_values.iter().any(|name| name.starts_with(option));
+        }
+        let mut letters = option.chars().skip(1);
+        letters.any(|letter| self.short_values.contains(letter)) && letters.next().is_none()
+    }
+
+    /// Index of the first argument that is no option, from `idx` on.
+    fn skip(self, tokens: &[String], mut idx: usize) -> usize {
+        while let Some(arg) = tokens.get(idx).filter(|arg| arg.starts_with('-')) {
+            idx += 1;
+            if arg == "--" {
+                break;
+            }
+            idx += usize::from(self.takes_next(arg));
+        }
+        idx
+    }
 }
 
 /// Advance past a known launcher/privilege wrapper and its flags to the wrapped command index.
@@ -121,106 +316,34 @@ pub(super) fn skip_launcher_prefix(
     tokens: &[String],
     start_idx: usize,
 ) -> Option<usize> {
-    let mut i = start_idx + 1;
-    match bin {
-        "sudo" | "doas" | "su" | "pkexec" | "runuser" | "gsudo" => {
-            while let Some(arg) = tokens.get(i) {
-                if arg == "--" {
-                    i += 1;
-                    break;
-                }
-                if is_env_assignment(arg) {
-                    i += 1;
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    let takes_val = matches!(
-                        arg.as_str(),
-                        "-u" | "-g"
-                            | "-C"
-                            | "-D"
-                            | "-h"
-                            | "-p"
-                            | "-R"
-                            | "-r"
-                            | "-T"
-                            | "-t"
-                            | "-U"
-                            | "--user"
-                            | "--group"
-                            | "--chdir"
-                            | "--host"
-                            | "--prompt"
-                    );
-                    i += if takes_val { 2 } else { 1 };
-                    continue;
-                }
-                break;
-            }
-            (i < tokens.len()).then_some(i)
+    let options = LauncherOptions::of(bin)?;
+    let idx = options.skip(tokens, start_idx + 1) + options.operands;
+    (idx < tokens.len()).then_some(idx)
+}
+
+/// The command line of `env -S 'command'`, with the arguments that follow it.
+pub(super) fn env_split_string(args: &[String]) -> Option<String> {
+    let options = LauncherOptions::of("env")?;
+    let is_long_name = |name: &str| name.len() > 2 && "--split-string".starts_with(name);
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx).filter(|arg| arg.starts_with('-')) {
+        idx += 1;
+        let attached = match arg.split_once('=') {
+            Some((name, value)) if is_long_name(name) => Some(value),
+            _ if is_long_name(arg) => Some(""),
+            _ if arg.starts_with("--") => None,
+            // `-iS` has the option, but in `-uS` the letter is the value of `-u`.
+            _ => arg
+                .split_once('S')
+                .filter(|(before, _)| !before.contains(['a', 'C', 'P', 'u']))
+                .map(|(_, attached)| attached),
+        };
+        if let Some(attached) = attached {
+            let rest = args.iter().skip(idx).map(String::as_str);
+            let words: Vec<&str> = [attached].into_iter().chain(rest).collect();
+            return Some(words.join(" "));
         }
-        "env" => {
-            while let Some(arg) = tokens.get(i) {
-                if arg == "--" || arg == "-" {
-                    i += 1;
-                    break;
-                }
-                if is_env_assignment(arg) {
-                    i += 1;
-                    continue;
-                }
-                if arg.starts_with('-') {
-                    let takes_val = matches!(
-                        arg.as_str(),
-                        "-a" | "--argv0" | "-u" | "--unset" | "-C" | "--chdir" | "-P"
-                    );
-                    i += if takes_val { 2 } else { 1 };
-                    continue;
-                }
-                break;
-            }
-            (i < tokens.len()).then_some(i)
-        }
-        "timeout" | "gtimeout" => {
-            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
-                let takes_val = matches!(flag.as_str(), "-s" | "--signal" | "-k" | "--kill-after");
-                i += if takes_val { 2 } else { 1 };
-            }
-            // Skip duration positional.
-            i += 1;
-            (i < tokens.len()).then_some(i)
-        }
-        "nice" => {
-            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
-                let takes_val = matches!(flag.as_str(), "-n" | "--adjustment");
-                i += if takes_val { 2 } else { 1 };
-            }
-            (i < tokens.len()).then_some(i)
-        }
-        "stdbuf" => {
-            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
-                let takes_val = matches!(
-                    flag.as_str(),
-                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
-                );
-                i += if takes_val { 2 } else { 1 };
-            }
-            (i < tokens.len()).then_some(i)
-        }
-        "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
-        | "time" | "winpty" => {
-            while tokens.get(i).is_some_and(|token| token.starts_with('-')) {
-                i += 1;
-            }
-            (i < tokens.len()).then_some(i)
-        }
-        "exec" => {
-            while let Some(flag) = tokens.get(i).filter(|token| token.starts_with('-')) {
-                let takes_val = flag == "-a";
-                i += if takes_val { 2 } else { 1 };
-            }
-            (i < tokens.len()).then_some(i)
-        }
-        _ => None,
+        idx += usize::from(options.takes_next(arg));
     }
+    None
 }

@@ -12,6 +12,15 @@ use super::host_system::HostSystem;
 /// [`ShellRisk::AnalysisLimitReached`]. Linux runs at most 128 KiB as one `sh -c` argument.
 const MAX_ANALYSIS_BYTES: usize = 1024 * 1024;
 
+/// Maximum recursion depth when inspecting nested `-c` / launcher payloads. A command that goes
+/// deeper is reported as [`ShellRisk::AnalysisLimitReached`].
+const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
+
+const TOO_LONG: &str = "command is too long or too deeply nested to analyze fully";
+
+pub(super) const UNCLEAR_END: &str =
+    "command has a quote or here-document without a clear end, so it cannot be analyzed fully";
+
 /// Categorized risk signal discovered during shell command analysis.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -36,7 +45,8 @@ pub enum ShellRisk {
     DestructiveCommand { pattern: String },
     /// Forbidden non-POSIX control characters (NUL, raw ESC, C0/C1 controls, bidi overrides).
     BlockedControlChars { description: String },
-    /// The command is too long or too deeply nested, so part of it was not analyzed.
+    /// The command is too long or too deeply nested, or a quote in it has no clear end, so part of
+    /// it was not analyzed.
     AnalysisLimitReached,
 }
 
@@ -95,6 +105,10 @@ impl ShellCommandAnalysis {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent finding"
+)]
 #[derive(Default)]
 pub(super) struct AnalysisAccumulator {
     /// Where the command runs.
@@ -105,6 +119,8 @@ pub(super) struct AnalysisAccumulator {
     pub(super) needs_network: bool,
     pub(super) network_program: Option<String>,
     pub(super) blocked_control_chars: bool,
+    /// Whether a `case` came up, so that a word before `)` can be one of its patterns.
+    pub(super) has_case: bool,
     /// Bytes scanned and copied so far, see [`MAX_ANALYSIS_BYTES`].
     used_bytes: usize,
     /// Text that was already analyzed, with the shallowest depth it was analyzed at.
@@ -123,7 +139,7 @@ impl AnalysisAccumulator {
         if matches!(risk, ShellRisk::BlockedControlChars { .. }) {
             self.blocked_control_chars = true;
         }
-        // Every risk value has one fixed reason, so a known risk adds nothing new.
+        // A known risk adds nothing new, and its first reason is enough.
         if self.risks.insert(risk) {
             self.reasons.push(reason.into());
         }
@@ -136,17 +152,23 @@ impl AnalysisAccumulator {
         if self.used_bytes <= MAX_ANALYSIS_BYTES {
             return true;
         }
-        self.reach_limit();
+        self.reach_limit(TOO_LONG);
         false
     }
 
+    /// Whether text at this depth is still analyzed.
+    pub(super) fn may_nest(&mut self, depth: usize) -> bool {
+        let may_nest = depth < MAX_NESTED_ANALYSIS_DEPTH;
+        if !may_nest {
+            self.reach_limit(TOO_LONG);
+        }
+        may_nest
+    }
+
     /// Records that part of the command was not analyzed, so it could do anything.
-    pub(super) fn reach_limit(&mut self) {
+    pub(super) fn reach_limit(&mut self, reason: &str) {
         self.needs_fs_write = true;
         self.needs_network = true;
-        self.add_risk(
-            ShellRisk::AnalysisLimitReached,
-            "command is too long or too deeply nested to analyze fully",
-        );
+        self.add_risk(ShellRisk::AnalysisLimitReached, reason);
     }
 }
