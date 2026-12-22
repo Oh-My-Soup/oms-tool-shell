@@ -15,6 +15,10 @@ use std::{
 
 use oms_confinement::{CaptureEnd, StdioConfig, capture_output, spawn_clean_env};
 
+use super::PATH_SEPARATOR;
+
+const GIT_PROGRAM: &str = if cfg!(windows) { "git.exe" } else { "git" };
+
 /// Identity, default branch, trusted folders and the Git LFS filter.
 const COPIED_SETTINGS: &str =
     r"^(user\.(name|email)|init\.defaultbranch|safe\.directory|filter\.lfs\..*)$";
@@ -40,7 +44,7 @@ pub(super) fn find_git(search_path: &str, workspace: &Path) -> Option<UserGit> {
     let is_outside =
         |path: &Path| fs::canonicalize(path).is_ok_and(|real| !real.starts_with(&workspace));
     let folders: Vec<&str> = search_path
-        .split(':')
+        .split(PATH_SEPARATOR)
         .filter(|folder| {
             let folder = Path::new(folder);
             folder.is_absolute() && is_outside(folder)
@@ -48,11 +52,11 @@ pub(super) fn find_git(search_path: &str, workspace: &Path) -> Option<UserGit> {
         .collect();
     let program = folders
         .iter()
-        .map(|folder| Path::new(folder).join("git"))
+        .map(|folder| Path::new(folder).join(GIT_PROGRAM))
         .find(|program| program.is_file() && is_outside(program))?;
     Some(UserGit {
         program,
-        search_path: folders.join(":"),
+        search_path: folders.join(&PATH_SEPARATOR.to_string()),
     })
 }
 

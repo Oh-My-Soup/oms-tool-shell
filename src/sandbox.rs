@@ -1,16 +1,32 @@
 //! The sandbox of a shell command: what it can reach, its private directory and its environment.
 
 mod git_config;
+#[cfg(target_os = "macos")]
+mod macos;
 mod toolchains;
 
 use std::{env, io, path::Path};
 
 use oms_confinement::{ConfinementError, ConfinementPolicy, ResourceLimits};
+use oms_platform_user::home_dir;
 use oms_sdk::SdkError;
 use tempfile::TempDir;
 
 use self::toolchains::Toolchains;
 use crate::tool::ShellToolConfig;
+
+/// Whether this system can confine a shell. Windows cannot: the bash of Git needs access to more
+/// than an app container allows.
+pub(crate) const SANDBOX_AVAILABLE: bool = !cfg!(windows);
+
+/// What sandboxed commands cannot do on this system, for the description of the tool.
+pub(crate) const SANDBOX_LIMITS_DESCRIPTION: &str = if cfg!(target_os = "linux") {
+    " Shared memory in /dev/shm is not available, so Python multiprocessing locks, queues and process pools fail."
+} else if cfg!(target_os = "macos") {
+    " Named semaphores and shared memory are not available, so Python multiprocessing locks, queues and process pools fail. ps and other setuid programs do not run."
+} else {
+    ""
+};
 
 /// Whether [`ShellTool`](crate::ShellTool) runs commands in a sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,9 +60,10 @@ pub(crate) struct PreparedSandbox {
     _private_dir: TempDir,
 }
 
-/// Build the sandbox for one command in `cwd`, which must be in the workspace.
+/// Build the sandbox for one command that `shell` runs in `cwd`, which must be in the workspace.
 pub(crate) async fn prepare_sandbox(
     config: &ShellToolConfig,
+    shell: &Path,
     cwd: &Path,
     authorization_domain: String,
     allow_network: bool,
@@ -78,13 +95,27 @@ pub(crate) async fn prepare_sandbox(
     ] {
         add_if_absent(&mut command_env, name, &path.to_string_lossy());
     }
+    // After the Git configuration, because reading it can fill the cache of the user.
+    #[cfg(target_os = "macos")]
+    {
+        let cache = macos::copy_xcrun_cache(private_dir.path()).map_err(|error| {
+            SdkError::Internal(format!(
+                "failed to copy the xcrun cache for the sandbox: {error}"
+            ))
+        })?;
+        add_if_absent(
+            &mut command_env,
+            macos::XCRUN_CACHE_VARIABLE,
+            &cache.to_string_lossy(),
+        );
+    }
 
     // Programs built in the workspace or in a temporary directory must run too.
     let writable = [
         config.workspace_dir.clone(),
         private_dir.path().to_path_buf(),
     ];
-    let policy = ConfinementPolicy::new(&config.shell_program, authorization_domain)
+    let policy = ConfinementPolicy::new(shell, authorization_domain)
         .with_read_only_paths(toolchains.readable)
         .with_executable_paths(toolchains.executable)
         .with_executable_paths(writable.clone())
@@ -114,16 +145,27 @@ const USER_VARIABLES: &[&str] = &[
 
 /// The environment of a command without a sandbox. It finds the same toolchains as a sandboxed
 /// one, and the real home directory with the Git identity and credentials of the user.
-pub(crate) fn unsandboxed_env(config: &ShellToolConfig) -> Vec<(String, String)> {
-    unsandboxed_env_from(config, |name| env::var(name).ok())
+pub(crate) fn unsandboxed_env(config: &ShellToolConfig, shell: &Path) -> Vec<(String, String)> {
+    let home = home_dir().and_then(|home| home.into_os_string().into_string().ok());
+    let mut command_env = unsandboxed_env_from(config, home, |name| env::var(name).ok());
+    if cfg!(windows) {
+        // The programs of the shell, such as `sort`, come before those of Windows.
+        if let Some(folder) = shell.parent().and_then(Path::to_str) {
+            for (_, search_path) in command_env.iter_mut().filter(|(name, _)| name == "PATH") {
+                *search_path = format!("{folder}{PATH_SEPARATOR}{search_path}");
+            }
+        }
+    }
+    command_env
 }
 
 fn unsandboxed_env_from(
     config: &ShellToolConfig,
+    home: Option<String>,
     user_variable: impl Fn(&str) -> Option<String>,
 ) -> Vec<(String, String)> {
     let mut command_env = Toolchains::of_current_user(false).add_to_env(&config.allowed_env);
-    if let Some(home) = user_variable("HOME") {
+    if let Some(home) = home {
         // The default configuration uses the workspace, which has none of these files.
         let workspace = config.workspace_dir.to_string_lossy();
         command_env.retain(|(name, value)| name != "HOME" || *value != workspace);
@@ -137,6 +179,14 @@ fn unsandboxed_env_from(
     command_env
 }
 
+/// Refusal of a sandboxed command on a system where [`SANDBOX_AVAILABLE`] is false.
+pub(crate) fn no_sandbox_on_this_system() -> SdkError {
+    SdkError::CapabilityDenied(
+        "this system cannot run shell commands in a sandbox. Only the user can allow commands without one, with `shell_sandbox = \"off\"` in the user config.toml."
+            .to_owned(),
+    )
+}
+
 /// Explain why a sandboxed command did not start.
 pub(crate) fn sandbox_error(error: &ConfinementError) -> SdkError {
     let unsupported = matches!(
@@ -145,6 +195,8 @@ pub(crate) fn sandbox_error(error: &ConfinementError) -> SdkError {
             | ConfinementError::UnsupportedArchitecture { .. }
             | ConfinementError::LandlockUnavailable { .. }
             | ConfinementError::SeccompUnavailable { .. }
+            | ConfinementError::Unavailable { .. }
+            | ConfinementError::UnsupportedPolicy { .. }
     );
     SdkError::CapabilityDenied(if unsupported {
         format!(
@@ -178,6 +230,9 @@ fn create_private_dir() -> io::Result<TempDir> {
     builder.tempdir()
 }
 
+/// Between the folders of a search path.
+const PATH_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
 fn add_if_absent(env: &mut Vec<(String, String)>, name: &str, value: &str) {
     if !env.iter().any(|(existing, _)| existing == name) {
         env.push((name.to_owned(), value.to_owned()));
@@ -200,8 +255,8 @@ mod tests {
 
     #[test]
     fn a_command_without_a_sandbox_gets_the_home_of_the_user() {
+        let home = || Some("/home/user".to_owned());
         let user = |name: &str| match name {
-            "HOME" => Some("/home/user".to_owned()),
             "SSH_AUTH_SOCK" => Some("/run/agent".to_owned()),
             _ => None,
         };
@@ -212,12 +267,12 @@ mod tests {
             value
         };
         let config = ShellToolConfig::new("/work");
-        let env = unsandboxed_env_from(&config, user);
+        let env = unsandboxed_env_from(&config, home(), user);
         assert_eq!(value(&env, "HOME").as_deref(), Some("/home/user"));
         assert_eq!(value(&env, "SSH_AUTH_SOCK").as_deref(), Some("/run/agent"));
 
         let chosen = config.with_allowed_env(vec![("HOME".to_owned(), "/chosen".to_owned())]);
-        let env = unsandboxed_env_from(&chosen, user);
+        let env = unsandboxed_env_from(&chosen, home(), user);
         assert_eq!(value(&env, "HOME").as_deref(), Some("/chosen"));
     }
 }

@@ -1,6 +1,6 @@
 //! Classifies command names and skips wrappers such as `sudo`, `env` and `timeout`.
 
-use super::tokenizer::ShellToken;
+use super::{host_system::HostSystem, tokenizer::ShellToken};
 
 pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
     matches!(
@@ -19,10 +19,6 @@ pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
             | "time"
             | "coproc"
     )
-}
-
-pub(super) fn command_basename(token: &str) -> &str {
-    token.rsplit('/').next().unwrap_or(token)
 }
 
 pub(super) fn is_env_assignment(token: &str) -> bool {
@@ -60,8 +56,13 @@ pub(super) fn is_posix_shell(bin: &str) -> bool {
     )
 }
 
-pub(super) fn is_python_bin(bin: &str) -> bool {
-    if bin == "python" {
+/// Whether the shell has a syntax that this analyzer does not know.
+pub(super) fn is_foreign_shell(bin: &str, system: HostSystem) -> bool {
+    system == HostSystem::Windows && matches!(bin, "cmd" | "powershell" | "pwsh" | "wsl")
+}
+
+pub(super) fn is_python_bin(bin: &str, system: HostSystem) -> bool {
+    if bin == "python" || (system == HostSystem::Windows && matches!(bin, "py" | "pythonw")) {
         return true;
     }
     if let Some(rest) = bin.strip_prefix("python") {
@@ -71,13 +72,16 @@ pub(super) fn is_python_bin(bin: &str) -> bool {
     }
 }
 
-pub(super) fn is_privilege_wrapper(bin: &str) -> bool {
+pub(super) fn is_privilege_wrapper(bin: &str, system: HostSystem) -> bool {
     matches!(bin, "sudo" | "su" | "doas" | "pkexec" | "runuser")
+        || (system == HostSystem::Windows && matches!(bin, "runas" | "gsudo"))
 }
 
-pub(super) fn is_pipe_interpreter(bin: &str) -> bool {
+pub(super) fn is_pipe_interpreter(bin: &str, system: HostSystem) -> bool {
     is_posix_shell(bin)
-        || is_python_bin(bin)
+        || is_foreign_shell(bin, system)
+        || is_python_bin(bin, system)
+        || (system == HostSystem::Macos && bin == "osascript")
         || matches!(
             bin,
             "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit"
@@ -87,7 +91,10 @@ pub(super) fn is_pipe_interpreter(bin: &str) -> bool {
 /// Inspect a downstream pipeline stage (unwrapping grouping tokens, shell keywords,
 /// `sudo`/`env`/`command`/`builtin`/`exec`/`nice`) to check if stdin is being piped
 /// directly into a shell or script interpreter.
-pub(super) fn unwrap_pipe_shell_target(tokens: &[ShellToken]) -> Option<String> {
+pub(super) fn unwrap_pipe_shell_target(
+    tokens: &[ShellToken],
+    system: HostSystem,
+) -> Option<String> {
     let text_tokens: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
     while let Some(tok) = text_tokens.get(idx) {
@@ -95,11 +102,11 @@ pub(super) fn unwrap_pipe_shell_target(tokens: &[ShellToken]) -> Option<String> 
             idx += 1;
             continue;
         }
-        let bin = command_basename(tok);
-        if is_pipe_interpreter(bin) {
-            return Some(bin.to_owned());
+        let bin = system.program_name(tok);
+        if is_pipe_interpreter(&bin, system) {
+            return Some(bin.into_owned());
         }
-        if let Some(next_idx) = skip_launcher_prefix(bin, &text_tokens, idx) {
+        if let Some(next_idx) = skip_launcher_prefix(&bin, &text_tokens, idx) {
             idx = next_idx;
             continue;
         }
@@ -116,7 +123,7 @@ pub(super) fn skip_launcher_prefix(
 ) -> Option<usize> {
     let mut i = start_idx + 1;
     match bin {
-        "sudo" | "doas" | "su" | "pkexec" | "runuser" => {
+        "sudo" | "doas" | "su" | "pkexec" | "runuser" | "gsudo" => {
             while let Some(arg) = tokens.get(i) {
                 if arg == "--" {
                     i += 1;
@@ -201,7 +208,7 @@ pub(super) fn skip_launcher_prefix(
             (i < tokens.len()).then_some(i)
         }
         "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
-        | "time" => {
+        | "time" | "winpty" => {
             while tokens.get(i).is_some_and(|token| token.starts_with('-')) {
                 i += 1;
             }

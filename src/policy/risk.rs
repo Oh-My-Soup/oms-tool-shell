@@ -5,6 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 use oms_contracts::{ApprovalSeverity, CapabilitySpec};
 use serde::{Deserialize, Serialize};
 
+use super::host_system::HostSystem;
+
 /// Maximum number of bytes that one analysis scans and copies, counting text again each time it is
 /// repeated in a nested payload. A command that needs more is reported as
 /// [`ShellRisk::AnalysisLimitReached`]. Linux runs at most 128 KiB as one `sh -c` argument.
@@ -26,6 +28,8 @@ pub enum ShellRisk {
     LauncherWrapper { wrapper: String },
     /// Privilege escalation wrapper (`sudo`, `su`, `doas`, `pkexec`, `runuser`).
     PrivilegeEscalation { wrapper: String },
+    /// A shell with another syntax (`cmd`, `powershell`, `wsl`), whose commands are not analyzed.
+    ForeignShell { shell: String },
     /// Pipe into a shell or script interpreter (`curl ... | sh`, `... | bash`).
     PipeToShell { target: String },
     /// High-impact destructive command (`rm -rf`, `mkfs`, `dd of=/dev/...`, etc.).
@@ -44,6 +48,7 @@ impl ShellRisk {
             Self::OutputRedirection | Self::BackgroundExecution => ApprovalSeverity::Medium,
             Self::CommandSubstitution | Self::LauncherWrapper { .. } => ApprovalSeverity::High,
             Self::PrivilegeEscalation { .. }
+            | Self::ForeignShell { .. }
             | Self::PipeToShell { .. }
             | Self::DestructiveCommand { .. }
             | Self::BlockedControlChars { .. }
@@ -92,6 +97,8 @@ impl ShellCommandAnalysis {
 
 #[derive(Default)]
 pub(super) struct AnalysisAccumulator {
+    /// Where the command runs.
+    pub(super) system: HostSystem,
     pub(super) risks: BTreeSet<ShellRisk>,
     pub(super) reasons: Vec<String>,
     pub(super) needs_fs_write: bool,
@@ -105,6 +112,13 @@ pub(super) struct AnalysisAccumulator {
 }
 
 impl AnalysisAccumulator {
+    pub(super) fn on_system(system: HostSystem) -> Self {
+        Self {
+            system,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn add_risk(&mut self, risk: ShellRisk, reason: impl Into<String>) {
         if matches!(risk, ShellRisk::BlockedControlChars { .. }) {
             self.blocked_control_chars = true;

@@ -1,6 +1,8 @@
 //! The sandbox of shell commands, tested with real processes. The tests that need Landlock return
-//! early on a kernel without it.
+//! early on a kernel without it. macOS always has a sandbox, so they always run there.
+//! Windows has none: there a sandboxed call is refused, which `shell_tests.rs` checks.
 
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 #![allow(
     clippy::expect_used,
@@ -12,12 +14,13 @@
 use std::{
     fs,
     net::TcpListener,
+    os::unix::net::UnixListener,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use oms_confinement::probe_confinement_support;
+use oms_confinement::{probe_confinement_support, process_is_running};
 use oms_contracts::{
     BranchId, CapabilitySpec, ContentBlock, LogicalCallId, SessionId, ToolInvocation, ToolOutput,
     TurnId,
@@ -45,9 +48,14 @@ impl Workspace {
         Self { dir, tool }
     }
 
-    /// Returns `None` if this kernel cannot sandbox a command.
+    /// Returns `None` if this Linux kernel cannot sandbox a command.
     fn sandboxed() -> Option<Self> {
-        probe_confinement_support().ok()?;
+        let support = probe_confinement_support();
+        if cfg!(target_os = "macos") {
+            support.expect("macOS must support the sandbox");
+        } else {
+            support.ok()?;
+        }
         Some(Self::new(ShellSandbox::Workspace))
     }
 
@@ -111,14 +119,10 @@ fn text(output: &ToolOutput) -> &str {
     }
 }
 
-fn is_running(pid: &str) -> bool {
-    fs::read_to_string(format!("/proc/{}/status", pid.trim()))
-        .is_ok_and(|status| !status.contains("State:\tZ") && !status.contains("State:\tX"))
-}
-
 fn assert_stops(pid: &str) {
+    let pid = pid.trim().parse().expect("process ID");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while is_running(pid) {
+    while process_is_running(pid) {
         assert!(Instant::now() < deadline, "process {pid} is still running");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -300,6 +304,31 @@ async fn a_command_gets_a_private_temporary_directory() {
     let private_dir = PathBuf::from(lines[2]);
     assert!(!private_dir.starts_with(workspace.path()));
     assert!(!private_dir.exists(), "it must be deleted after the call");
+
+    let stdout = workspace
+        .stdout(
+            "for made in \"$(mktemp)\" \"$(mktemp -d)\"; do \
+             case $made in \"$TMPDIR\"/*) echo inside;; *) echo \"$made\";; esac; done",
+        )
+        .await;
+    assert_eq!(stdout, "inside\ninside\n");
+}
+
+/// The programs in `/usr/bin` look up the real ones, also if Homebrew has its own.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn apple_developer_tools_run_without_complaints() {
+    let workspace = Workspace::sandboxed().expect("macOS has a sandbox");
+    let output = workspace
+        .run(
+            "set -e; /usr/bin/git init -q .; echo 'int main(void) { return 0; }' > main.c; \
+             /usr/bin/cc main.c -o main; ./main; [ -s \"$xcrun_db\" ]; \
+             case $xcrun_db in \"$TMPDIR\"/*) echo private;; esac",
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.details_json);
+    assert_eq!(stdout(&output), "private\n");
+    assert_eq!(output.details_json["stderr"], "");
 }
 
 #[tokio::test]
@@ -313,8 +342,9 @@ async fn the_network_needs_the_argument() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("address").port();
     let script = format!(
-        "import socket\nsocket.create_connection(('127.0.0.1', {port})).close()\nprint('connected')\ntry:\n    socket.socket(socket.AF_UNIX)\nexcept PermissionError:\n    print('no local sockets')\n"
+        "import socket\nsocket.create_connection(('127.0.0.1', {port})).close()\nprint('connected')\ntry:\n    socket.socket(socket.AF_UNIX).connect('local.sock')\nexcept PermissionError:\n    print('no local sockets')\n"
     );
+    let _local = UnixListener::bind(workspace.path().join("local.sock")).expect("bind locally");
     fs::write(workspace.path().join("connect.py"), script).expect("write script");
 
     let command = "python3 connect.py";
@@ -335,15 +365,21 @@ async fn pipes_jobs_and_substitutions_work_until_the_call_ends() {
     let Some(workspace) = Workspace::sandboxed() else {
         return;
     };
+    // macOS has no `timeout`, and Linux before 6.12 does not let a shell kill a single job.
+    let (ended_early, status) = if cfg!(target_os = "macos") {
+        ("sleep 60 & kill $!; wait $!", 143)
+    } else {
+        ("timeout 0.1 sleep 60", 124)
+    };
     let stdout = workspace
-        .stdout(
+        .stdout(&format!(
             "mkdir -p a/b && echo one > a/b/file && mv a/b/file a/file && ln a/file a/link \
              && (sleep 0.1; echo two >> a/file) & wait; \
              cat a/file 2>/dev/null | tr a-z A-Z; echo $(ls a | wc -l) >/dev/stdout; \
-             timeout 0.1 sleep 60; echo status $?",
-        )
+             {ended_early}; echo status $?"
+        ))
         .await;
-    assert_eq!(stdout, "ONE\nTWO\n3\nstatus 124\n");
+    assert_eq!(stdout, format!("ONE\nTWO\n3\nstatus {status}\n"));
 }
 
 #[tokio::test]
@@ -351,13 +387,19 @@ async fn background_processes_end_with_the_call() {
     let Some(workspace) = Workspace::sandboxed() else {
         return;
     };
-    // `timeout` moves its command to another process group.
+    // `timeout` moves its command to another process group. macOS does not have it, and its shell
+    // does the same with job control.
+    let own_group = if cfg!(target_os = "macos") {
+        "set -m; "
+    } else {
+        "timeout 300 "
+    };
     let output = workspace
-        .run(
+        .run(&format!(
             "sleep 300 & echo $! > plain; \
-             timeout 300 sh -c 'echo $$ > grouped; exec sleep 300' & \
-             while ! [ -s grouped ]; do sleep 0.01; done; echo now",
-        )
+             {own_group}sh -c 'echo $$ > grouped; exec sleep 300' & \
+             while ! [ -s grouped ]; do sleep 0.01; done; echo now"
+        ))
         .await;
     assert!(!output.is_error);
     assert_eq!(output.details_json["output_incomplete"], true);

@@ -11,6 +11,7 @@
 mod analysis;
 mod control_chars;
 mod destructive;
+mod host_system;
 mod inline_code;
 mod launcher;
 mod risk;

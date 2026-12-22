@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oms_confinement::probe_confinement_support;
+use oms_confinement::{probe_confinement_support, process_is_running};
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode, PublisherId,
@@ -48,21 +48,36 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
     }
 }
 
-/// The default configuration, or one without the sandbox if this kernel does not support it.
+/// The default configuration, or one without the sandbox if this system does not support it.
 fn shell_config(workspace: &Path) -> ShellToolConfig {
     let config = ShellToolConfig::new(workspace);
-    if probe_confinement_support().is_ok() {
+    if cfg!(unix) && probe_confinement_support().is_ok() {
         config
     } else {
         config.with_sandbox(ShellSandbox::Off)
     }
 }
 
-/// Returns `true` while the process exists and is not a zombie.
-fn process_running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .is_ok_and(|status| !status.contains("State:\tZ") && !status.contains("State:\tX"))
+/// Whether a test that runs commands has to end early, because this machine has no shell. Only
+/// Windows can lack one. The machines that run CI have it, so there it must be found.
+fn no_shell() -> bool {
+    match ShellToolConfig::new(std::env::temp_dir()).check_shell() {
+        Ok(_) => false,
+        Err(error) => {
+            assert!(cfg!(windows) && std::env::var_os("CI").is_none(), "{error}");
+            true
+        }
+    }
 }
+
+/// Writes the pid of the last background process, as the system knows it, to the file `pid`.
+const RECORD_PID: &str = if cfg!(windows) {
+    // The bash of Git for Windows has pids of its own, and the one of Windows changes when the copy
+    // of the shell becomes `sleep`.
+    "while read -r exe < /proc/$!/exename; [[ $exe != *sleep* ]]; do :; done; cat /proc/$!/winpid > pid"
+} else {
+    "echo $! > pid"
+};
 
 /// A process that a shell command left in the background. Dropping it kills the process, so that a
 /// failing test leaves nothing behind.
@@ -89,7 +104,7 @@ impl BackgroundProcess {
 
     async fn assert_killed(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while process_running(self.pid) {
+        while process_is_running(self.pid) {
             assert!(
                 Instant::now() < deadline,
                 "background process {} is still running",
@@ -102,11 +117,14 @@ impl BackgroundProcess {
 
 impl Drop for BackgroundProcess {
     fn drop(&mut self) {
-        if process_running(self.pid) {
-            let _ = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!("kill -9 {}", self.pid))
-                .status();
+        if process_is_running(self.pid) {
+            let pid = self.pid.to_string();
+            let (program, args) = if cfg!(windows) {
+                ("taskkill", ["/F", "/PID", &pid])
+            } else {
+                ("kill", ["-9", "--", &pid])
+            };
+            let _ = std::process::Command::new(program).args(args).status();
         }
     }
 }
@@ -475,7 +493,11 @@ fn manifest_parses_and_validates_and_descriptor_matches_contract() {
 
 #[tokio::test]
 async fn live_execution_normal_command_and_clean_env() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("in-the-workspace"), "").expect("write marker");
     let tool = ShellTool::new(shell_config(tmp.path()));
 
     let out = tool
@@ -504,7 +526,7 @@ async fn live_execution_normal_command_and_clean_env() {
             make_invocation(
                 2,
                 serde_json::json!({
-                    "command": "pwd && echo TERM=$TERM && echo UNSET=${CARGO_PKG_NAME:-CLEAN}"
+                    "command": "ls && echo TERM=$TERM && echo UNSET=${CARGO_PKG_NAME:-CLEAN}"
                 }),
             ),
             make_ctx(2),
@@ -513,7 +535,7 @@ async fn live_execution_normal_command_and_clean_env() {
         .expect("env check command must succeed");
     assert!(!env_out.is_error);
     let stdout = env_out.details_json["stdout"].as_str().unwrap();
-    assert!(stdout.contains(&tmp.path().to_string_lossy().to_string()));
+    assert!(stdout.contains("in-the-workspace"));
     assert!(stdout.contains("TERM=dumb"));
     assert!(stdout.contains("UNSET=CLEAN"));
 }
@@ -550,6 +572,9 @@ async fn live_execution_refuses_blocked_control_chars_before_spawn() {
 
 #[tokio::test]
 async fn live_execution_enforces_timeout_and_kills_process() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
 
@@ -580,6 +605,9 @@ async fn live_execution_enforces_timeout_and_kills_process() {
 
 #[tokio::test]
 async fn live_execution_cancels_and_terminates_in_flight_command() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
 
@@ -617,6 +645,9 @@ async fn live_execution_cancels_and_terminates_in_flight_command() {
 
 #[tokio::test]
 async fn timeout_kills_background_descendants() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
 
@@ -625,8 +656,9 @@ async fn timeout_kills_background_descendants() {
             make_invocation(
                 40,
                 serde_json::json!({
-                    "command": "sleep 300 & echo $! > pid; wait",
-                    "timeout_ms": 1000
+                    "command": format!("sleep 300 & {RECORD_PID}; wait"),
+                    // Programs start slowly in the bash of Git for Windows.
+                    "timeout_ms": if cfg!(windows) { 10_000 } else { 1000 }
                 }),
             ),
             make_ctx(40),
@@ -641,6 +673,9 @@ async fn timeout_kills_background_descendants() {
 
 #[tokio::test]
 async fn cancellation_kills_background_descendants() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
     let pid_file = tmp.path().join("pid");
@@ -656,7 +691,7 @@ async fn cancellation_kills_background_descendants() {
         tool.execute(
             make_invocation(
                 41,
-                serde_json::json!({ "command": "sleep 300 & echo $! > pid; wait" }),
+                serde_json::json!({ "command": format!("sleep 300 & {RECORD_PID}; wait") }),
             ),
             ctx,
         ),
@@ -673,6 +708,9 @@ async fn cancellation_kills_background_descendants() {
 
 #[tokio::test]
 async fn dropping_the_call_kills_background_descendants() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
     let pid_file = tmp.path().join("pid");
@@ -682,7 +720,7 @@ async fn dropping_the_call_kills_background_descendants() {
         result = tool.execute(
             make_invocation(
                 42,
-                serde_json::json!({ "command": "sleep 300 & echo $! > pid; wait" }),
+                serde_json::json!({ "command": format!("sleep 300 & {RECORD_PID}; wait") }),
             ),
             make_ctx(42),
         ) => panic!("the command ended too early: {result:?}"),
@@ -694,6 +732,9 @@ async fn dropping_the_call_kills_background_descendants() {
 
 #[tokio::test]
 async fn background_process_without_sandbox_survives_normal_exit_and_marks_output_incomplete() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(ShellToolConfig::new(tmp.path()).with_sandbox(ShellSandbox::Off));
 
@@ -701,7 +742,7 @@ async fn background_process_without_sandbox_survives_normal_exit_and_marks_outpu
         .execute(
             make_invocation(
                 43,
-                serde_json::json!({ "command": "sleep 300 & echo $! > pid; echo now" }),
+                serde_json::json!({ "command": format!("sleep 300 & {RECORD_PID}; echo now") }),
             ),
             make_ctx(43),
         )
@@ -719,7 +760,7 @@ async fn background_process_without_sandbox_survives_normal_exit_and_marks_outpu
         ContentBlock::Text { text }
             if text == "now\n[output may be incomplete: a background process was still running]"
     ));
-    assert!(process_running(background.pid));
+    assert!(process_is_running(background.pid));
 
     let complete = tool
         .execute(
@@ -737,6 +778,9 @@ async fn background_process_without_sandbox_survives_normal_exit_and_marks_outpu
 
 #[tokio::test]
 async fn live_execution_enforces_bounded_output_truncation_cap() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = ShellTool::new(shell_config(tmp.path()));
 
@@ -765,7 +809,7 @@ async fn live_execution_enforces_bounded_output_truncation_cap() {
 
 #[tokio::test]
 async fn live_execution_os_confined_mode_runs_and_kills_on_timeout() {
-    if probe_confinement_support().is_err() {
+    if cfg!(windows) || probe_confinement_support().is_err() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -811,6 +855,9 @@ async fn live_execution_os_confined_mode_runs_and_kills_on_timeout() {
 
 #[tokio::test]
 async fn rpc_tool_server_client_roundtrip_over_stdio_binary() {
+    if no_shell() {
+        return;
+    }
     let tmp = tempfile::tempdir().expect("tempdir");
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-shell"));
 
@@ -1029,6 +1076,7 @@ fn h6_shell_policy_catches_grouping_keywords_pipe_stderr_ifs_nested_quotes_and_e
     }
 }
 
+#[cfg(unix)] // Making a link needs a privilege on Windows.
 #[tokio::test]
 async fn h7_working_subdir_symlink_escape_rejected_fail_closed() {
     use std::os::unix::fs::symlink;
@@ -1127,4 +1175,44 @@ fn only_commands_that_write_conflict_with_other_commands() {
     for command in ["cat out.txt", "rg pattern src", "cargo test"] {
         assert!(!writes(command), "{command}");
     }
+}
+
+#[cfg(windows)] // The other systems have a sandbox and a shell.
+#[test]
+fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let refusal = |config: ShellToolConfig, arguments: serde_json::Value| {
+        ShellTool::new(config)
+            .invocation_capabilities(&arguments)
+            .expect_err("the call must be refused")
+            .to_string()
+    };
+    let config = || ShellToolConfig::new(workspace.path());
+
+    let command = serde_json::json!({ "command": "ls" });
+    let sandboxed = refusal(config(), command.clone());
+    assert!(sandboxed.contains("shell_sandbox = \"off\""), "{sandboxed}");
+
+    let without_sandbox = || config().with_sandbox(ShellSandbox::Off);
+    let wsl = workspace.path().join("System32");
+    std::fs::create_dir(&wsl).expect("create folder");
+    std::fs::write(wsl.join("bash.exe"), "").expect("write program");
+    let wsl = refusal(
+        without_sandbox().with_shell_program(wsl.join("bash.exe")),
+        command.clone(),
+    );
+    assert!(
+        wsl.contains("shell_program") && wsl.contains("WSL"),
+        "{wsl}"
+    );
+
+    if without_sandbox().check_shell().is_err() {
+        let missing = refusal(without_sandbox(), command);
+        assert!(missing.contains("https://gitforwindows.org"), "{missing}");
+        assert!(missing.contains("shell_program"), "{missing}");
+    }
+
+    let long = serde_json::json!({ "command": "x".repeat(40_000) });
+    let long = refusal(without_sandbox(), long);
+    assert!(long.contains("script file"), "{long}");
 }

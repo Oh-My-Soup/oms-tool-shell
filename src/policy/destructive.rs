@@ -1,6 +1,10 @@
 //! Finds commands that write to the filesystem and commands that destroy data.
 
+mod macos;
+mod windows;
+
 use super::{
+    host_system::HostSystem,
     inline_code::short_flag_cluster,
     risk::{AnalysisAccumulator, ShellRisk},
 };
@@ -49,6 +53,12 @@ pub(super) fn inspect_destructive_command(
     args: &[String],
     acc: &mut AnalysisAccumulator,
 ) {
+    let system = acc.system;
+    let is_system_root = |arg: &str| {
+        matches!(arg, "/" | "/*")
+            || (system == HostSystem::Windows && windows::is_dangerous_target(arg))
+    };
+
     // 1. `rm -rf` / recursive forced delete / deleting root or home.
     if bin == "rm" {
         acc.needs_fs_write = true;
@@ -71,7 +81,9 @@ pub(super) fn inspect_destructive_command(
                 if flags.contains('f') {
                     force = true;
                 }
-            } else if matches!(arg.as_str(), "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}") {
+            } else if is_system_root(arg)
+                || matches!(arg.as_str(), "~" | "~/" | "$HOME" | "${HOME}")
+            {
                 dangerous_target = true;
             }
         }
@@ -129,7 +141,7 @@ pub(super) fn inspect_destructive_command(
                 || arg == "--recursive"
                 || short_flag_cluster(arg).is_some_and(|flags| flags.contains('R'))
         });
-        let targets_root = args.iter().any(|arg| arg == "/" || arg == "/*");
+        let targets_root = args.iter().any(|arg| is_system_root(arg));
         if recursive && targets_root {
             acc.needs_fs_write = true;
             acc.add_risk(
@@ -139,5 +151,18 @@ pub(super) fn inspect_destructive_command(
                 format!("detected destructive recursive `{bin}` on root filesystem"),
             );
         }
+        return;
+    }
+
+    // 5. Tools that only one system has.
+    let pattern = match system {
+        HostSystem::Linux => None,
+        HostSystem::Macos => macos::destructive_pattern(bin, args),
+        HostSystem::Windows => windows::destructive_pattern(bin, args),
+    };
+    if let Some(pattern) = pattern {
+        acc.needs_fs_write = true;
+        let reason = format!("detected destructive system utility `{pattern}`");
+        acc.add_risk(ShellRisk::DestructiveCommand { pattern }, reason);
     }
 }

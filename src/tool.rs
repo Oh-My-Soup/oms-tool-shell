@@ -2,6 +2,8 @@
 //! execution with strict timeouts, bounded stdout/stderr capture, clean environment control,
 //! and pre-spawn control-character refusal (RFC-0001 §4.3, §4.4 Slot 3).
 
+mod description;
+
 use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
@@ -10,23 +12,29 @@ use std::{
 
 use async_trait::async_trait;
 use oms_confinement::{
-    CaptureEnd, CapturedOutput, StdioConfig, capture_output, spawn_clean_env,
-    spawn_confined_with_stdio,
+    CHILD_LOCALE, CaptureEnd, CapturedOutput, StdioConfig, capture_output, default_search_path,
+    spawn_clean_env, spawn_confined_with_stdio,
 };
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, ContractError,
     FsConstraints, HOST_FILESYSTEM_HANDLE, MountMode, RelativeResourcePath, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
+use oms_platform_user::canonicalize;
 use oms_sdk::{SdkError, Tool, ToolExecutionContext, sanitize_terminal_text};
 use serde::Deserialize;
 
+use self::description::{COMMAND_ARGUMENT, tool_description};
 use crate::{
     policy::{
         POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE,
         analyze_shell_command,
     },
-    sandbox::{ShellSandbox, prepare_sandbox, sandbox_error, unsandboxed_env},
+    sandbox::{
+        SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system, prepare_sandbox, sandbox_error,
+        unsandboxed_env,
+    },
+    shell_program::{self, ShellInvocation},
 };
 
 /// Canonical tool identifier advertised by [`ShellTool`].
@@ -59,8 +67,9 @@ pub enum ShellExecutionMode {
 pub struct ShellToolConfig {
     /// Authorized workspace root directory where commands execute.
     pub workspace_dir: PathBuf,
-    /// POSIX shell binary used to run `-c <command>` (defaults to `/bin/sh`).
-    pub shell_program: PathBuf,
+    /// Full path of the POSIX shell that runs the commands. `None` stands for `/bin/sh`, and on
+    /// Windows for the bash of Git for Windows.
+    pub shell_program: Option<PathBuf>,
     /// Default command execution timeout in milliseconds (defaults to 30,000 ms).
     pub default_timeout_ms: u64,
     /// Default bounded output capture limit in bytes (defaults to 64 KiB).
@@ -83,20 +92,35 @@ impl ShellToolConfig {
         let home_str = workspace_dir.to_string_lossy().into_owned();
         Self {
             workspace_dir,
-            shell_program: PathBuf::from("/bin/sh"),
+            shell_program: None,
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             default_max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             allowed_env: vec![
-                ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+                ("PATH".to_owned(), default_search_path()),
                 ("HOME".to_owned(), home_str),
-                ("LANG".to_owned(), "C.UTF-8".to_owned()),
-                ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
+                ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
+                ("LC_ALL".to_owned(), CHILD_LOCALE.to_owned()),
                 ("TERM".to_owned(), "dumb".to_owned()),
             ],
             sandbox: ShellSandbox::default(),
             allow_network: false,
             automatic_approval: false,
         }
+    }
+
+    /// Use this POSIX shell instead of the one of the system. The path must be absolute.
+    pub fn with_shell_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.shell_program = Some(program.into());
+        self
+    }
+
+    /// The shell that runs the commands.
+    ///
+    /// # Errors
+    ///
+    /// Returns a text for the user that says what to install or to set. Every call fails with it.
+    pub fn check_shell(&self) -> Result<PathBuf, String> {
+        shell_program::find(self.shell_program.as_deref(), &self.workspace_dir)
     }
 
     /// Override the default timeout in milliseconds (clamped to `[1, MAX_TIMEOUT_MS]`).
@@ -137,17 +161,6 @@ impl ShellToolConfig {
         })
     }
 }
-
-const SANDBOXED_DESCRIPTION: &str = "Execute a POSIX shell command in the workspace directory. Commands run in a sandbox: they can read and write the workspace and the temporary directory in TMPDIR, and run system programs and installed toolchains. They have no network and cannot see other files of the user, such as SSH keys. Shared memory in /dev/shm is not available, so Python multiprocessing locks, queues and process pools fail. All processes end with the call, including background jobs. Set `network` for a command that needs the network.";
-
-/// Added to [`SANDBOXED_DESCRIPTION`] if the user is asked about each call.
-const UNSANDBOXED_CALLS_DESCRIPTION: &str = " Set `unsandboxed` for a command that needs more, for example to download dependencies to ~/.cargo or to push with an SSH key.";
-
-/// Added to [`SANDBOXED_DESCRIPTION`] if calls are approved automatically.
-const SANDBOX_ONLY_DESCRIPTION: &str =
-    " Calls are approved automatically, so `unsandboxed` is refused.";
-
-const UNSANDBOXED_DESCRIPTION: &str = "Execute a POSIX shell command in the workspace directory. The sandbox is off: commands run with all rights of the user, including the network and all files. Background processes keep running after the command exits.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +276,14 @@ impl CallAuthority {
     }
 }
 
+/// A command that may run once it is approved.
+struct CheckedCommand {
+    analysis: ShellCommandAnalysis,
+    authority: CallAuthority,
+    /// Full path of the shell that runs it.
+    shell: PathBuf,
+}
+
 /// When the capture of a command stops.
 #[derive(Debug, Clone, Copy)]
 struct CaptureLimits {
@@ -298,10 +319,7 @@ impl ShellTool {
 
     /// Analyze the command and decide what it may do. Refuses commands that cannot succeed or must
     /// not run, before the user is asked and before any process starts.
-    fn check_command(
-        &self,
-        input: &ShellInput,
-    ) -> Result<(ShellCommandAnalysis, CallAuthority), SdkError> {
+    fn check_command(&self, input: &ShellInput) -> Result<CheckedCommand, SdkError> {
         if input.command.trim().is_empty() {
             return Err(SdkError::InvalidArgument(
                 "shell command must not be empty".into(),
@@ -331,7 +349,16 @@ impl ShellTool {
             },
             CallAuthority::Unsandboxed => CallAuthority::Unsandboxed,
         };
-        Ok((analysis, authority))
+        if !SANDBOX_AVAILABLE && matches!(authority, CallAuthority::Sandboxed { .. }) {
+            return Err(no_sandbox_on_this_system());
+        }
+        shell_program::check_length(&input.command).map_err(SdkError::InvalidArgument)?;
+        let shell = self.config.check_shell().map_err(SdkError::NotFound)?;
+        Ok(CheckedCommand {
+            analysis,
+            authority,
+            shell,
+        })
     }
 
     fn resolve_cwd(&self, working_subdir: Option<&str>) -> Result<PathBuf, SdkError> {
@@ -342,7 +369,7 @@ impl ShellTool {
                 base.display()
             )));
         }
-        let canon_base = std::fs::canonicalize(base).map_err(|error| {
+        let canon_base = canonicalize(base).map_err(|error| {
             SdkError::InvalidArgument(format!(
                 "failed canonicalizing workspace_dir `{}`: {error}",
                 base.display()
@@ -365,7 +392,7 @@ impl ShellTool {
                         rel.as_str()
                     ))
                 })?;
-                let canon_candidate = std::fs::canonicalize(&candidate).map_err(|error| {
+                let canon_candidate = canonicalize(&candidate).map_err(|error| {
                     if meta.file_type().is_symlink() {
                         SdkError::CapabilityDenied(format!(
                             "working_subdir `{}` is an unresolvable or escaping symlink: {error}",
@@ -398,7 +425,7 @@ impl ShellTool {
     async fn run_process(
         &self,
         input: &ShellInput,
-        authority: CallAuthority,
+        checked: &CheckedCommand,
         cwd: &Path,
         limits: CaptureLimits,
         invocation: &ToolInvocation,
@@ -408,10 +435,10 @@ impl ShellTool {
             timeout,
             max_output_bytes,
         } = limits;
-        let args = ["-c", input.command.as_str()];
+        let ShellInvocation { args, variable } = ShellInvocation::new(&input.command);
         let streams = StdioConfig::NullStdinPipedOutputs;
         let cancelled = ctx.cancel.cancelled();
-        let captured = match authority {
+        let captured = match checked.authority {
             CallAuthority::Sandboxed { network } => {
                 let domain = format!(
                     "oms-tool-shell:session-{}:branch-{}",
@@ -419,22 +446,19 @@ impl ShellTool {
                     invocation.branch_id.as_u64()
                 );
                 // Keeps the private directory until the command and its processes have ended.
-                let sandbox = prepare_sandbox(&self.config, cwd, domain, network).await?;
+                let sandbox =
+                    prepare_sandbox(&self.config, &checked.shell, cwd, domain, network).await?;
                 let child = spawn_confined_with_stdio(&sandbox.policy, args, streams)
                     .map_err(|error| sandbox_error(&error))?;
                 capture_output(child, timeout, max_output_bytes, cancelled).await
             }
             CallAuthority::Unsandboxed => {
-                let child = spawn_clean_env(
-                    &self.config.shell_program,
-                    args,
-                    Some(cwd),
-                    &unsandboxed_env(&self.config),
-                    streams,
-                )
-                .map_err(|error| {
-                    SdkError::Internal(format!("failed to spawn shell command: {error}"))
-                })?;
+                let mut env = unsandboxed_env(&self.config, &checked.shell);
+                env.extend(variable.map(|(name, command)| (name.to_owned(), command.to_owned())));
+                let child = spawn_clean_env(&checked.shell, args, Some(cwd), &env, streams)
+                    .map_err(|error| {
+                        SdkError::Internal(format!("failed to spawn shell command: {error}"))
+                    })?;
                 capture_output(child, timeout, max_output_bytes, cancelled).await
             }
         }
@@ -643,15 +667,7 @@ impl Tool for ShellTool {
 
         ToolDescriptor {
             tool_id: SHELL_TOOL_ID.to_owned(),
-            description: match self.config.sandbox {
-                ShellSandbox::Workspace if self.config.automatic_approval => {
-                    [SANDBOXED_DESCRIPTION, SANDBOX_ONLY_DESCRIPTION].concat()
-                }
-                ShellSandbox::Workspace => {
-                    [SANDBOXED_DESCRIPTION, UNSANDBOXED_CALLS_DESCRIPTION].concat()
-                }
-                ShellSandbox::Off => UNSANDBOXED_DESCRIPTION.to_owned(),
-            },
+            description: tool_description(&self.config),
             input_schema_json: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -659,7 +675,7 @@ impl Tool for ShellTool {
                     "command": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "POSIX shell command line to execute via /bin/sh -c."
+                        "description": COMMAND_ARGUMENT
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -701,8 +717,8 @@ impl Tool for ShellTool {
         &self,
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let (_, authority) = self.check_command(&ShellInput::parse(arguments)?)?;
-        Ok(authority.capabilities()?)
+        let checked = self.check_command(&ShellInput::parse(arguments)?)?;
+        Ok(checked.authority.capabilities()?)
     }
 
     /// A command that is known to write files waits for earlier commands of the batch, and later
@@ -742,7 +758,8 @@ impl Tool for ShellTool {
         let input = ShellInput::parse(&invocation.arguments_json)?;
 
         // 1. Analyze command risk BEFORE spawning any process!
-        let (analysis, authority) = self.check_command(&input)?;
+        let checked = self.check_command(&input)?;
+        let authority = checked.authority;
         authority.check_granted(&invocation.granted_capabilities)?;
 
         // 2. Validate bounded timeout, output cap, and optional relative subdir.
@@ -775,7 +792,7 @@ impl Tool for ShellTool {
         let outcome = self
             .run_process(
                 &input,
-                authority,
+                &checked,
                 &cwd,
                 CaptureLimits {
                     timeout: Duration::from_millis(timeout_ms),
@@ -806,7 +823,7 @@ impl Tool for ShellTool {
 
         Ok(build_output(
             &outcome,
-            &analysis,
+            &checked.analysis,
             authority,
             &cwd,
             timeout_ms,

@@ -15,6 +15,7 @@
 
 pub mod policy;
 mod sandbox;
+mod shell_program;
 pub mod tool;
 
 use std::sync::Arc;

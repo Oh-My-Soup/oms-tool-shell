@@ -1,6 +1,6 @@
 # oms-tool-shell
 
-Shell tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It runs a command with `/bin/sh -c` in the workspace, in a sandbox, with a timeout and a cap on captured output.
+Shell tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It runs a command with a POSIX shell in the workspace, in a sandbox, with a timeout and a cap on captured output. It works on Linux, macOS and Windows. Windows has no sandbox for it.
 
 ## Use
 
@@ -11,7 +11,7 @@ oms-next module enable shell --apply
 It exposes one tool, `shell`:
 
 - Timeout: 30 seconds by default, 5 minutes at most. On timeout or cancellation, the shell and the processes it started are killed. Without the sandbox, those that moved to their own process group or session are not.
-- Environment: a few fixed variables, plus those that lead to your toolchains. A command without the sandbox also gets your `HOME`, Git configuration and SSH agent, so commits and pushes work as in your terminal.
+- Environment: a few fixed variables, plus those that lead to your toolchains, and on Windows the variables of the system. A command without the sandbox also gets your `HOME`, Git configuration and SSH agent, so commits and pushes work as in your terminal.
 - Output: stdout and stderr share a 64 KiB cap by default, 512 KiB at most.
 - Terminal control sequences are removed from the output.
 - Commands cannot prompt on the terminal. Without the sandbox, one that tries, such as `sudo` asking for a password, stops until the timeout.
@@ -22,12 +22,26 @@ It exposes one tool, `shell`:
 
 The enable command also adds `shell` to the `tools` config key. If you pass `--tools`, include `shell`. It is skipped when `oms-next` is launched from `$HOME`.
 
+## Shell
+
+Linux and macOS use `/bin/sh`. Windows needs [Git for Windows](https://gitforwindows.org), and its `bash.exe` runs the commands. It is found through the registry, or next to the `git.exe` in your `PATH`. The `bash.exe` in `System32` is not used, because it starts WSL, which sees other files.
+
+To use another shell, set its full path in the `config.toml` of `oms-next`:
+
+```toml
+shell_program = 'D:\Tools\Git\bin\bash.exe'
+```
+
+If there is no shell, every call returns an error that says what to install or set.
+
+On Windows a command can have at most 32,000 characters. Commands for `cmd`, `powershell` and `wsl` are not analyzed, so they are always reported as critical.
+
 ## Sandbox
 
-Commands run under Landlock and seccomp by default. A command can:
+Commands run in a sandbox by default: Landlock and seccomp on Linux, Seatbelt on macOS. Windows has none for the shell, see [Windows](#windows). A command can:
 
 - read, write and run files in the workspace, and in a private directory that `TMPDIR` names and that is deleted after the call
-- read and run what is installed in `/usr`, `/bin`, `/lib`, `/opt` and `/nix/store`, and read `/etc`
+- read and run what is installed in `/usr`, `/bin`, `/lib`, `/opt` and `/nix/store`, and read `/etc`. On macOS also the system frameworks and the Xcode or command line tools chosen with `xcode-select`, but not the `var` folders of Homebrew and MacPorts
 - read and run toolchains in the home directory, such as `~/.cargo`, `~/.rustup`, `~/.bun`, `~/.nvm`, `~/.pyenv` and `~/.local/bin`, without the files that hold credentials
 - start processes
 
@@ -46,18 +60,36 @@ With `--auto-approve` or `--yolo` nobody sees what a call asks for, so `unsandbo
 shell_sandbox = "off"
 ```
 
-This key in the `config.toml` of `oms-next` runs every command without the sandbox. If the system does not support Landlock and seccomp, sandboxed commands are refused, and the error names this setting. The standalone `oms-tool-shell` binary takes `--sandbox workspace` (the default, same as `--confined`) or `--sandbox off`.
+This key in the `config.toml` of `oms-next` runs every command without the sandbox. If the system cannot provide the sandbox, sandboxed commands are refused, and the error names this setting. That also happens on macOS if OMS itself runs in a sandbox. The standalone `oms-tool-shell` binary takes `--sandbox workspace` (the default, same as `--confined`) or `--sandbox off`.
 
-Limits to know:
+### Windows
+
+The bash of Git for Windows does not run in a Windows sandbox. A sandboxed call is therefore refused, and the error names `shell_sandbox = "off"`. Until you set that, a command runs only if the call sets `unsandboxed: true` and you approve it.
+
+### Limits to know
+
+On Linux and macOS:
 
 - Toolchain folders are read-only, so `cargo build --offline` works, but downloading new crates to `~/.cargo` needs `unsandboxed: true`. If `~/.cargo/config.toml` seems to contain a token or password, it is hidden, and Cargo then stops with an error.
 - Git gets your name, email, default branch, `safe.directory` and Git LFS settings, but not the rest of `~/.gitconfig`. Commits are therefore not signed, unless the repository itself asks for it.
 - A Git worktree or a subdirectory of a repository has its Git data outside the workspace, so Git commands there need `unsandboxed: true`.
-- A command can change the mode, owner and timestamps of any file that you own, because Landlock does not cover this. It cannot read or write the content.
-- `/proc` is hidden except for hardware and kernel facts, so `ps` does not work. `/dev/shm` is hidden too, because it holds the shared memory of other programs. Python's `multiprocessing` locks, queues and pools and `ProcessPoolExecutor` need it and fail with `PermissionError`. Debuggers and `strace` are blocked.
-- If `oms-next` itself is killed with SIGKILL, for example when memory runs out, only the shell ends with it. Its other processes keep running in the sandbox until they finish, and the private directory stays in the temporary folder as `oms-shell-*`.
-- Before Linux 6.12, a command cannot end a single background process with `kill`.
+- `ps` and debuggers do not work. Python's `multiprocessing` locks, queues and pools and `ProcessPoolExecutor` fail with `PermissionError`.
 - A command can change files in the workspace that run later outside the sandbox, such as Git hooks and build scripts.
+- If `oms-next` itself is killed with SIGKILL, for example when memory runs out, the private directory stays in the temporary folder as `oms-shell-*`.
+
+Only on Linux:
+
+- A command can change the mode, owner and timestamps of any file that you own, because Landlock does not cover this. It cannot read or write the content.
+- `/proc` is hidden except for hardware and kernel facts. `/dev/shm` is hidden too, because it holds the shared memory of other programs.
+- If `oms-next` is killed with SIGKILL, only the shell ends with it. Its other processes keep running in the sandbox until they finish.
+- Before Linux 6.12, a command cannot end a single background process with `kill`.
+
+Only on macOS:
+
+- The sandbox needs macOS 14.4 or later. On older versions, sandboxed commands are refused.
+- `/usr/bin/git`, `cc` and other Apple tools use a copy of your `xcrun` cache. If a tool is not in it and Xcode is selected, each call that uses the tool first looks it up, which can take several seconds. Running the tool once in your terminal avoids that.
+- `sudo` and other setuid programs do not run. The keychain, `open`, AppleScript and launchd jobs cannot be reached.
+- If `oms-next` is killed with SIGKILL, the process group of the shell ends with it. Processes that moved to another group or session keep running in the sandbox until they finish.
 
 ## Permissions
 

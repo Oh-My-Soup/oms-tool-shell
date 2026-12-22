@@ -3,48 +3,33 @@
 //! Toolchains are often in the home directory. Only folders without credentials are listed, so
 //! for example the registry tokens in `~/.cargo/credentials.toml` stay hidden.
 
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+
 use std::{
+    borrow::Cow,
     env,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
 };
 
-use super::add_if_absent;
+use oms_confinement::default_search_path;
+use oms_platform_user::home_dir;
 
-/// System folders with programs and libraries. Some are links to others on most systems.
-const SYSTEM_PROGRAMS: &[&str] = &[
-    "/usr",
-    "/usr/local",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib32",
-    "/lib64",
-    "/opt",
-    "/nix/store",
-    "/run/current-system",
-];
-
-/// System configuration, and hardware and kernel facts that build tools and runtimes read. The
-/// rest of `/proc` shows the command lines of other processes.
-const SYSTEM_INFORMATION: &[&str] = &[
-    "/etc",
-    "/var/lib/ca-certificates",
-    "/proc/cpuinfo",
-    "/proc/filesystems",
-    "/proc/loadavg",
-    "/proc/meminfo",
-    "/proc/stat",
-    "/proc/sys",
-    "/proc/uptime",
-    "/proc/version",
-    "/sys/devices/system/cpu",
-    "/sys/devices/system/node",
-];
+#[cfg(not(any(target_os = "macos", windows)))]
+use self::linux::{system_information, system_programs, system_variables};
+#[cfg(target_os = "macos")]
+use self::macos::{system_information, system_programs, system_variables};
+#[cfg(windows)]
+use self::windows::{system_information, system_programs, system_variables};
+use super::{PATH_SEPARATOR, add_if_absent};
 
 const RESOLVER_CONFIG: &str = "/etc/resolv.conf";
-const DEFAULT_SEARCH_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Where one toolchain is installed.
 struct ToolchainRoot {
@@ -105,8 +90,7 @@ pub(super) struct Toolchains {
 
 impl Toolchains {
     pub(super) fn of_current_user(allow_network: bool) -> Self {
-        let home = env::var_os("HOME").map(PathBuf::from);
-        let mut found = Self::find(home.as_deref(), host_variable);
+        let mut found = Self::find(home_dir().as_deref(), host_variable);
         // This is often a link to a file of a local resolver in /run.
         if allow_network {
             found.readable.extend(fs::canonicalize(RESOLVER_CONFIG));
@@ -117,7 +101,8 @@ impl Toolchains {
     fn find(home: Option<&Path>, variable: impl Fn(&str) -> Option<OsString>) -> Self {
         let home = home.filter(|home| home.is_absolute());
         let mut found = Self {
-            readable: existing(SYSTEM_INFORMATION),
+            readable: system_information(),
+            variables: system_variables(),
             ..Self::default()
         };
         let mut toolchain_folders = Vec::new();
@@ -162,7 +147,7 @@ impl Toolchains {
             (Ok(_), None) => true,
             (Err(_), _) => false,
         };
-        found.executable = existing(SYSTEM_PROGRAMS);
+        found.executable = system_programs();
         found.executable.retain(hides_home);
         toolchain_folders.retain(hides_home);
         found.search_path = program_folders(
@@ -177,18 +162,19 @@ impl Toolchains {
     /// `env` with the variables of the toolchains and a `PATH` that leads to them. Other variables
     /// that are already in `env` stay as they are.
     pub(super) fn add_to_env(&self, env: &[(String, String)]) -> Vec<(String, String)> {
-        let configured_path = env
-            .iter()
-            .find(|(name, _)| name == "PATH")
-            .map_or(DEFAULT_SEARCH_PATH, |(_, value)| value.as_str());
+        let configured_path = env.iter().find(|(name, _)| name == "PATH").map_or_else(
+            || Cow::Owned(default_search_path()),
+            |(_, value)| Cow::Borrowed(value.as_str()),
+        );
         let mut folders: Vec<&str> = self.search_path.iter().map(String::as_str).collect();
-        for folder in configured_path.split(':') {
+        for folder in configured_path.split(PATH_SEPARATOR) {
             if !folders.contains(&folder) {
                 folders.push(folder);
             }
         }
 
-        let mut combined = vec![("PATH".to_owned(), folders.join(":"))];
+        let search_path = folders.join(&PATH_SEPARATOR.to_string());
+        let mut combined = vec![("PATH".to_owned(), search_path)];
         combined.extend(env.iter().filter(|(name, _)| name != "PATH").cloned());
         for (name, value) in &self.variables {
             add_if_absent(&mut combined, name, value);
@@ -234,7 +220,9 @@ fn program_folders(
 
     let mut folders: Vec<String> = Vec::new();
     for folder in from_host.chain(from_toolchains) {
-        let usable = folder.to_str().filter(|folder| !folder.contains(':'));
+        let usable = folder
+            .to_str()
+            .filter(|folder| !folder.contains(PATH_SEPARATOR));
         if let Some(folder) = usable {
             let folder = folder.trim_end_matches('/');
             if !folders.iter().any(|known| known == folder) {
@@ -245,6 +233,7 @@ fn program_folders(
     folders
 }
 
+#[cfg(not(windows))]
 fn existing(paths: &[&str]) -> Vec<PathBuf> {
     paths
         .iter()
@@ -311,7 +300,10 @@ mod tests {
             paths
                 .iter()
                 .filter_map(|path| path.strip_prefix(home.path()).ok())
-                .map(|path| path.to_string_lossy().trim_end_matches('/').to_owned())
+                .map(|path| {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    path.trim_end_matches('/').to_owned()
+                })
                 .collect()
         };
         assert_eq!(
@@ -385,7 +377,7 @@ mod tests {
         ];
         let env = found.add_to_env(&configured);
         let path = value(&env, "PATH").unwrap();
-        let folders: Vec<&str> = path.split(':').collect();
+        let folders: Vec<&str> = path.split(PATH_SEPARATOR).collect();
         assert_eq!(folders.first().copied(), node.to_str());
         assert_eq!(folders.last().copied(), Some("/configured/bin"));
         assert!(folders.contains(&cargo.join("bin").to_str().unwrap()));
@@ -395,6 +387,10 @@ mod tests {
 
         let env = found.add_to_env(&[]);
         assert_eq!(value(&env, "CARGO_HOME"), cargo.to_str());
-        assert!(value(&env, "PATH").unwrap().ends_with("/usr/bin:/bin"));
+        assert!(
+            value(&env, "PATH")
+                .unwrap()
+                .ends_with(&default_search_path())
+        );
     }
 }
