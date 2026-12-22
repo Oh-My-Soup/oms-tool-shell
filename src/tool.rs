@@ -11,7 +11,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_confinement::{ConfinementPolicy, StdioConfig, spawn_confined_with_stdio};
+use oms_confinement::{
+    ConfinementPolicy, StdioConfig, kill_process_group, spawn_confined_with_stdio,
+};
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
     ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
@@ -19,7 +21,11 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Child,
+    task::JoinHandle,
+};
 
 use crate::policy::{
     POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE, analyze_shell_command,
@@ -45,6 +51,9 @@ pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
 pub enum ShellExecutionMode {
     /// Clean-environment workspace-scoped `tokio::process::Command` with `kill_on_drop(true)`.
     /// Allows executing standard workspace tools (e.g. `ls`, `cat`, `git`, `sleep`) inside `workspace_dir`.
+    /// The shell leads its own process group, which is killed on timeout, on cancellation and when
+    /// the call is dropped. After a normal exit, background processes keep running. A command that
+    /// prompts on `/dev/tty`, such as `sudo`, stops until the timeout.
     #[default]
     CleanEnvProcess,
     /// Fail-closed Linux OS confinement via `oms_confinement::spawn_confined_with_stdio`
@@ -205,6 +214,42 @@ async fn drain_stream<R: AsyncRead + Unpin>(
     }
 }
 
+/// Gives a drain task a short grace window to finish buffered pipe bytes after the shell exited.
+/// Returns `false` if another process still held the pipe open when the window ended.
+async fn finish_drain(task: Option<JoinHandle<()>>) -> bool {
+    match task {
+        Some(task) => tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .is_ok(),
+        None => true,
+    }
+}
+
+/// A shell started with `process_group(0)`. Dropping it before the shell is reaped kills the group.
+struct ShellGroup {
+    leader: Child,
+}
+
+impl ShellGroup {
+    /// Kills the shell and its descendants. Does nothing after the shell was reaped, because its
+    /// pid could then belong to another group.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the group kill is best effort, and the leader is also killed through its own handle"
+    )]
+    fn kill(&self) {
+        if let Some(pid) = self.leader.id() {
+            let _ = kill_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ShellGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 /// Slot 3 POSIX shell execution tool (`oms_sdk::Tool`).
 #[derive(Debug, Clone)]
 pub struct ShellTool {
@@ -306,7 +351,7 @@ impl ShellTool {
 
     #[expect(
         clippy::let_underscore_must_use,
-        reason = "the outcome is already decided, so draining output and stopping the child are best effort, and kill_on_drop retries the kill"
+        reason = "the outcome is already decided, so stopping the child is best effort, and kill_on_drop retries the kill"
     )]
     async fn run_clean_env(
         &self,
@@ -323,6 +368,7 @@ impl ShellTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .env_clear();
 
@@ -330,36 +376,36 @@ impl ShellTool {
             cmd.env(name, value);
         }
 
-        let mut child = cmd.spawn().map_err(|error| {
+        let leader = cmd.spawn().map_err(|error| {
             SdkError::Internal(format!("failed to spawn shell command: {error}"))
         })?;
+        let mut group = ShellGroup { leader };
 
         let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
-        let stdout_task = child.stdout.take().map(|out| {
+        let stdout_task = group.leader.stdout.take().map(|out| {
             let cap = Arc::clone(&capture);
             tokio::spawn(drain_stream(out, cap, true))
         });
-        let stderr_task = child.stderr.take().map(|err| {
+        let stderr_task = group.leader.stderr.take().map(|err| {
             let cap = Arc::clone(&capture);
             tokio::spawn(drain_stream(err, cap, false))
         });
 
         let outcome = tokio::select! {
-            wait_res = child.wait() => {
+            wait_res = group.leader.wait() => {
                 let status = wait_res
                     .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
-                // Give stream drainers a short grace window to finish buffered pipe bytes.
-                if let Some(task) = stdout_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                let stdout_complete = finish_drain(stdout_task).await;
+                let stderr_complete = finish_drain(stderr_task).await;
+                RunDisposition::Exited {
+                    status,
+                    output_incomplete: !(stdout_complete && stderr_complete),
                 }
-                if let Some(task) = stderr_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
-                }
-                RunDisposition::Exited(status)
             }
             () = tokio::time::sleep(timeout) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                group.kill();
+                let _ = group.leader.kill().await;
+                let _ = group.leader.wait().await;
                 if let Some(task) = stdout_task {
                     task.abort();
                 }
@@ -369,8 +415,9 @@ impl ShellTool {
                 RunDisposition::TimedOut
             }
             () = ctx.cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                group.kill();
+                let _ = group.leader.kill().await;
+                let _ = group.leader.wait().await;
                 if let Some(task) = stdout_task {
                     task.abort();
                 }
@@ -386,7 +433,7 @@ impl ShellTool {
 
     #[expect(
         clippy::let_underscore_must_use,
-        reason = "the outcome is already decided, so draining output and stopping the child are best effort, and dropping the confined child retries the kill"
+        reason = "the outcome is already decided, so stopping the child is best effort, and dropping the confined child retries the kill"
     )]
     async fn run_os_confined(
         &self,
@@ -429,13 +476,12 @@ impl ShellTool {
             wait_res = child.wait() => {
                 let status = wait_res
                     .map_err(|error| SdkError::Internal(format!("failed waiting on confined shell: {error}")))?;
-                if let Some(task) = stdout_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                let stdout_complete = finish_drain(stdout_task).await;
+                let stderr_complete = finish_drain(stderr_task).await;
+                RunDisposition::Exited {
+                    status,
+                    output_incomplete: !(stdout_complete && stderr_complete),
                 }
-                if let Some(task) = stderr_task {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
-                }
-                RunDisposition::Exited(status)
             }
             () = tokio::time::sleep(timeout) => {
                 let _ = child.kill_tree().await;
@@ -464,11 +510,18 @@ impl ShellTool {
 }
 
 enum RunDisposition {
-    Exited(ExitStatus),
+    Exited {
+        status: ExitStatus,
+        output_incomplete: bool,
+    },
     TimedOut,
     Cancelled,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is reported as its own result field"
+)]
 struct ProcessOutcome {
     exit_code: Option<i32>,
     timed_out: bool,
@@ -478,6 +531,8 @@ struct ProcessOutcome {
     stdout_bytes: u64,
     stderr_bytes: u64,
     truncated: bool,
+    /// A background process still held the output open when collection stopped.
+    output_incomplete: bool,
 }
 
 fn finalize_outcome(
@@ -491,10 +546,13 @@ fn finalize_outcome(
     let guard = capture.lock().expect("capture mutex not poisoned");
     let stdout = String::from_utf8_lossy(&guard.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&guard.stderr).into_owned();
-    let (exit_code, timed_out, cancelled) = match disposition {
-        RunDisposition::Exited(status) => (status.code(), false, false),
-        RunDisposition::TimedOut => (None, true, false),
-        RunDisposition::Cancelled => (None, false, true),
+    let (exit_code, timed_out, cancelled, output_incomplete) = match disposition {
+        RunDisposition::Exited {
+            status,
+            output_incomplete,
+        } => (status.code(), false, false, *output_incomplete),
+        RunDisposition::TimedOut => (None, true, false, false),
+        RunDisposition::Cancelled => (None, false, true, false),
     };
     ProcessOutcome {
         exit_code,
@@ -505,6 +563,7 @@ fn finalize_outcome(
         stdout_bytes: guard.total_seen_stdout,
         stderr_bytes: guard.total_seen_stderr,
         truncated: guard.truncated,
+        output_incomplete,
     }
 }
 
@@ -549,11 +608,18 @@ fn build_output(
     if rendered.is_empty() && is_error {
         rendered = format!("shell command exited with code {:?}", outcome.exit_code);
     }
+    if outcome.output_incomplete {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str("[output may be incomplete: a background process was still running]");
+    }
 
     let details_json = serde_json::json!({
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
         "truncated": outcome.truncated,
+        "output_incomplete": outcome.output_incomplete,
         "stdout": outcome.stdout,
         "stderr": outcome.stderr,
         "stdout_bytes": outcome.stdout_bytes,

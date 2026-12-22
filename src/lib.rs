@@ -6,7 +6,8 @@
 //! - Pre-spawn [`analyze_shell_command`] refuses non-POSIX control characters (`NUL`, `ESC`,
 //!   C0/C1 controls, Unicode bidi overrides) before any process is spawned.
 //! - Clean environment control (`env_clear` + explicit allowlist), bounded output capture
-//!   with explicit `truncated` reporting, and guaranteed process termination on timeout/cancel.
+//!   with explicit `truncated` and `output_incomplete` reporting, and termination of the shell's
+//!   process group on timeout/cancel.
 
 #![forbid(unsafe_code)]
 

@@ -7,7 +7,7 @@
 //! Produces an immutable [`ShellCommandAnalysis`] with user-facing [`ApprovalSeverity`]
 //! (UX ordering only) alongside derived resource-scoped [`CapabilitySpec`] requirements.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, FsConstraints, NetworkProtocol, RedirectPolicy,
@@ -21,8 +21,14 @@ pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 /// Default opaque handle representing the POSIX shell program.
 pub const POSIX_SHELL_PROGRAM_HANDLE: &str = "posix-shell";
 
-/// Maximum recursion depth when inspecting nested `-c` / launcher payloads.
+/// Maximum recursion depth when inspecting nested `-c` / launcher payloads. A command that goes
+/// deeper is reported as [`ShellRisk::AnalysisLimitReached`].
 const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
+
+/// Maximum number of bytes that one analysis scans and copies, counting text again each time it is
+/// repeated in a nested payload. A command that needs more is reported as
+/// [`ShellRisk::AnalysisLimitReached`]. Linux runs at most 128 KiB as one `sh -c` argument.
+const MAX_ANALYSIS_BYTES: usize = 1024 * 1024;
 
 /// Categorized risk signal discovered during shell command analysis.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -46,6 +52,8 @@ pub enum ShellRisk {
     DestructiveCommand { pattern: String },
     /// Forbidden non-POSIX control characters (NUL, raw ESC, C0/C1 controls, bidi overrides).
     BlockedControlChars { description: String },
+    /// The command is too long or too deeply nested, so part of it was not analyzed.
+    AnalysisLimitReached,
 }
 
 impl ShellRisk {
@@ -58,7 +66,8 @@ impl ShellRisk {
             Self::PrivilegeEscalation { .. }
             | Self::PipeToShell { .. }
             | Self::DestructiveCommand { .. }
-            | Self::BlockedControlChars { .. } => ApprovalSeverity::Critical,
+            | Self::BlockedControlChars { .. }
+            | Self::AnalysisLimitReached => ApprovalSeverity::Critical,
         }
     }
 
@@ -105,6 +114,10 @@ struct AnalysisAccumulator {
     needs_fs_write: bool,
     needs_network: bool,
     blocked_control_chars: bool,
+    /// Bytes scanned and copied so far, see [`MAX_ANALYSIS_BYTES`].
+    used_bytes: usize,
+    /// Text that was already analyzed, with the shallowest depth it was analyzed at.
+    analyzed: HashMap<String, usize>,
 }
 
 impl AnalysisAccumulator {
@@ -112,10 +125,31 @@ impl AnalysisAccumulator {
         if matches!(risk, ShellRisk::BlockedControlChars { .. }) {
             self.blocked_control_chars = true;
         }
-        let reason_str = reason.into();
-        if self.risks.insert(risk) || !self.reasons.contains(&reason_str) {
-            self.reasons.push(reason_str);
+        // Every risk value has one fixed reason, so a known risk adds nothing new.
+        if self.risks.insert(risk) {
+            self.reasons.push(reason.into());
         }
+    }
+
+    /// Counts `bytes` of work. Returns `false` once the analysis has used up its limit. The
+    /// scanner passes a character count, which is never more than the byte count.
+    fn charge(&mut self, bytes: usize) -> bool {
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        if self.used_bytes <= MAX_ANALYSIS_BYTES {
+            return true;
+        }
+        self.reach_limit();
+        false
+    }
+
+    /// Records that part of the command was not analyzed, so it could do anything.
+    fn reach_limit(&mut self) {
+        self.needs_fs_write = true;
+        self.needs_network = true;
+        self.add_risk(
+            ShellRisk::AnalysisLimitReached,
+            "command is too long or too deeply nested to analyze fully",
+        );
     }
 }
 
@@ -257,9 +291,18 @@ fn is_bidi_control(ch: char) -> bool {
 }
 
 fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
-    if depth >= MAX_NESTED_ANALYSIS_DEPTH {
+    // One scan returns the payloads of every nesting level, so the same text comes up many times.
+    if acc.analyzed.get(cmd).is_some_and(|seen| *seen <= depth) {
         return;
     }
+    if depth >= MAX_NESTED_ANALYSIS_DEPTH {
+        acc.reach_limit();
+        return;
+    }
+    if !acc.charge(cmd.len()) {
+        return;
+    }
+    acc.analyzed.insert(cmd.to_owned(), depth);
 
     // Check fork bomb signature early.
     let compact: String = cmd.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -272,7 +315,7 @@ fn analyze_recursive(cmd: &str, depth: usize, acc: &mut AnalysisAccumulator) {
         );
     }
 
-    let scan = scan_shell_structure(cmd);
+    let scan = scan_shell_structure(cmd, acc);
 
     if scan.has_command_substitution {
         acc.add_risk(
@@ -359,7 +402,8 @@ fn previous_char(chars: &[char], idx: usize) -> Option<char> {
 /// Stack-based quote- and substitution-aware scan splitting a command line into list clauses
 /// (`;`, `&&`, `||`, `\n`) and pipelines (`|`, `|&`), tracking nested `$(...)` quote stacks,
 /// and extracting `$(...)`, `` `...` ``, `<(...)`/`>(...)`, and `<<<` payloads for recursive analysis.
-fn scan_shell_structure(cmd: &str) -> ShellScan {
+/// Nested payloads come innermost first. Payloads that exceed the work limit of `acc` are left out.
+fn scan_shell_structure(cmd: &str, acc: &mut AnalysisAccumulator) -> ShellScan {
     let chars: Vec<char> = cmd.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
@@ -432,12 +476,14 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                     continue;
                 }
                 if ch == '`' {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
-                    )]
-                    let payload: String = chars[start_idx..i].iter().collect();
-                    nested_payloads.push(payload);
+                    if acc.charge(i - start_idx) {
+                        #[expect(
+                            clippy::indexing_slicing,
+                            reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
+                        )]
+                        let payload: String = chars[start_idx..i].iter().collect();
+                        nested_payloads.push(payload);
+                    }
                     stack.pop();
                     current_stage.push(ch);
                     i += 1;
@@ -596,12 +642,14 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
                             *depth -= 1;
                         }
                     } else {
-                        #[expect(
-                            clippy::indexing_slicing,
-                            reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
-                        )]
-                        let payload: String = chars[start_idx..i].iter().collect();
-                        nested_payloads.push(payload);
+                        if acc.charge(i - start_idx) {
+                            #[expect(
+                                clippy::indexing_slicing,
+                                reason = "start_idx is where the scan resumed after the opener, and i never moves back and stays below len"
+                            )]
+                            let payload: String = chars[start_idx..i].iter().collect();
+                            nested_payloads.push(payload);
+                        }
                         stack.pop();
                     }
                     current_stage.push(ch);
@@ -761,14 +809,13 @@ fn scan_shell_structure(cmd: &str) -> ShellScan {
     }
 
     // Extract any unclosed substitutions so malformed payloads are still analyzed fail-closed.
-    for frame in stack {
-        match frame {
-            ScanFrame::CmdSubst { start_idx, .. } | ScanFrame::Backtick { start_idx }
-                if start_idx < len =>
-            {
-                nested_payloads.push(chars.iter().skip(start_idx).collect());
-            }
-            _ => {}
+    for frame in stack.into_iter().rev() {
+        let (ScanFrame::CmdSubst { start_idx, .. } | ScanFrame::Backtick { start_idx }) = frame
+        else {
+            continue;
+        };
+        if start_idx < len && acc.charge(len - start_idx) {
+            nested_payloads.push(chars.iter().skip(start_idx).collect());
         }
     }
 
@@ -1262,12 +1309,7 @@ fn is_pipe_interpreter(bin: &str) -> bool {
 fn unwrap_pipe_shell_target(tokens: &[ShellToken]) -> Option<String> {
     let text_tokens: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
-    let mut hops = 0usize;
-    while hops < 16 {
-        hops += 1;
-        let Some(tok) = text_tokens.get(idx) else {
-            break;
-        };
+    while let Some(tok) = text_tokens.get(idx) {
         if is_env_assignment(tok) || is_grouping_or_shell_prefix_keyword(tok) {
             idx += 1;
             continue;
@@ -1416,15 +1458,10 @@ fn analyze_simple_command(
 
     let tokens: Vec<String> = shell_tokens.iter().map(|tok| tok.text.clone()).collect();
     let mut idx = 0usize;
-    let mut unwrap_hops = 0usize;
-    while unwrap_hops < 16 {
-        unwrap_hops += 1;
-        let (Some(shell_token), Some((token, args))) = (
-            shell_tokens.get(idx),
-            tokens.get(idx..).and_then(<[String]>::split_first),
-        ) else {
-            break;
-        };
+    while let (Some(shell_token), Some((token, args))) = (
+        shell_tokens.get(idx),
+        tokens.get(idx..).and_then(<[String]>::split_first),
+    ) {
         if is_env_assignment(token) || is_grouping_or_shell_prefix_keyword(token) {
             idx += 1;
             continue;
@@ -1473,14 +1510,17 @@ fn analyze_simple_command(
 
         // `env` launcher wrapper (when wrapping a target command or using `-S`/`--split-string`).
         if bin == "env" {
-            let has_split_flag = args.iter().any(|arg| {
-                arg == "-S"
-                    || arg == "--split-string"
-                    || arg.starts_with("--split-string=")
-                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('S'))
-            });
             let next_cmd = skip_launcher_prefix(bin, &tokens, idx);
-            if has_split_flag || next_cmd.is_some() {
+            // Look for the flag only when no command follows, so that a long chain of `env` does
+            // not read all remaining arguments at every step.
+            if next_cmd.is_some()
+                || args.iter().any(|arg| {
+                    arg == "-S"
+                        || arg == "--split-string"
+                        || arg.starts_with("--split-string=")
+                        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('S'))
+                })
+            {
                 acc.add_risk(
                     ShellRisk::LauncherWrapper {
                         wrapper: "env".to_owned(),
