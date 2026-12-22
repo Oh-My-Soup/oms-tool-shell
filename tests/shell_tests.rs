@@ -1133,6 +1133,8 @@ fn analyzer_finds_a_command_wherever_the_shell_looks_for_one() {
         // Redirections and assignments before the program.
         ">&2 rm -rf /",
         "&>log rm -rf /",
+        "make &>log rm -rf /",
+        "make &>log rm -rf / &>>log ls",
         "{fd}>log rm -rf /",
         "<<< '' rm -rf /",
         "A+=1 B[0]=2 rm -rf /",

@@ -32,6 +32,9 @@ pub(super) struct TokenizedStage {
     pub(super) ends_with_paren: bool,
     /// Files that the stage opens for writing, and descriptors that it copies.
     pub(super) output_files: Vec<String>,
+    /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
+    /// reads `a &>file b` as `a & >file b`, so another command begins there.
+    pub(super) ampersand_positions: Vec<usize>,
 }
 
 fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
@@ -320,6 +323,9 @@ impl Tokenizer {
             self.end_word();
         }
 
+        if rest.first() == Some(&'&') {
+            self.stage.ampersand_positions.push(self.stage.tokens.len());
+        }
         let (target, length) = match rest {
             ['<', '<', '<', ..] => (RedirectTarget::HereString, 3),
             ['<', '<', '-', ..] => (RedirectTarget::Other, 3),

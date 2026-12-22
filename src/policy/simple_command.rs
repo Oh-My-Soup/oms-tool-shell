@@ -107,6 +107,12 @@ pub(super) fn analyze_simple_command(
         let can_be_pattern = acc.has_case && (ends_with_paren || (index == 0 && is_piped));
         analyze_words(tokens, tokenized, can_be_pattern, depth, acc);
     }
+    let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(tokenized.tokens.len());
+        let tokens = tokenized.tokens.get(start..end).unwrap_or_default();
+        analyze_words(tokens, tokenized, false, depth, acc);
+    }
 }
 
 /// Analyze a program with its arguments, behind any number of keywords, assignments and launchers.
