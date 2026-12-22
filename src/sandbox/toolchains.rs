@@ -387,10 +387,10 @@ mod tests {
 
         let env = found.add_to_env(&[]);
         assert_eq!(value(&env, "CARGO_HOME"), cargo.to_str());
-        assert!(
-            value(&env, "PATH")
-                .unwrap()
-                .ends_with(&default_search_path())
-        );
+        let path: Vec<PathBuf> = env::split_paths(value(&env, "PATH").unwrap()).collect();
+        // Folders that occur twice are left out, so the text can differ on Windows.
+        for folder in env::split_paths(&default_search_path()) {
+            assert!(path.contains(&folder), "{}", folder.display());
+        }
     }
 }
