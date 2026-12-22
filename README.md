@@ -29,7 +29,7 @@ When built into `oms-next`, commands run with a cleared environment but without 
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` and `oms-engine` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts` and `oms-platform` next to this repo.
 
 ```bash
 cargo test

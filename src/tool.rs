@@ -5,14 +5,13 @@
 use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_confinement::{
-    ConfinementPolicy, StdioConfig, kill_process_group, spawn_confined_with_stdio,
+    CaptureEnd, CapturedOutput, ConfinementPolicy, StdioConfig, capture_output, spawn_clean_env,
+    spawn_confined_with_stdio,
 };
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, RelativeResourcePath,
@@ -21,11 +20,6 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Child,
-    task::JoinHandle,
-};
 
 use crate::policy::{
     POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE, analyze_shell_command,
@@ -49,7 +43,7 @@ pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
 /// Execution backend mode for [`ShellTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellExecutionMode {
-    /// Clean-environment workspace-scoped `tokio::process::Command` with `kill_on_drop(true)`.
+    /// Clean-environment workspace-scoped process, started with `oms_confinement::spawn_clean_env`.
     /// Allows executing standard workspace tools (e.g. `ls`, `cat`, `git`, `sleep`) inside `workspace_dir`.
     /// The shell leads its own process group, which is killed on timeout, on cancellation and when
     /// the call is dropped. After a normal exit, background processes keep running. A command that
@@ -137,117 +131,6 @@ struct ShellInput {
     max_output_bytes: Option<usize>,
     #[serde(default)]
     working_subdir: Option<String>,
-}
-
-/// Bounded output capture buffer shared across stdout/stderr drain tasks.
-#[derive(Debug)]
-struct BoundedCapture {
-    limit: usize,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    total_captured: usize,
-    total_seen_stdout: u64,
-    total_seen_stderr: u64,
-    truncated: bool,
-}
-
-impl BoundedCapture {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            total_captured: 0,
-            total_seen_stdout: 0,
-            total_seen_stderr: 0,
-            truncated: false,
-        }
-    }
-
-    fn push_stdout(&mut self, chunk: &[u8]) {
-        self.total_seen_stdout = self.total_seen_stdout.saturating_add(chunk.len() as u64);
-        let remaining = self.limit.saturating_sub(self.total_captured);
-        let (kept, dropped) = chunk.split_at(remaining.min(chunk.len()));
-        self.stdout.extend_from_slice(kept);
-        self.total_captured += kept.len();
-        if !dropped.is_empty() {
-            self.truncated = true;
-        }
-    }
-
-    fn push_stderr(&mut self, chunk: &[u8]) {
-        self.total_seen_stderr = self.total_seen_stderr.saturating_add(chunk.len() as u64);
-        let remaining = self.limit.saturating_sub(self.total_captured);
-        let (kept, dropped) = chunk.split_at(remaining.min(chunk.len()));
-        self.stderr.extend_from_slice(kept);
-        self.total_captured += kept.len();
-        if !dropped.is_empty() {
-            self.truncated = true;
-        }
-    }
-}
-
-async fn drain_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
-    capture: Arc<Mutex<BoundedCapture>>,
-    is_stdout: bool,
-) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "a read never reports more bytes than the buffer holds"
-                )]
-                let chunk = &buf[..n];
-                if let Ok(mut guard) = capture.lock() {
-                    if is_stdout {
-                        guard.push_stdout(chunk);
-                    } else {
-                        guard.push_stderr(chunk);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Gives a drain task a short grace window to finish buffered pipe bytes after the shell exited.
-/// Returns `false` if another process still held the pipe open when the window ended.
-async fn finish_drain(task: Option<JoinHandle<()>>) -> bool {
-    match task {
-        Some(task) => tokio::time::timeout(Duration::from_millis(200), task)
-            .await
-            .is_ok(),
-        None => true,
-    }
-}
-
-/// A shell started with `process_group(0)`. Dropping it before the shell is reaped kills the group.
-struct ShellGroup {
-    leader: Child,
-}
-
-impl ShellGroup {
-    /// Kills the shell and its descendants. Does nothing after the shell was reaped, because its
-    /// pid could then belong to another group.
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the group kill is best effort, and the leader is also killed through its own handle"
-    )]
-    fn kill(&self) {
-        if let Some(pid) = self.leader.id() {
-            let _ = kill_process_group(pid);
-        }
-    }
-}
-
-impl Drop for ShellGroup {
-    fn drop(&mut self) {
-        self.kill();
-    }
 }
 
 /// Slot 3 POSIX shell execution tool (`oms_sdk::Tool`).
@@ -349,10 +232,6 @@ impl ShellTool {
         }
     }
 
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the outcome is already decided, so stopping the child is best effort, and kill_on_drop retries the kill"
-    )]
     async fn run_clean_env(
         &self,
         command: &str,
@@ -361,80 +240,22 @@ impl ShellTool {
         max_output_bytes: usize,
         ctx: &mut ToolExecutionContext,
     ) -> Result<ProcessOutcome, SdkError> {
-        let mut cmd = tokio::process::Command::new(&self.config.shell_program);
-        cmd.arg("-c")
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .env_clear();
-
-        for (name, value) in &self.config.allowed_env {
-            cmd.env(name, value);
-        }
-
-        let leader = cmd.spawn().map_err(|error| {
-            SdkError::Internal(format!("failed to spawn shell command: {error}"))
-        })?;
-        let mut group = ShellGroup { leader };
-
-        let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
-        let stdout_task = group.leader.stdout.take().map(|out| {
-            let cap = Arc::clone(&capture);
-            tokio::spawn(drain_stream(out, cap, true))
-        });
-        let stderr_task = group.leader.stderr.take().map(|err| {
-            let cap = Arc::clone(&capture);
-            tokio::spawn(drain_stream(err, cap, false))
-        });
-
-        let outcome = tokio::select! {
-            wait_res = group.leader.wait() => {
-                let status = wait_res
-                    .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
-                let stdout_complete = finish_drain(stdout_task).await;
-                let stderr_complete = finish_drain(stderr_task).await;
-                RunDisposition::Exited {
-                    status,
-                    output_incomplete: !(stdout_complete && stderr_complete),
-                }
-            }
-            () = tokio::time::sleep(timeout) => {
-                group.kill();
-                let _ = group.leader.kill().await;
-                let _ = group.leader.wait().await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                RunDisposition::TimedOut
-            }
-            () = ctx.cancel.cancelled() => {
-                group.kill();
-                let _ = group.leader.kill().await;
-                let _ = group.leader.wait().await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                RunDisposition::Cancelled
-            }
-        };
-
-        Ok(finalize_outcome(&outcome, &capture))
+        let child = spawn_clean_env(
+            &self.config.shell_program,
+            ["-c", command],
+            Some(cwd),
+            &self.config.allowed_env,
+            StdioConfig::NullStdinPipedOutputs,
+        )
+        .map_err(|error| SdkError::Internal(format!("failed to spawn shell command: {error}")))?;
+        let captured = capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled())
+            .await
+            .map_err(|error| {
+                SdkError::Internal(format!("failed waiting on shell child: {error}"))
+            })?;
+        Ok(finalize_outcome(&captured))
     }
 
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the outcome is already decided, so stopping the child is best effort, and dropping the confined child retries the kill"
-    )]
     async fn run_os_confined(
         &self,
         command: &str,
@@ -456,66 +277,18 @@ impl ShellTool {
             .with_allow_network(self.config.allow_network)
             .with_allow_subprocess(true);
 
-        let mut child =
+        let child =
             spawn_confined_with_stdio(&policy, ["-c", command], StdioConfig::NullStdinPipedOutputs)
                 .map_err(|error| {
                     SdkError::CapabilityDenied(format!("confinement spawn failed: {error}"))
                 })?;
-
-        let capture = Arc::new(Mutex::new(BoundedCapture::new(max_output_bytes)));
-        let stdout_task = child.take_stdout().map(|out| {
-            let cap = Arc::clone(&capture);
-            tokio::spawn(drain_stream(out, cap, true))
-        });
-        let stderr_task = child.take_stderr().map(|err| {
-            let cap = Arc::clone(&capture);
-            tokio::spawn(drain_stream(err, cap, false))
-        });
-
-        let outcome = tokio::select! {
-            wait_res = child.wait() => {
-                let status = wait_res
-                    .map_err(|error| SdkError::Internal(format!("failed waiting on confined shell: {error}")))?;
-                let stdout_complete = finish_drain(stdout_task).await;
-                let stderr_complete = finish_drain(stderr_task).await;
-                RunDisposition::Exited {
-                    status,
-                    output_incomplete: !(stdout_complete && stderr_complete),
-                }
-            }
-            () = tokio::time::sleep(timeout) => {
-                let _ = child.kill_tree().await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                RunDisposition::TimedOut
-            }
-            () = ctx.cancel.cancelled() => {
-                let _ = child.kill_tree().await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                RunDisposition::Cancelled
-            }
-        };
-
-        Ok(finalize_outcome(&outcome, &capture))
+        let captured = capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled())
+            .await
+            .map_err(|error| {
+                SdkError::Internal(format!("failed waiting on confined shell: {error}"))
+            })?;
+        Ok(finalize_outcome(&captured))
     }
-}
-
-enum RunDisposition {
-    Exited {
-        status: ExitStatus,
-        output_incomplete: bool,
-    },
-    TimedOut,
-    Cancelled,
 }
 
 #[expect(
@@ -535,34 +308,24 @@ struct ProcessOutcome {
     output_incomplete: bool,
 }
 
-fn finalize_outcome(
-    disposition: &RunDisposition,
-    capture: &Arc<Mutex<BoundedCapture>>,
-) -> ProcessOutcome {
-    #[expect(
-        clippy::expect_used,
-        reason = "the lock is only poisoned if a drain task already panicked while holding it"
-    )]
-    let guard = capture.lock().expect("capture mutex not poisoned");
-    let stdout = String::from_utf8_lossy(&guard.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&guard.stderr).into_owned();
-    let (exit_code, timed_out, cancelled, output_incomplete) = match disposition {
-        RunDisposition::Exited {
+fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
+    let (exit_code, timed_out, cancelled, output_incomplete) = match captured.end {
+        CaptureEnd::Exited {
             status,
             output_incomplete,
-        } => (status.code(), false, false, *output_incomplete),
-        RunDisposition::TimedOut => (None, true, false, false),
-        RunDisposition::Cancelled => (None, false, true, false),
+        } => (status.code(), false, false, output_incomplete),
+        CaptureEnd::TimedOut => (None, true, false, false),
+        CaptureEnd::Cancelled => (None, false, true, false),
     };
     ProcessOutcome {
         exit_code,
         timed_out,
         cancelled,
-        stdout,
-        stderr,
-        stdout_bytes: guard.total_seen_stdout,
-        stderr_bytes: guard.total_seen_stderr,
-        truncated: guard.truncated,
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        stdout_bytes: captured.stdout_seen_bytes,
+        stderr_bytes: captured.stderr_seen_bytes,
+        truncated: captured.truncated,
         output_incomplete,
     }
 }

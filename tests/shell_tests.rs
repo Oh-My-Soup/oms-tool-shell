@@ -10,35 +10,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode, PublisherId,
     SchedulingClass, SessionId, SpeculationClass, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_shell::{
     MODULE_ID, SHELL_TOOL_ID, ShellExecutionMode, ShellRisk, ShellTool, ShellToolConfig,
     analyze_shell_command, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in shell test".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in shell test".into()))
-    }
-}
 
 fn make_invocation(call_id: u64, args: serde_json::Value) -> ToolInvocation {
     ToolInvocation {
@@ -55,7 +40,7 @@ fn make_invocation(call_id: u64, args: serde_json::Value) -> ToolInvocation {
 
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -560,7 +545,7 @@ async fn live_execution_cancels_and_terminates_in_flight_command() {
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let ctx = ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(25)),
         cancel: cancel_signal,
     };
@@ -621,7 +606,7 @@ async fn cancellation_kills_background_descendants() {
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let ctx = ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         progress: ProgressReporter::noop(LogicalCallId::new(41)),
         cancel: cancel_signal,
     };
@@ -809,7 +794,7 @@ async fn rpc_tool_server_client_roundtrip_over_stdio_binary() {
         &mut child,
         ConnectionEpoch::new(3),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in shell test")),
         limits,
         WireDeadlines::default(),
     )
