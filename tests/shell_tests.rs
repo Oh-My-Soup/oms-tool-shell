@@ -14,11 +14,12 @@ use oms_confinement::{probe_confinement_support, process_is_running};
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode, PublisherId,
-    SchedulingClass, SessionId, SpeculationClass, ToolInvocation, TrustClass, TurnId,
+    SchedulingClass, SessionId, SpeculationClass, ToolInvocation, ToolProgressUpdate, TrustClass,
+    TurnId,
 };
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, RpcToolClient, SdkError,
-    Tool, ToolExecutionContext, default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, ProgressSink,
+    RpcToolClient, SdkError, Tool, ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_shell::{
     MODULE_ID, SHELL_TOOL_ID, ShellExecutionMode, ShellRisk, ShellSandbox, ShellTool,
@@ -46,6 +47,38 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         cancel: CancelSignal::never(),
         earlier_settled: EarlierSettled::default(),
     }
+}
+
+/// Cancels the call when the tool reports that it is about to start the command.
+struct CancelOnProgress(tokio::sync::watch::Sender<bool>);
+
+#[async_trait::async_trait]
+impl ProgressSink for CancelOnProgress {
+    async fn report(&self, _update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        self.0.send_replace(true);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_is_cancelled_while_it_is_prepared_starts_nothing() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let (cancel, signal) = CancelSignal::channel();
+    let mut ctx = make_ctx(1);
+    ctx.cancel = signal;
+    ctx.progress = ProgressReporter::new(LogicalCallId::new(1), Arc::new(CancelOnProgress(cancel)));
+    let error = ShellTool::new(shell_config(workspace.path()))
+        .execute(
+            make_invocation(1, serde_json::json!({ "command": "echo x > marker" })),
+            ctx,
+        )
+        .await
+        .expect_err("the call was cancelled");
+    assert!(matches!(&error, SdkError::Cancelled(reason) if reason.contains("before execution")));
+    assert!(!workspace.path().join("marker").exists());
 }
 
 /// The default configuration, or one without the sandbox if this system does not support it.

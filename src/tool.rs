@@ -291,6 +291,16 @@ struct CaptureLimits {
     max_output_bytes: usize,
 }
 
+/// Refuse to start a command whose call was cancelled in the meantime.
+fn check_not_cancelled(ctx: &ToolExecutionContext) -> Result<(), SdkError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "shell command cancelled before execution".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Slot 3 POSIX shell execution tool (`oms_sdk::Tool`).
 #[derive(Debug, Clone)]
 pub struct ShellTool {
@@ -386,9 +396,9 @@ impl ShellTool {
                 for seg in rel.segments() {
                     candidate.push(seg);
                 }
-                let meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+                let meta = std::fs::symlink_metadata(&candidate).map_err(|error| {
                     SdkError::NotFound(format!(
-                        "working_subdir `{}` does not exist within workspace",
+                        "working_subdir `{}` does not exist within workspace: {error}",
                         rel.as_str()
                     ))
                 })?;
@@ -437,7 +447,6 @@ impl ShellTool {
         } = limits;
         let ShellInvocation { args, variable } = ShellInvocation::new(&input.command);
         let streams = StdioConfig::NullStdinPipedOutputs;
-        let cancelled = ctx.cancel.cancelled();
         let captured = match checked.authority {
             CallAuthority::Sandboxed { network } => {
                 let domain = format!(
@@ -448,18 +457,20 @@ impl ShellTool {
                 // Keeps the private directory until the command and its processes have ended.
                 let sandbox =
                     prepare_sandbox(&self.config, &checked.shell, cwd, domain, network).await?;
+                check_not_cancelled(ctx)?;
                 let child = spawn_confined_with_stdio(&sandbox.policy, args, streams)
                     .map_err(|error| sandbox_error(&error))?;
-                capture_output(child, timeout, max_output_bytes, cancelled).await
+                capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled()).await
             }
             CallAuthority::Unsandboxed => {
+                check_not_cancelled(ctx)?;
                 let mut env = unsandboxed_env(&self.config, &checked.shell);
                 env.extend(variable.map(|(name, command)| (name.to_owned(), command.to_owned())));
                 let child = spawn_clean_env(&checked.shell, args, Some(cwd), &env, streams)
                     .map_err(|error| {
                         SdkError::Internal(format!("failed to spawn shell command: {error}"))
                     })?;
-                capture_output(child, timeout, max_output_bytes, cancelled).await
+                capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled()).await
             }
         }
         .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
@@ -749,11 +760,7 @@ impl Tool for ShellTool {
         invocation: ToolInvocation,
         mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        if ctx.cancel.is_cancelled() {
-            return Err(SdkError::Cancelled(
-                "shell command cancelled before execution".into(),
-            ));
-        }
+        check_not_cancelled(&ctx)?;
 
         let input = ShellInput::parse(&invocation.arguments_json)?;
 
