@@ -495,6 +495,21 @@ struct ProcessOutcome {
     output_incomplete: bool,
 }
 
+/// The kept part of a stream without a character that the output limit cut in two.
+fn without_cut_character(kept: &[u8], seen_bytes: u64) -> &[u8] {
+    let is_cut = u64::try_from(kept.len()).is_ok_and(|kept| kept < seen_bytes);
+    let rest = kept
+        .utf8_chunks()
+        .last()
+        .map_or(&[][..], |chunk| chunk.invalid());
+    let is_unfinished = str::from_utf8(rest).is_err_and(|error| error.error_len().is_none());
+    if is_cut && is_unfinished {
+        kept.strip_suffix(rest).unwrap_or(kept)
+    } else {
+        kept
+    }
+}
+
 /// Remove terminal control sequences from program output. A carriage return that redraws a line,
 /// as in a progress display, becomes a line break so that the texts stay apart.
 fn plain_text(output: &[u8]) -> String {
@@ -565,8 +580,14 @@ fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
         exit_code,
         timed_out,
         cancelled,
-        stdout: plain_text(&captured.stdout),
-        stderr: plain_text(&captured.stderr),
+        stdout: plain_text(without_cut_character(
+            &captured.stdout,
+            captured.stdout_seen_bytes,
+        )),
+        stderr: plain_text(without_cut_character(
+            &captured.stderr,
+            captured.stderr_seen_bytes,
+        )),
         stdout_bytes: captured.stdout_seen_bytes,
         stderr_bytes: captured.stderr_seen_bytes,
         truncated: captured.truncated,
@@ -837,5 +858,24 @@ impl Tool for ShellTool {
             max_output_bytes,
             self.config.automatic_approval,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_character_that_the_limit_cut_is_left_out() {
+        let text = "a€".as_bytes();
+        for (kept, seen_bytes, expected) in [
+            (&text[..3], 4, &text[..1]),
+            (&text[..4], 9, &text[..4]),
+            // The program itself wrote half a character, or bytes that are no text.
+            (&text[..3], 3, &text[..3]),
+            (&[b'a', 0xff], 9, &[b'a', 0xff]),
+        ] {
+            assert_eq!(without_cut_character(kept, seen_bytes), expected);
+        }
     }
 }
