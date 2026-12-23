@@ -89,6 +89,8 @@ enum KeywordPlace {
     Command,
     /// Behind `time`, `coproc` or `function`, where an option or a name can come first.
     AfterPrefix,
+    /// Behind `for` and `select`, where only a name can come.
+    LoopName,
     /// Behind that option or name.
     AfterName,
 }
@@ -460,6 +462,7 @@ impl<'a> Scanner<'a> {
         let level = (self.stack.len(), paren_depth);
         let place = mem::replace(&mut self.keyword_place, KeywordPlace::None);
         match word.as_str() {
+            _ if place == KeywordPlace::LoopName => self.keyword_place = KeywordPlace::AfterName,
             "case" => self.open_cases.push(level),
             "esac" if place == KeywordPlace::Command => {
                 if self.open_cases.last() == Some(&level) {
@@ -467,6 +470,7 @@ impl<'a> Scanner<'a> {
                 }
             }
             "time" | "coproc" | "function" => self.keyword_place = KeywordPlace::AfterPrefix,
+            "for" | "select" => self.keyword_place = KeywordPlace::LoopName,
             word if is_grouping_or_shell_prefix_keyword(word) => {
                 self.keyword_place = KeywordPlace::Command;
             }
@@ -615,6 +619,10 @@ impl<'a> Scanner<'a> {
             }
             '&' if self.peek(1) == Some('>') => {
                 self.scan.has_output_redirection = true;
+                // Only a shell without `&>` can read `a &>&2 b`. It runs `a &` and `>&2 b`.
+                self.scan.has_unclear_end |= matches!(self.peek(2), Some('&' | '|'));
+                // The second half of that operator can stand on the next line.
+                self.previous = Some('>');
                 self.take(if self.peek(2) == Some('>') { 3 } else { 2 });
             }
             '&' => {

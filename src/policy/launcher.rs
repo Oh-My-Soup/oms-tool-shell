@@ -1,5 +1,7 @@
 //! Classifies command names and skips wrappers such as `sudo`, `env` and `timeout`.
 
+use std::borrow::Cow;
+
 use super::{host_system::HostSystem, tokenizer::ShellToken};
 
 pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
@@ -26,6 +28,20 @@ pub(super) fn begins_compound_command(word: &str) -> bool {
         word,
         "(" | "{" | "[[" | "case" | "for" | "if" | "select" | "until" | "while"
     )
+}
+
+/// Whether the first two words are a keyword and a name, and the commands follow behind them, as in
+/// `function name {`, `coproc NAME if` and `for name do`.
+pub(super) fn begins_with_named_group(words: &[String]) -> bool {
+    let [keyword, _, next, ..] = words else {
+        return false;
+    };
+    match keyword.as_str() {
+        "function" | "coproc" => begins_compound_command(next),
+        // Without `in`, the loop goes over the parameters.
+        "for" | "select" => next == "do",
+        _ => false,
+    }
 }
 
 pub(super) fn is_variable_name(text: &str) -> bool {
@@ -82,9 +98,10 @@ pub(super) fn is_posix_shell(bin: &str) -> bool {
     )
 }
 
-/// Whether the shell has a syntax that this analyzer does not know.
+/// Whether the shell has a syntax that this analyzer does not know. `pwsh` runs on every system.
 pub(super) fn is_foreign_shell(bin: &str, system: HostSystem) -> bool {
-    system == HostSystem::Windows && matches!(bin, "cmd" | "powershell" | "pwsh" | "wsl")
+    matches!(bin, "powershell" | "pwsh")
+        || (system == HostSystem::Windows && matches!(bin, "cmd" | "wsl"))
 }
 
 pub(super) fn is_python_bin(bin: &str, system: HostSystem) -> bool {
@@ -125,6 +142,10 @@ pub(super) fn find_interpreter(
     let words: Vec<String> = tokens.iter().map(|token| token.text.clone()).collect();
     let mut idx = 0usize;
     while let Some((word, args)) = words.get(idx..).and_then(<[String]>::split_first) {
+        if words.get(idx..).is_some_and(begins_with_named_group) {
+            idx += 2;
+            continue;
+        }
         if is_env_assignment(word) || is_grouping_or_shell_prefix_keyword(word) {
             idx += 1;
             continue;
@@ -142,12 +163,29 @@ pub(super) fn find_interpreter(
             return Some((bin.into_owned(), args.to_vec()));
         }
         // The program that `xargs` starts gets its input as arguments.
-        if bin == "xargs" {
+        if matches!(bin.as_ref(), "parallel" | "xargs") {
             return None;
         }
         idx = skip_launcher_prefix(&bin, &words, idx)?;
     }
     None
+}
+
+/// The program that the words start, behind assignments, keywords and launchers.
+pub(super) fn find_program(words: &[String], system: HostSystem) -> Option<Cow<'_, str>> {
+    let mut idx = 0usize;
+    loop {
+        let word = words.get(idx)?;
+        if is_env_assignment(word) || is_grouping_or_shell_prefix_keyword(word) {
+            idx += 1;
+            continue;
+        }
+        let bin = system.program_name(word);
+        match skip_launcher_prefix(&bin, words, idx) {
+            Some(next_idx) => idx = next_idx,
+            None => return Some(bin),
+        }
+    }
 }
 
 /// Whether an interpreter with these arguments reads its program from the standard input.
@@ -237,6 +275,66 @@ impl LauncherOptions {
             "exec" => Self::new("a", &[], 0),
             "nohup" | "setsid" | "command" | "builtin" | "noglob" | "nocorrect" | "busybox"
             | "toybox" | "winpty" => Self::new("", &[], 0),
+            "caffeinate" => Self::new("tw", &[], 0),
+            "fakeroot" => Self::new("bfils", &["--faked", "--fd-base", "--lib"], 0),
+            "setpriv" => Self::new(
+                "",
+                &[
+                    "--ambient-caps",
+                    "--apparmor-profile",
+                    "--bounding-set",
+                    "--egid",
+                    "--euid",
+                    "--groups",
+                    "--inh-caps",
+                    "--landlock-access",
+                    "--landlock-rule",
+                    "--pdeathsig",
+                    "--ptracer",
+                    "--regid",
+                    "--reuid",
+                    "--rgid",
+                    "--ruid",
+                    "--seccomp-filter",
+                    "--securebits",
+                    "--selinux-label",
+                ],
+                0,
+            ),
+            "systemd-run" => Self::new(
+                "CEHMpu",
+                &[
+                    "--background",
+                    "--capsule",
+                    "--description",
+                    "--expand-environment",
+                    "--gid",
+                    "--host",
+                    "--job-mode",
+                    "--json",
+                    "--machine",
+                    "--nice",
+                    "--on-active",
+                    "--on-boot",
+                    "--on-calendar",
+                    "--on-startup",
+                    "--on-unit-active",
+                    "--on-unit-inactive",
+                    "--output",
+                    "--path-property",
+                    "--property",
+                    "--root-directory",
+                    "--service-type",
+                    "--setenv",
+                    "--slice",
+                    "--socket-property",
+                    "--timer-property",
+                    "--uid",
+                    "--unit",
+                    "--working-directory",
+                ],
+                0,
+            ),
             "chroot" => Self::new("", &["--groups", "--userspec"], 1),
             "unshare" => Self::new(
                 "GRSw",
@@ -290,6 +388,39 @@ impl LauncherOptions {
                 ],
                 0,
             ),
+            // Without `--tagstring`, because `--tag` is no short form of it.
+            "parallel" => Self::new(
+                "aCdEIjLNnPSs",
+                &[
+                    "--arg-file",
+                    "--basefile",
+                    "--block",
+                    "--colsep",
+                    "--delay",
+                    "--delimiter",
+                    "--env",
+                    "--halt",
+                    "--header",
+                    "--joblog",
+                    "--jobs",
+                    "--load",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-procs",
+                    "--memfree",
+                    "--nice",
+                    "--results",
+                    "--retries",
+                    "--return",
+                    "--sshlogin",
+                    "--sshloginfile",
+                    "--timeout",
+                    "--tmpdir",
+                    "--transferfile",
+                    "--workdir",
+                ],
+                0,
+            ),
             "ssh" => Self::new("BbcDEeFIiJLlmOoPpQRSWw", &[], 1),
             _ => return None,
         })
@@ -325,7 +456,12 @@ pub(super) fn skip_launcher_prefix(
     start_idx: usize,
 ) -> Option<usize> {
     let options = LauncherOptions::of(bin)?;
-    let idx = options.skip(tokens, start_idx + 1) + options.operands;
+    let mut idx = options.skip(tokens, start_idx + 1) + options.operands;
+    if bin == "env" {
+        // It takes every word with a `=` for a variable, also `a-b=1`.
+        let words = tokens.iter().skip(idx);
+        idx += words.take_while(|word| word.contains('=')).count();
+    }
     (idx < tokens.len()).then_some(idx)
 }
 

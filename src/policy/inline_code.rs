@@ -110,16 +110,23 @@ impl InlineCodeOptions {
                     "--config",
                 ],
             },
-            "ruby" | "lua" | "luajit" => Self {
+            "ruby" => Self {
                 label: format!("{bin} -e").into(),
                 short_flags: &['e'],
                 long_flags: &["--eval"],
-                value_taking_short_flags: &['I', 'r', 'C', 'E', 'F', 'K', 'l'],
+                value_taking_short_flags: &['I', 'r', 'C', 'E', 'F', 'K'],
                 value_taking_long_flags: &[
                     "--encoding",
                     "--external-encoding",
                     "--internal-encoding",
                 ],
+            },
+            "lua" | "luajit" => Self {
+                label: format!("{bin} -e").into(),
+                short_flags: &['e'],
+                long_flags: &[],
+                value_taking_short_flags: &['l'],
+                value_taking_long_flags: &[],
             },
             "php" => Self {
                 label: "php -r".into(),
@@ -175,6 +182,25 @@ pub(super) fn is_long_option(arg: &str, name: &str) -> bool {
 pub(super) fn short_flag_cluster(arg: &str) -> Option<&str> {
     arg.strip_prefix('-')
         .filter(|flags| !flags.starts_with('-'))
+}
+
+/// Whether one of the short options is `wanted`, alone or behind others as in `-fn`. The rest of
+/// the argument or the next one is the value of an option in `value_flags`.
+pub(super) fn has_short_flag(args: &[String], wanted: char, value_flags: &[char]) -> bool {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let Some(cluster) = short_flag_cluster(arg) else {
+            continue;
+        };
+        let flags = cluster.split(value_flags).next().unwrap_or_default();
+        if flags.contains(wanted) {
+            return true;
+        }
+        if cluster.len() == flags.len() + 1 {
+            args.next();
+        }
+    }
+    false
 }
 
 fn has_short_or_long_exec_flag(

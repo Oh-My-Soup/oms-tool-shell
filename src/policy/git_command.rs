@@ -1,5 +1,9 @@
 //! Reads the command line of `git`: what it changes, and which commands it hands to a shell.
 
+use std::borrow::Cow;
+
+use super::inline_code::{has_short_flag, is_long_option, short_flag_cluster};
+
 /// Subcommands that change the working tree, the index or the objects. Two of them at the same time
 /// would compete for the lock of the index.
 const MUTATING_SUBCOMMANDS: &[&str] = &[
@@ -67,6 +71,53 @@ pub(super) fn is_mutating_git_command(args: &[String]) -> bool {
         .is_some_and(|name| MUTATING_SUBCOMMANDS.contains(&name.as_str()))
 }
 
+/// Whether the command is a `git clean` that deletes files. A setting can make `-f` needless.
+pub(super) fn deletes_untracked_files(args: &[String]) -> bool {
+    let (_, command) = split_options(args);
+    command.split_first().is_some_and(|(name, rest)| {
+        name == "clean"
+            && !has_short_flag(rest, 'n', &['e'])
+            && !rest.iter().any(|arg| is_long_option(arg, "--dry-run"))
+    })
+}
+
+/// The command of `git rebase -x command`, `-ix command` or `--exec=command`, where `arg` is the
+/// option and `next` follows it.
+fn rebase_command(arg: &str, next: Option<&String>) -> Option<String> {
+    let attached = if is_long_option(arg, "--exec") {
+        arg.split_once('=').map_or("", |(_, command)| command)
+    } else {
+        // In `-Xx` and `-sx`, the letter is a part of the value of the first option.
+        let (before, attached) = short_flag_cluster(arg)?.split_once('x')?;
+        if before.contains(['C', 'S', 'X', 'r', 's']) {
+            return None;
+        }
+        attached
+    };
+    if attached.is_empty() {
+        next.cloned()
+    } else {
+        Some(attached.to_owned())
+    }
+}
+
+/// Write the words as a command line, with quotes where a word would not stay one, as in
+/// `sh -c 'rm x'`. The first word can be a command line itself.
+fn join_words<'a>(words: impl Iterator<Item = &'a String>) -> String {
+    let needs_quotes = |ch: char| ch.is_whitespace() || "'\"\\`#;|&<>()".contains(ch);
+    let words: Vec<Cow<'_, str>> = words
+        .enumerate()
+        .map(|(idx, word)| {
+            if idx > 0 && (word.is_empty() || word.contains(needs_quotes)) {
+                format!("'{}'", word.replace('\'', r"'\''")).into()
+            } else {
+                word.into()
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
 /// Whether a setting comes from an environment variable, so that its value is not known here.
 pub(super) fn has_hidden_setting(args: &[String]) -> bool {
     let (options, _) = split_options(args);
@@ -94,11 +145,7 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
         "bisect" => "run",
         "rebase" => {
             for (idx, arg) in rest.iter().enumerate() {
-                if let Some(command) = arg.strip_prefix("--exec=") {
-                    commands.push(command.to_owned());
-                } else if arg == "-x" || arg == "--exec" {
-                    commands.extend(rest.get(idx + 1).cloned());
-                }
+                commands.extend(rebase_command(arg, rest.get(idx + 1)));
             }
             return commands;
         }
@@ -107,8 +154,7 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
     let is_option = |arg: &&String| arg.starts_with('-');
     let mut words = rest.iter().skip_while(is_option);
     if words.next().is_some_and(|action| action == runner) {
-        let command: Vec<&str> = words.skip_while(is_option).map(String::as_str).collect();
-        commands.push(command.join(" "));
+        commands.push(join_words(words.skip_while(is_option)));
     }
     commands
 }

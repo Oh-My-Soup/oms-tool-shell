@@ -17,6 +17,8 @@ pub(super) struct ShellToken {
     /// Whether this is a `(` or `)` that groups commands, and not a word.
     pub(super) is_operator: bool,
     pub(super) has_var_expansion: bool,
+    /// Whether an expansion stands outside of quotes, so that it can become several words.
+    pub(super) has_unquoted_expansion: bool,
     pub(super) has_unquoted_ifs: bool,
     /// Whether the shell may replace the word by others, as in `r?` and `{rm,-rf}`.
     pub(super) has_pattern: bool,
@@ -250,6 +252,7 @@ impl Tokenizer {
             // A substitution is part of the word around it.
             ('$' | '<' | '>', Some('(')) => {
                 self.word.has_var_expansion = true;
+                self.word.has_unquoted_expansion = true;
                 self.substitution_depth += 1;
                 self.push(ch);
                 self.push('(');
@@ -265,8 +268,10 @@ impl Tokenizer {
         if starts_ifs_expansion(chars, i) {
             self.word.has_unquoted_ifs = true;
             self.word.has_var_expansion = true;
+            self.word.has_unquoted_expansion = true;
         } else if ch == '`' || starts_var_expansion(chars, i) {
             self.word.has_var_expansion = true;
+            self.word.has_unquoted_expansion = true;
         }
         match ch {
             '*' | '?' | '[' => self.word.has_pattern = true,
