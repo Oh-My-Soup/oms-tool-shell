@@ -34,7 +34,7 @@ shell_program = 'D:\Tools\Git\bin\bash.exe'
 
 If there is no shell, every call returns an error that says what to install or set.
 
-On Windows a command can have at most 32,000 characters. Commands for `cmd`, `powershell` and `wsl` are not analyzed, so they are always reported as critical.
+On Windows a command can have at most 32,000 characters. Commands for `cmd` and `wsl` are not analyzed there, and commands for `powershell` and `pwsh` on no system, so they are always reported as critical.
 
 ## Sandbox
 

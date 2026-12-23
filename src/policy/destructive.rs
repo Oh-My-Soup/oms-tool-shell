@@ -6,9 +6,9 @@ mod windows;
 use std::slice;
 
 use super::{
-    git_command::is_mutating_git_command,
+    git_command::{deletes_untracked_files, is_mutating_git_command},
     host_system::HostSystem,
-    inline_code::{is_long_option, short_flag_cluster},
+    inline_code::{has_short_flag, is_long_option, short_flag_cluster},
     risk::{AnalysisAccumulator, ShellRisk},
 };
 
@@ -136,6 +136,14 @@ fn is_device(path: &str) -> bool {
     matches!(path_parts(path).as_slice(), ["", "dev", device, ..] if !HARMLESS_DEVICES.contains(device))
 }
 
+/// Whether `rsync` deletes the files of the target that the source does not have.
+fn deletes_at_target(args: &[String]) -> bool {
+    let deletes = |arg: &String| arg == "--del" || arg.starts_with("--delete");
+    args.iter().any(deletes)
+        && !args.iter().any(|arg| arg == "--dry-run")
+        && !has_short_flag(args, 'n', &['@', 'B', 'M', 'T', 'e', 'f'])
+}
+
 /// Report output that goes straight to a device, as in `cat image > /dev/sda`.
 pub(super) fn inspect_output_file(path: &str, acc: &mut AnalysisAccumulator) {
     if is_device(path) {
@@ -155,39 +163,20 @@ pub(super) fn inspect_destructive_command(
     acc: &mut AnalysisAccumulator,
 ) {
     let system = acc.system;
-    // 1. `rm -rf` / recursive forced delete / deleting root or home.
+    // 1. `rm -r`, which does not ask without a terminal, and deleting root or home.
     if bin == "rm" {
         acc.needs_fs_write = true;
-        let mut recursive = false;
-        let mut force = false;
-        let mut dangerous_target = false;
-
-        for arg in args {
-            if arg == "--" {
-                continue;
-            }
-            if is_long_option(arg, "--recursive") {
-                recursive = true;
-            } else if is_long_option(arg, "--force") {
-                force = true;
-            } else if let Some(flags) = short_flag_cluster(arg) {
-                if flags.contains('r') || flags.contains('R') {
-                    recursive = true;
-                }
-                if flags.contains('f') {
-                    force = true;
-                }
-            } else if is_protected_target(arg, system) {
-                dangerous_target = true;
-            }
-        }
-
-        if (recursive && force) || dangerous_target {
+        let is_destructive = args.iter().any(|arg| {
+            is_long_option(arg, "--recursive")
+                || short_flag_cluster(arg).is_some_and(|flags| flags.contains(['r', 'R']))
+                || is_protected_target(arg, system)
+        });
+        if is_destructive {
             acc.add_risk(
                 ShellRisk::DestructiveCommand {
                     pattern: "rm -rf".to_owned(),
                 },
-                "detected destructive recursive/forced `rm` operation",
+                "detected destructive recursive `rm` operation",
             );
         }
         return;
@@ -251,13 +240,19 @@ pub(super) fn inspect_destructive_command(
         inspect_output_file(file, acc);
     }
 
-    // `find` deletes everything that it finds, like `rm -r`.
-    if bin == "find" && args.iter().any(|arg| arg == "-delete") {
+    // These delete everything that they find, like `rm -r`.
+    let deletion = match bin {
+        "find" if args.iter().any(|arg| arg == "-delete") => Some("find -delete"),
+        "git" if deletes_untracked_files(args) => Some("git clean"),
+        "rsync" if deletes_at_target(args) => Some("rsync --delete"),
+        _ => None,
+    };
+    if let Some(pattern) = deletion {
         acc.add_risk(
             ShellRisk::DestructiveCommand {
-                pattern: "find -delete".to_owned(),
+                pattern: pattern.to_owned(),
             },
-            "detected destructive `find -delete` operation",
+            format!("detected destructive `{pattern}` operation"),
         );
         return;
     }

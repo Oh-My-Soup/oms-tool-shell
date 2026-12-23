@@ -26,6 +26,8 @@ impl HostSystem {
     /// The name of the program that `token` runs, without its folder. Where the file system ignores
     /// case, `/usr/bin/SUDO` is `sudo`, and on Windows `C:\Windows\System32\CMD.EXE` is `cmd`.
     pub(super) fn program_name(self, token: &str) -> Cow<'_, str> {
+        // `zsh` replaces `=rm` by the path of `rm`.
+        let token = token.strip_prefix('=').unwrap_or(token);
         match self {
             Self::Linux => Cow::Borrowed(token.rsplit('/').next().unwrap_or(token)),
             Self::Macos => Cow::Owned(fold_case(token.rsplit('/').next().unwrap_or(token))),
@@ -67,6 +69,7 @@ mod tests {
         for (system, token, name) in [
             (HostSystem::Linux, "/usr/bin/SUDO", "SUDO"),
             (HostSystem::Linux, "rm.exe", "rm.exe"),
+            (HostSystem::Linux, "=rm", "rm"),
             (HostSystem::Macos, "/usr/bin/SUDO", "sudo"),
             (HostSystem::Macos, "\u{17f}udo", "sudo"),
             (HostSystem::Macos, "rm.exe", "rm.exe"),

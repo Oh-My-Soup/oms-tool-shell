@@ -1,19 +1,19 @@
 //! Analyzes one command of a pipeline: its launchers, its program and the arguments.
 
 use super::{
-    analysis::{analyze_expansions, analyze_recursive},
+    analysis::{analyze_expansions, analyze_quoted_commands, analyze_recursive},
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
-    inline_code::{ShellCodeArg, find_inline_code, find_shell_c_payload},
+    inline_code::{ShellCodeArg, find_inline_code, find_shell_c_payload, short_flag_cluster},
     launcher::{
-        begins_compound_command, env_split_string, is_env_assignment, is_foreign_shell,
+        begins_with_named_group, env_split_string, find_program, is_foreign_shell,
         is_grouping_or_shell_prefix_keyword, is_pipe_interpreter, is_posix_shell,
         is_privilege_wrapper, skip_launcher_prefix, split_assignment,
     },
     risk::{AnalysisAccumulator, ShellRisk},
     structure_scan::PayloadSource,
-    tokenizer::{ShellToken, TokenizedStage, expand_unquoted_ifs},
+    tokenizer::{ShellToken, TokenizedStage, expand_unquoted_ifs, tokenize_command},
 };
 
 /// Whether the command connects to other hosts. `command -v curl` and `curl --version` do not, and
@@ -58,6 +58,9 @@ fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisA
         );
     } else if holds_command(name) {
         analyze_recursive(value, PayloadSource::Input, depth + 1, acc);
+    } else if has_quoted_command(value) {
+        // The shell expands the value of `PS4`, and that of `x` in `$((x))`.
+        analyze_quoted_commands(value, depth + 1, acc);
     }
 }
 
@@ -109,7 +112,9 @@ pub(super) fn analyze_simple_command(
     }
     let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
     while let Some(start) = starts.next() {
-        let end = starts.peek().copied().unwrap_or(tokenized.tokens.len());
+        // A `)` at the end is counted in the positions, but it is not among the tokens.
+        let count = tokenized.tokens.len();
+        let end = starts.peek().map_or(count, |next| count.min(*next));
         let tokens = tokenized.tokens.get(start..end).unwrap_or_default();
         analyze_words(tokens, tokenized, false, depth, acc);
     }
@@ -135,11 +140,7 @@ fn analyze_words(
             idx += 1;
             continue;
         }
-        // `function name { command` and `coproc NAME if command`.
-        let names_group = args
-            .get(1)
-            .is_some_and(|next| begins_compound_command(next));
-        if names_group && matches!(token.as_str(), "function" | "coproc") {
+        if tokens.get(idx..).is_some_and(begins_with_named_group) {
             idx += 2;
             continue;
         }
@@ -149,6 +150,7 @@ fn analyze_words(
         }
 
         // The shell chooses the program when it runs (`$cmd ...`, `r? ...`) -> escalate to High!
+        // The name can still be known, as in `$DIR/bin/sudo`.
         if shell_token.has_var_expansion {
             acc.add_risk(
                 ShellRisk::LauncherWrapper {
@@ -156,7 +158,6 @@ fn analyze_words(
                 },
                 "detected dynamic variable expansion in command-head position",
             );
-            return;
         }
         // The first operand of a `[[` on the line before.
         if has_command_in_subscript(token) {
@@ -213,13 +214,7 @@ fn analyze_words(
 
         // `env` launcher wrapper when wrapping a target command.
         if bin == "env" {
-            let next_cmd = skip_launcher_prefix(bin, &tokens, idx).filter(|next_idx| {
-                tokens
-                    .iter()
-                    .skip(*next_idx)
-                    .any(|token| !is_env_assignment(token))
-            });
-            let Some(next_idx) = next_cmd else {
+            let Some(next_idx) = skip_launcher_prefix(bin, &tokens, idx) else {
                 return;
             };
             acc.add_risk(
@@ -228,6 +223,10 @@ fn analyze_words(
                 },
                 "detected `env` launcher wrapper",
             );
+            let variables = tokens.get(idx + 1..next_idx).unwrap_or_default();
+            for (name, value) in variables.iter().filter_map(|word| split_assignment(word)) {
+                inspect_assignment(name, value, depth, acc);
+            }
             idx = next_idx;
             continue;
         }
@@ -335,13 +334,11 @@ fn analyze_words(
             return;
         }
 
-        if bin == "find" {
-            inspect_find_actions(
-                shell_tokens.get(idx..).unwrap_or_default(),
-                stage,
-                depth,
-                acc,
-            );
+        let shell_args = shell_tokens.get(idx + 1..).unwrap_or_default();
+        match bin {
+            "fd" | "fdfind" | "find" => inspect_find_actions(bin, shell_args, stage, depth, acc),
+            "rm" => inspect_rm_variables(shell_args, acc),
+            _ => {}
         }
 
         // Destructive commands (`rm -rf`, `mkfs`, `dd of=/dev/`, etc.).
@@ -382,11 +379,13 @@ fn inspect_command_text(
                 },
                 "detected `env` launcher wrapper",
             );
-            analyze(&code, acc);
+            // The text can begin with more options and variables.
+            analyze(&format!("env {code}"), acc);
         }
         "alias" => {
-            for (_, code) in args.iter().filter_map(|arg| arg.split_once('=')) {
+            for (name, code) in args.iter().filter_map(|arg| arg.split_once('=')) {
                 analyze(code, acc);
+                inspect_alias_name(name, code, acc);
             }
         }
         "trap" => {
@@ -400,13 +399,16 @@ fn inspect_command_text(
             }
         }
         // They join their arguments and run the text in a shell, on this or another computer.
-        "watch" | "ssh" => {
+        "parallel" | "watch" | "ssh" => {
             let words: Vec<String> = [bin.to_owned()]
                 .into_iter()
                 .chain(args.iter().cloned())
                 .collect();
             if let Some(start) = skip_launcher_prefix(bin, &words, 0) {
-                analyze(&words.get(start..).unwrap_or_default().join(" "), acc);
+                let command = words.get(start..).unwrap_or_default();
+                // Without a command before the `:::`, `parallel` runs each word behind it.
+                let command = command.strip_prefix(&[":::".to_owned()]).unwrap_or(command);
+                analyze(&command.join(" "), acc);
             }
             // `ssh -o ProxyCommand=…` runs a command on this computer.
             for arg in args {
@@ -430,6 +432,7 @@ fn inspect_command_text(
             for code in embedded_commands(args) {
                 analyze_recursive(&code, PayloadSource::Input, depth + 1, acc);
             }
+            return false;
         }
         // They run the command in a subscript such as `a[$(command)]`, even if quotes protect it.
         "[" | "[[" | "declare" | "export" | "let" | "local" | "mapfile" | "printf" | "read"
@@ -437,11 +440,63 @@ fn inspect_command_text(
             for arg in args.iter().filter(|arg| has_command_in_subscript(arg)) {
                 analyze_expansions(arg, depth + 1, acc);
             }
+            if matches!(bin, "declare" | "export" | "local" | "readonly" | "typeset") {
+                for (name, value) in args.iter().filter_map(|arg| split_assignment(arg)) {
+                    inspect_assignment(name, value, depth, acc);
+                }
+            }
             return false;
         }
         _ => return false,
     }
     true
+}
+
+/// Report an alias that hides `rm` or `dd` behind another name. Their arguments come when the alias
+/// is used, and there the name says nothing.
+fn inspect_alias_name(name: &str, code: &str, acc: &mut AnalysisAccumulator) {
+    let words: Vec<String> = tokenize_command(code)
+        .tokens
+        .into_iter()
+        .map(|token| token.text)
+        .collect();
+    let program = find_program(&words, acc.system).unwrap_or_default();
+    if matches!(program.as_ref(), "dd" | "rm") && program != name {
+        acc.add_risk(
+            ShellRisk::LauncherWrapper {
+                wrapper: "alias".to_owned(),
+            },
+            format!("detected an alias that hides the name of `{program}`"),
+        );
+    }
+}
+
+/// Report `rm` with an argument that can turn out to be `-rf`, as in `rm $FLAGS build` and
+/// `rm "$@"`. A single quoted variable cannot be both the option and the file.
+fn inspect_rm_variables(args: &[ShellToken], acc: &mut AnalysisAccumulator) {
+    let is_alone = args.iter().filter(|arg| !arg.text.starts_with('-')).count() == 1;
+    let hides_option = args
+        .iter()
+        .take_while(|arg| arg.text != "--")
+        .filter(|arg| arg.has_var_expansion && can_be_option(&arg.text))
+        .any(|arg| arg.has_unquoted_expansion || !is_alone || arg.text.contains('@'));
+    if hides_option {
+        acc.add_risk(
+            ShellRisk::LauncherWrapper {
+                wrapper: "dynamic-arguments".to_owned(),
+            },
+            "detected `rm` with a variable that can hold options such as `-rf`",
+        );
+    }
+}
+
+/// Whether the word begins with a variable and is no path, as `$DIR/file` is.
+fn can_be_option(word: &str) -> bool {
+    let after_name = match word.strip_prefix("${") {
+        Some(parameter) => parameter.split_once('}').map_or("", |(_, rest)| rest),
+        None => word,
+    };
+    word.starts_with('$') && !after_name.contains('/')
 }
 
 /// Whether the text has a `[` with a substitution behind it.
@@ -456,23 +511,40 @@ fn has_quoted_command(text: &str) -> bool {
     text.replace("$()", "").contains("$(") || text.replace("``", "").contains('`')
 }
 
-/// Analyze the commands behind `-exec`, `-execdir`, `-ok` and `-okdir`.
+/// Whether `find` or `fd` runs the words behind the option as a command.
+fn is_find_action(bin: &str, option: &str) -> bool {
+    if bin == "find" {
+        return matches!(option, "-exec" | "-execdir" | "-ok" | "-okdir");
+    }
+    matches!(option, "--exec" | "--exec-batch")
+        || short_flag_cluster(option)
+            .and_then(|flags| flags.strip_suffix(['x', 'X']))
+            // In `-ex`, the letter is the value of the first option.
+            .is_some_and(|flags| !flags.contains(['C', 'E', 'S', 'c', 'd', 'e', 'j', 'o', 't']))
+}
+
+/// Analyze the commands behind `-exec`, `-execdir`, `-ok` and `-okdir` of `find`, and behind `-x`
+/// and `-X` of `fd`.
 fn inspect_find_actions(
+    bin: &str,
     tokens: &[ShellToken],
     stage: &TokenizedStage,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let is_action =
-        |token: &ShellToken| matches!(token.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
     let mut rest = tokens;
-    while let Some(action) = rest.iter().position(is_action) {
-        acc.add_risk(
-            ShellRisk::LauncherWrapper {
-                wrapper: "find -exec".to_owned(),
-            },
-            "detected `find -exec` command launcher",
-        );
+    while let Some(action) = rest
+        .iter()
+        .position(|token| is_find_action(bin, &token.text))
+    {
+        if bin == "find" {
+            acc.add_risk(
+                ShellRisk::LauncherWrapper {
+                    wrapper: "find -exec".to_owned(),
+                },
+                "detected `find -exec` command launcher",
+            );
+        }
         rest = rest.get(action + 1..).unwrap_or_default();
         let end = rest
             .iter()

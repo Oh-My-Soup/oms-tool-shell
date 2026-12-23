@@ -210,6 +210,16 @@ pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAcc
     }
 }
 
+/// Analyze the substitutions in a text that the shell expands only in some places, such as the
+/// value of a variable. The text alone is no risk, because it can also be a message with backticks.
+pub(super) fn analyze_quoted_commands(text: &str, depth: usize, acc: &mut AnalysisAccumulator) {
+    if acc.may_nest(depth) && acc.charge(text.len()) {
+        for payload in scan_expansions(text, acc).nested_payloads {
+            analyze_recursive(&payload.text, PayloadSource::Input, depth + 1, acc);
+        }
+    }
+}
+
 fn report_substitution(scan: &ShellScan, acc: &mut AnalysisAccumulator) {
     if scan.has_command_substitution {
         acc.add_risk(
@@ -343,7 +353,7 @@ mod tests {
             "cmd /c dir",
             "format D:",
             "diskutil eraseDisk x",
-            "rm -r /c",
+            "chmod -R 777 /c",
         ] {
             assert_eq!(
                 analyze_on_system(command, HostSystem::Linux).primary_risk,
