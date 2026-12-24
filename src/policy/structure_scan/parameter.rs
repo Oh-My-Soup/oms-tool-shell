@@ -352,7 +352,7 @@ impl Scanner<'_> {
 /// Rebuild a collapsed stage slice `body` (originally starting at `base_offset` in `Scanner.stage`)
 /// by splicing any enclosed `inner_hidden` `${…}` expansions back in place of `${}`, appending
 /// `closer`, and charging the reconstructed length against `acc`.
-fn rebuild_with_hidden_parameters(
+pub(super) fn rebuild_with_hidden_parameters(
     body: &str,
     base_offset: usize,
     inner_hidden: &[HiddenParameter],

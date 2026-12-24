@@ -2632,6 +2632,169 @@ fn nested_and_post_equals_subscripts_do_not_hide_commands() {
     }
 }
 
+#[test]
+fn quoted_brackets_in_bare_array_subscripts_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"a[0 + ']=1' + ${x:-'$(rm -rf /)'}]=1",
+        r"a[0 + ']=1' + '$(rm -rf /)']=1",
+        r"a[0+']=1'+${x:-'$(rm -rf /)'}]=1",
+        r"a[0 + ']=1' + ${x:-'$'}'(rm -rf /)']=1",
+        r"a[${x:-']'}+'$(rm -rf /)']=1",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "quoted bracket bare array subscript must claim write footprint: {command}"
+        );
+    }
+
+    // A quoted `]=1` inside a bare array assignment must not swallow a trailing destructive command.
+    let trailing = r"a[0 + ']=1' + 1]=1 rm -rf /";
+    let analysis = analyze_shell_command(trailing);
+    assert_eq!(analysis.severity, ApprovalSeverity::Critical);
+    assert!(analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })));
+
+    for benign in [r"a[0 + '1']=1", r"a[0 + ']=1' + 1]=1"] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
+#[test]
+fn operators_inside_bare_array_subscripts_do_not_split_or_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"a[0<1+'$(rm -rf /)']=1",
+        r"a[0<1+${x:-'$(rm -rf /)'}]=1",
+        r"a[1&&'$(rm -rf /)']=1",
+        r"a[0||'$(rm -rf /)']=1",
+        r"a[1|'$(rm -rf /)']=1",
+        r"a[1&&0 + ${x:-'$(rm -rf /)'}]=1",
+        r"a[(0)+'$(rm -rf /)']=1",
+        r"a[(0)+0 + ${x:-'$(rm -rf /)'}]=1",
+        r"a[0>1+'$(rm -rf /)']=1",
+        r"a[0&1+'$(rm -rf /)']=1",
+        r"a[1<<1+'$(rm -rf /)']=1",
+        r"a[0;'$(rm -rf /)']=1",
+        r"a[0 # +'$(rm -rf /)']=1",
+        r"a[0<1+${x:-'$'}'(rm -rf /)']=1",
+        r"a[0<1+'$(rm -rf /)']+=1",
+        r"x=1 a[1&&'$(rm -rf /)']=1",
+        r"a[0]=1 b[1&&'$(rm -rf /)']=1",
+        r"if true; then a[1&&'$(rm -rf /)']=1; fi",
+        r"time -p a[0<1+'$(rm -rf /)']=1",
+        r"coproc a[0<1+'$(rm -rf /)']=1",
+        r"2>/dev/null a[0<1+'$(rm -rf /)']=1",
+        r"<<<hi a[0<1+'$(rm -rf /)']=1",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "operator inside bare array subscript must claim write footprint: {command}"
+        );
+    }
+
+    // Trailing commands after operator-bearing bare array assignments and POSIX/dash cross-shell
+    // operator splits must also remain Critical with write footprints.
+    for command in [
+        r"a[0<1]=1 rm -rf /",
+        r"a[1&&1]=1 rm -rf /",
+        r"a[(0)]=1 rm -rf /",
+        r"a[0||rm -rf /]=1",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(!footprint.write_resources.is_empty(), "{command}");
+    }
+
+    for benign in [
+        r"echo a[0<1]",
+        r"time echo a[${x:-'$(rm -rf /)'}]=1",
+        r"coproc echo a[${x:-'$(rm -rf /)'}]=1",
+        r"for x in a[0]=1; do echo $x; done",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+
+    // Repeated unclosed `a[;` prefixes must stay bounded and fail closed without quadratic slowdown.
+    let repeated_unclosed = "a[; ".repeat(2_000);
+    let analysis = analyze_shell_command(&repeated_unclosed);
+    assert_eq!(analysis.severity, ApprovalSeverity::Critical);
+    assert!(analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)));
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

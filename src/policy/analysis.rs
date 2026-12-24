@@ -12,7 +12,7 @@ use super::{
     risk::{
         AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, UNCLEAR_END,
     },
-    simple_command::analyze_simple_command,
+    simple_command::{analyze_simple_command, inspect_raw_array_subscript},
     structure_scan::{PayloadSource, ShellScan, scan_expansions, scan_shell_structure},
     tokenizer::{ShellToken, tokenize_stage},
 };
@@ -178,6 +178,9 @@ pub(super) fn analyze_recursive(
     }
 
     analyze_payloads(&scan, depth, acc);
+    for subscript in &scan.array_subscripts {
+        inspect_raw_array_subscript(subscript, depth, acc);
+    }
 
     // Whether a loop or group that began earlier gets its input from a pipe.
     let mut is_group_fed = false;
@@ -215,6 +218,9 @@ pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAcc
         }
         report_substitution(&scan, acc);
         analyze_payloads(&scan, depth, acc);
+        for subscript in &scan.array_subscripts {
+            inspect_raw_array_subscript(subscript, depth, acc);
+        }
     }
 }
 

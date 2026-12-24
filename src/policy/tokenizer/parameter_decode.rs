@@ -223,7 +223,11 @@ fn extract_parameter_word(inner: &str) -> Option<&str> {
 /// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a raw shell word fragment and, when
 /// `unwrap_parameters` is true, recursively unwrap nested `${name<op>word}` expansions to their
 /// decoded RHS words.
-pub(super) fn decode_raw_word(raw: &str, unwrap_parameters: bool, depth: usize) -> (String, bool) {
+pub(in crate::policy) fn decode_raw_word(
+    raw: &str,
+    unwrap_parameters: bool,
+    depth: usize,
+) -> (String, bool) {
     let chars: Vec<char> = raw.chars().collect();
     let mut decoded = String::with_capacity(raw.len());
     let mut has_ambiguous = false;

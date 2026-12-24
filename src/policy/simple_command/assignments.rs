@@ -8,7 +8,7 @@ use crate::policy::{
     risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk},
     structure_scan::{HiddenParameter, PayloadSource},
     tokenizer::{
-        ShellToken, decode_parameter_expansion, decode_parameter_rhs,
+        ShellToken, decode_parameter_expansion, decode_parameter_rhs, decode_raw_word,
         expand_unquoted_parameter_words,
     },
 };
@@ -120,6 +120,27 @@ fn analyze_subscript_candidates(
     }
     if rhs != base && rhs != full && matches(rhs) {
         analyze_expansions(rhs, depth + 1, acc);
+    }
+}
+
+/// Inspect a raw bare array-assignment subscript (`[…]` from `name[…]=…` or `name[…]+=…`) captured
+/// by `structure_scan` before quote removal and operator splitting, decoding both full quotes and
+/// nested `${name<op>word}` parameter RHS words.
+pub(in crate::policy) fn inspect_raw_array_subscript(
+    raw_subscript: &str,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    let (full, amb_full) = decode_raw_word(raw_subscript, false, 0);
+    let (rhs, amb_rhs) = decode_raw_word(raw_subscript, true, 0);
+    if amb_full || amb_rhs {
+        acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+    }
+    if has_quoted_command(&full) {
+        analyze_expansions(&full, depth + 1, acc);
+    }
+    if rhs != full && has_quoted_command(&rhs) {
+        analyze_expansions(&rhs, depth + 1, acc);
     }
 }
 

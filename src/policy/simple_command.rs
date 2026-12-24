@@ -2,6 +2,7 @@
 
 mod assignments;
 
+pub(super) use self::assignments::inspect_raw_array_subscript;
 use self::assignments::{
     inspect_array_elements, inspect_assignment_token, inspect_subscript_slice,
     inspect_subscript_token, inspect_value_slice, try_inspect_complex_array_assignment,

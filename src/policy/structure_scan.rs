@@ -1,13 +1,17 @@
 //! Splits a command line into pipelines and finds substitutions, redirections, here-documents and
 //! background jobs.
 
+mod array_subscript;
 mod here_documents;
 mod parameter;
 
 use std::{iter, mem};
 
 pub(super) use self::parameter::HiddenParameter;
-use self::{here_documents::PendingHereDocument, parameter::ParameterFrame};
+use self::{
+    array_subscript::AssignmentTracker, here_documents::PendingHereDocument,
+    parameter::ParameterFrame,
+};
 use super::{
     host_system::HostSystem, launcher::is_grouping_or_shell_prefix_keyword,
     risk::AnalysisAccumulator,
@@ -31,6 +35,9 @@ pub(super) struct PipelineStage {
 pub(super) struct ShellScan {
     pub(super) pipelines: Vec<Vec<PipelineStage>>,
     pub(super) nested_payloads: Vec<NestedPayload>,
+    /// Raw bare array-assignment subscripts (`[…]` from `name[…]=…` or `name[…]+=…`) captured
+    /// before quote removal and operator splitting.
+    pub(super) array_subscripts: Vec<String>,
     pub(super) has_command_substitution: bool,
     pub(super) has_output_redirection: bool,
     pub(super) has_backgrounding: bool,
@@ -78,6 +85,12 @@ enum ScanFrame {
     },
     /// `${…}`
     Parameter(ParameterFrame),
+    /// Bare array-assignment subscript (`name[…]=…` or `name[…]+=…`) parsed with balanced brackets
+    /// before quote removal.
+    ArraySubscript {
+        stage_length: usize,
+        bracket_depth: usize,
+    },
 }
 
 /// Whether the next word can be a keyword of the shell.
@@ -178,6 +191,8 @@ struct Scanner<'a> {
     is_continued: bool,
     /// Whether `pos` is in `name=(…)`, outside of all frames.
     is_in_array: bool,
+    /// Top-level command-prefix state for detecting bare array-assignment `name[…]=…` subscripts.
+    assignment_tracker: AssignmentTracker,
     pending_documents: Vec<PendingHereDocument>,
     pipeline: Vec<PipelineStage>,
     stage: String,
@@ -201,6 +216,7 @@ impl<'a> Scanner<'a> {
             previous: None,
             is_continued: false,
             is_in_array: false,
+            assignment_tracker: AssignmentTracker::default(),
             pending_documents: Vec::new(),
             pipeline: Vec::new(),
             stage: String::new(),
@@ -287,6 +303,10 @@ impl<'a> Scanner<'a> {
                 }
             }
             Some(ScanFrame::Parameter(parameter)) => self.step_parameter(ch, parameter),
+            Some(ScanFrame::ArraySubscript {
+                stage_length,
+                bracket_depth,
+            }) => self.step_array_subscript(ch, stage_length, bracket_depth),
             Some(ScanFrame::Arithmetic { start, paren_depth }) => {
                 self.step_arithmetic(ch, start, paren_depth);
             }
@@ -300,8 +320,11 @@ impl<'a> Scanner<'a> {
                 }
             }
             None => {
-                if !self.step_word(ch) {
-                    self.step_operator(ch);
+                if !self.try_open_array_subscript(ch) {
+                    self.note_top_level_char(ch);
+                    if !self.step_word(ch) {
+                        self.step_operator(ch);
+                    }
                 }
             }
         }
@@ -379,6 +402,7 @@ impl<'a> Scanner<'a> {
             // After an operator, which is an error here, bash goes on with the next line.
             self.scan.has_unclear_end = true;
             self.is_in_array = false;
+            self.assignment_tracker.reset();
         }
     }
 
@@ -559,6 +583,7 @@ impl<'a> Scanner<'a> {
                 // What follows directly still belongs to the word for bash. For ksh and zsh, it is
                 // the start of a command.
                 self.is_in_array = false;
+                self.assignment_tracker.reset();
                 self.is_word_start = false;
                 self.take(1);
                 self.scan.has_unclear_end |= self.peek(0).is_some_and(|next| !ends_word(next));
@@ -778,6 +803,7 @@ impl<'a> Scanner<'a> {
             });
         }
         self.stage.clear();
+        self.assignment_tracker.reset();
     }
 
     fn end_pipeline(&mut self) {
@@ -803,7 +829,8 @@ impl<'a> Scanner<'a> {
                 ScanFrame::SingleQuote
                 | ScanFrame::AnsiQuote
                 | ScanFrame::DoubleQuote
-                | ScanFrame::Parameter(_) => self.scan.has_unclear_end = true,
+                | ScanFrame::Parameter(_)
+                | ScanFrame::ArraySubscript { .. } => self.scan.has_unclear_end = true,
             }
         }
         self.end_pipeline();

@@ -4,7 +4,9 @@ mod parameter_decode;
 
 use std::{iter::Peekable, mem, slice};
 
-pub(super) use self::parameter_decode::{decode_parameter_rhs, expand_unquoted_parameter_words};
+pub(super) use self::parameter_decode::{
+    decode_parameter_rhs, decode_raw_word, expand_unquoted_parameter_words,
+};
 use super::{
     launcher::{is_env_assignment, is_variable_name},
     structure_scan::{HiddenParameter, PipelineStage, is_blank},
@@ -200,7 +202,7 @@ pub(super) fn decode_parameter_expansion(raw: &str) -> (String, bool) {
         .strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
         .unwrap_or(raw);
-    parameter_decode::decode_raw_word(inner, false, 0)
+    decode_raw_word(inner, false, 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
