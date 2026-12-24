@@ -57,7 +57,14 @@ impl ShellSandbox {
 pub(crate) struct PreparedSandbox {
     pub(crate) policy: ConfinementPolicy,
     /// Removed when this is dropped.
-    _private_dir: TempDir,
+    private_dir: TempDir,
+}
+
+impl PreparedSandbox {
+    /// Path to the private writable temporary directory created for this sandboxed run.
+    pub(crate) fn private_dir(&self) -> &Path {
+        self.private_dir.path()
+    }
 }
 
 /// Build the sandbox for one command that `shell` runs in `cwd`, which must be in the workspace.
@@ -130,7 +137,7 @@ pub(crate) async fn prepare_sandbox(
         .with_allow_standard_devices(true);
     Ok(PreparedSandbox {
         policy,
-        _private_dir: private_dir,
+        private_dir,
     })
 }
 

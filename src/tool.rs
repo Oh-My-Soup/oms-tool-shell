@@ -1,288 +1,60 @@
 //! `ShellTool` (`oms_sdk::Tool`) implementation for bounded, workspace-scoped POSIX shell
 //! execution with strict timeouts, bounded stdout/stderr capture, clean environment control,
-//! and pre-spawn control-character refusal (RFC-0001 §4.3, §4.4 Slot 3).
+//! pre-spawn policy guards, optional persistent session state + `direnv` preflight,
+//! interactive PTY execution (`pty: true`), live streaming, spill artifacts, and managed
+//! background jobs/services (RFC-0001 §4.3, §4.4 Slot 3).
 
+mod checks;
+mod config;
 mod description;
+mod output;
+mod spawn;
 
 use std::{
-    fmt::Write as _,
+    collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use oms_confinement::{
-    CHILD_LOCALE, CaptureEnd, CapturedOutput, StdioConfig, capture_output, default_search_path,
-    spawn_clean_env, spawn_confined_with_stdio,
-};
+use oms_confinement::capture_output;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, ContractError,
-    FsConstraints, HOST_FILESYSTEM_HANDLE, MountMode, RelativeResourcePath, ResourceHandleId,
-    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, LogicalCallId, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
+use oms_platform_pty::PtySize;
 use oms_platform_user::canonicalize;
-use oms_sdk::{SdkError, Tool, ToolExecutionContext, sanitize_terminal_text};
-use serde::Deserialize;
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use tokio::sync::broadcast;
 
-use self::description::{COMMAND_ARGUMENT, tool_description};
-use crate::{
-    policy::{
-        POSIX_SHELL_PROGRAM_HANDLE, ShellCommandAnalysis, WORKSPACE_ROOT_HANDLE,
-        analyze_shell_command,
-    },
-    sandbox::{
-        SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system, prepare_sandbox, sandbox_error,
-        unsandboxed_env,
-    },
-    shell_program::{self, ShellInvocation},
+pub use self::config::{
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_OUTPUT_BYTES_CAP, MAX_TIMEOUT_MS,
+    SHELL_TOOL_ID, ShellExecutionMode, ShellToolConfig,
 };
-
-/// Canonical tool identifier advertised by [`ShellTool`].
-pub const SHELL_TOOL_ID: &str = "shell";
-
-/// Default per-command timeout in milliseconds (30 seconds).
-pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-
-/// Hard upper bound on per-command timeout in milliseconds (5 minutes).
-pub const MAX_TIMEOUT_MS: u64 = 300_000;
-
-/// Default combined stdout+stderr capture budget in bytes (64 KiB).
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-
-/// Hard upper bound on combined stdout+stderr capture budget in bytes (512 KiB).
-pub const MAX_OUTPUT_BYTES_CAP: usize = 512 * 1024;
-
-/// How the process of a command is started. [`ShellSandbox`] is the setting that chooses it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ShellExecutionMode {
-    /// Without a sandbox, as with [`ShellSandbox::Off`].
-    CleanEnvProcess,
-    /// In a sandbox, as with [`ShellSandbox::Workspace`].
-    #[default]
-    OsConfined,
-}
-
-/// Configuration for [`ShellTool`].
-#[derive(Debug, Clone)]
-pub struct ShellToolConfig {
-    /// Authorized workspace root directory where commands execute.
-    pub workspace_dir: PathBuf,
-    /// Full path of the POSIX shell that runs the commands. `None` stands for `/bin/sh`, and on
-    /// Windows for the bash of Git for Windows.
-    pub shell_program: Option<PathBuf>,
-    /// Default command execution timeout in milliseconds (defaults to 30,000 ms).
-    pub default_timeout_ms: u64,
-    /// Default bounded output capture limit in bytes (defaults to 64 KiB).
-    pub default_max_output_bytes: usize,
-    /// Explicit environment variable allowlist passed to spawned shell commands.
-    pub allowed_env: Vec<(String, String)>,
-    /// Whether commands run in a sandbox (defaults to `ShellSandbox::Workspace`).
-    pub sandbox: ShellSandbox,
-    /// Whether every sandboxed command has network access without asking (defaults to `false`).
-    pub allow_network: bool,
-    /// Whether calls are approved without asking the user (defaults to `false`). A call then
-    /// cannot leave the sandbox, because nobody would see that it asked to.
-    pub automatic_approval: bool,
-}
-
-impl ShellToolConfig {
-    /// Create a [`ShellToolConfig`] that runs sandboxed commands in `workspace_dir`.
-    pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
-        let workspace_dir = workspace_dir.into();
-        let home_str = workspace_dir.to_string_lossy().into_owned();
-        Self {
-            workspace_dir,
-            shell_program: None,
-            default_timeout_ms: DEFAULT_TIMEOUT_MS,
-            default_max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            allowed_env: vec![
-                ("PATH".to_owned(), default_search_path()),
-                ("HOME".to_owned(), home_str),
-                ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
-                ("LC_ALL".to_owned(), CHILD_LOCALE.to_owned()),
-                ("TERM".to_owned(), "dumb".to_owned()),
-            ],
-            sandbox: ShellSandbox::default(),
-            allow_network: false,
-            automatic_approval: false,
-        }
-    }
-
-    /// Use this POSIX shell instead of the one of the system. The path must be absolute.
-    pub fn with_shell_program(mut self, program: impl Into<PathBuf>) -> Self {
-        self.shell_program = Some(program.into());
-        self
-    }
-
-    /// The shell that runs the commands.
-    ///
-    /// # Errors
-    ///
-    /// Returns a text for the user that says what to install or to set. Every call fails with it.
-    pub fn check_shell(&self) -> Result<PathBuf, String> {
-        shell_program::find(self.shell_program.as_deref(), &self.workspace_dir)
-    }
-
-    /// Override the default timeout in milliseconds (clamped to `[1, MAX_TIMEOUT_MS]`).
-    pub fn with_default_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.default_timeout_ms = timeout_ms.clamp(1, MAX_TIMEOUT_MS);
-        self
-    }
-
-    /// Override the default combined output cap in bytes (clamped to `[1, MAX_OUTPUT_BYTES_CAP]`).
-    pub fn with_default_max_output_bytes(mut self, max_bytes: usize) -> Self {
-        self.default_max_output_bytes = max_bytes.clamp(1, MAX_OUTPUT_BYTES_CAP);
-        self
-    }
-
-    /// Replace the explicit environment allowlist.
-    pub fn with_allowed_env(mut self, env: Vec<(String, String)>) -> Self {
-        self.allowed_env = env;
-        self
-    }
-
-    /// Choose whether commands run in a sandbox.
-    pub fn with_sandbox(mut self, sandbox: ShellSandbox) -> Self {
-        self.sandbox = sandbox;
-        self
-    }
-
-    /// State whether calls are approved without asking the user.
-    pub fn with_automatic_approval(mut self, automatic: bool) -> Self {
-        self.automatic_approval = automatic;
-        self
-    }
-
-    /// Choose the sandbox by how the process is started. Same as [`Self::with_sandbox`].
-    pub fn with_execution_mode(self, mode: ShellExecutionMode) -> Self {
-        self.with_sandbox(match mode {
-            ShellExecutionMode::CleanEnvProcess => ShellSandbox::Off,
-            ShellExecutionMode::OsConfined => ShellSandbox::Workspace,
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ShellInput {
-    command: String,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-    #[serde(default)]
-    max_output_bytes: Option<usize>,
-    #[serde(default)]
-    working_subdir: Option<String>,
-    #[serde(default)]
-    network: bool,
-    #[serde(default)]
-    unsandboxed: bool,
-}
-
-impl ShellInput {
-    fn parse(arguments: &serde_json::Value) -> Result<Self, SdkError> {
-        Self::deserialize(arguments).map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid shell tool arguments: {error}"))
-        })
-    }
-}
-
-/// What the command of one call may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallAuthority {
-    Sandboxed { network: bool },
-    Unsandboxed,
-}
-
-impl CallAuthority {
-    const fn has_network(self) -> bool {
-        match self {
-            Self::Sandboxed { network } => network,
-            Self::Unsandboxed => true,
-        }
-    }
-
-    const fn sandbox(self) -> ShellSandbox {
-        match self {
-            Self::Sandboxed { .. } => ShellSandbox::Workspace,
-            Self::Unsandboxed => ShellSandbox::Off,
-        }
-    }
-
-    const fn files_handle(self) -> &'static str {
-        match self {
-            Self::Sandboxed { .. } => WORKSPACE_ROOT_HANDLE,
-            Self::Unsandboxed => HOST_FILESYSTEM_HANDLE,
-        }
-    }
-
-    fn capabilities(self) -> Result<Vec<CapabilitySpec>, ContractError> {
-        let files = ResourceHandleId::new(self.files_handle())?;
-        Ok(vec![
-            CapabilitySpec::ProcessSpawn {
-                allowed_program_handles: vec![ResourceHandleId::new(POSIX_SHELL_PROGRAM_HANDLE)?],
-                allow_network: self.has_network(),
-            },
-            CapabilitySpec::FsRead {
-                root_handle: files.clone(),
-                subpath: None,
-                constraints: FsConstraints {
-                    max_read_bytes: None,
-                    allow_list_dir: true,
-                    allow_subdirectories: true,
-                    allowed_extensions: Vec::new(),
-                },
-            },
-            CapabilitySpec::FsWrite {
-                root_handle: files,
-                subpath: None,
-                max_write_bytes: None,
-            },
-        ])
-    }
-
-    /// Refuse a call that asks for more than the runtime granted. An empty list comes from a
-    /// caller that does not check capabilities, because the runtime always grants the workspace.
-    fn check_granted(self, granted: &[CapabilitySpec]) -> Result<(), SdkError> {
-        if granted.is_empty() {
-            return Ok(());
-        }
-        let network_granted = granted.iter().any(|capability| {
-            matches!(
-                capability,
-                CapabilitySpec::ProcessSpawn {
-                    allow_network: true,
-                    ..
-                }
-            )
-        });
-        let files_granted = granted.iter().any(|capability| {
-            matches!(
-                capability,
-                CapabilitySpec::FsWrite { root_handle, .. }
-                    if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
-            )
-        });
-        if self.has_network() && !network_granted {
-            return Err(SdkError::CapabilityDenied(
-                "network access was not granted for this shell command".to_owned(),
-            ));
-        }
-        if self == Self::Unsandboxed && !files_granted {
-            return Err(SdkError::CapabilityDenied(
-                "running without the sandbox was not granted for this shell command".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// A command that may run once it is approved.
-struct CheckedCommand {
-    analysis: ShellCommandAnalysis,
-    authority: CallAuthority,
-    /// Full path of the shell that runs it.
-    shell: PathBuf,
-}
+use self::{
+    checks::{CheckedCommand, check_command, default_authority},
+    config::ShellInput,
+    description::{COMMAND_ARGUMENT, tool_description},
+    output::{
+        ProcessOutcome, build_background_promoted_output, build_classic_output, build_pty_output,
+        build_service_started_output, build_streaming_output, finalize_outcome,
+    },
+    spawn::{copy_state_file_to_temp, merge_env_overlay, spawn_managed_process},
+};
+use crate::{
+    jobs::{ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, ShellJobController},
+    output_sink::{DEFAULT_ARTIFACT_HEAD_BYTES, OutputSinkConfig},
+    policy::{WORKSPACE_ROOT_HANDLE, analyze_shell_command},
+    pty::{ActivePtySession, PtyControlHandle, PtyExecutionConfig},
+    sandbox::unsandboxed_env,
+    session::{
+        DirenvMode, DirenvPreflight, ShellSessionKey, ShellSessionState, ShellSessionStore,
+        apply_direnv_preflight,
+    },
+    shell_program::ShellInvocation,
+};
 
 /// When the capture of a command stops.
 #[derive(Debug, Clone, Copy)]
@@ -292,7 +64,7 @@ struct CaptureLimits {
 }
 
 /// Refuse to start a command whose call was cancelled in the meantime.
-fn check_not_cancelled(ctx: &ToolExecutionContext) -> Result<(), SdkError> {
+pub(super) fn check_not_cancelled(ctx: &ToolExecutionContext) -> Result<(), SdkError> {
     if ctx.cancel.is_cancelled() {
         return Err(SdkError::Cancelled(
             "shell command cancelled before execution".into(),
@@ -305,12 +77,40 @@ fn check_not_cancelled(ctx: &ToolExecutionContext) -> Result<(), SdkError> {
 #[derive(Debug, Clone)]
 pub struct ShellTool {
     config: ShellToolConfig,
+    sessions: Arc<ShellSessionStore>,
+    jobs: Arc<ShellJobController>,
+    direnv: Arc<DirenvPreflight>,
+    active_ptys: Arc<Mutex<BTreeMap<LogicalCallId, PtyControlHandle>>>,
+    pty_started_tx: broadcast::Sender<(LogicalCallId, PtyControlHandle)>,
 }
 
 impl ShellTool {
     /// Construct a new [`ShellTool`] with the given [`ShellToolConfig`].
     pub fn new(config: ShellToolConfig) -> Self {
-        Self { config }
+        let jobs = Arc::new(ShellJobController::new(config.job_controller.clone()));
+        Self::with_job_controller(config, jobs)
+    }
+
+    /// Construct a new [`ShellTool`] sharing an existing [`ShellJobController`]
+    /// (for example, shared with [`crate::WaitTool`]).
+    pub fn with_job_controller(config: ShellToolConfig, jobs: Arc<ShellJobController>) -> Self {
+        let sessions = Arc::new(ShellSessionStore::with_limits(
+            &config.workspace_dir,
+            config.session_limits,
+        ));
+        let direnv = Arc::new(DirenvPreflight::new(
+            &config.workspace_dir,
+            config.direnv.clone(),
+        ));
+        let (pty_started_tx, _rx) = broadcast::channel(32);
+        Self {
+            config,
+            sessions,
+            jobs,
+            direnv,
+            active_ptys: Arc::new(Mutex::new(BTreeMap::new())),
+            pty_started_tx,
+        }
     }
 
     /// Borrow the tool's configuration.
@@ -318,60 +118,37 @@ impl ShellTool {
         &self.config
     }
 
-    fn default_authority(&self) -> CallAuthority {
-        match self.config.sandbox {
-            ShellSandbox::Workspace => CallAuthority::Sandboxed {
-                network: self.config.allow_network,
-            },
-            ShellSandbox::Off => CallAuthority::Unsandboxed,
-        }
+    /// Access the persistent shell session store (when `persistent_session` is enabled).
+    pub fn session_store(&self) -> &Arc<ShellSessionStore> {
+        &self.sessions
     }
 
-    /// Analyze the command and decide what it may do. Refuses commands that cannot succeed or must
-    /// not run, before the user is asked and before any process starts.
-    fn check_command(&self, input: &ShellInput) -> Result<CheckedCommand, SdkError> {
-        if input.command.trim().is_empty() {
-            return Err(SdkError::InvalidArgument(
-                "shell command must not be empty".into(),
-            ));
-        }
-        let analysis = analyze_shell_command(&input.command);
-        if analysis.is_blocked() {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refused shell command before spawn due to blocked control characters: {}",
-                analysis.reasons.join("; ")
-            )));
-        }
-
-        if input.unsandboxed
-            && self.config.automatic_approval
-            && self.config.sandbox == ShellSandbox::Workspace
-        {
-            return Err(SdkError::CapabilityDenied(
-                "calls are approved automatically, so this command cannot leave the sandbox. Only the user can change that, with `shell_sandbox = \"off\"` in the user config.toml."
-                    .to_owned(),
-            ));
-        }
-        let authority = match self.default_authority() {
-            CallAuthority::Sandboxed { .. } if input.unsandboxed => CallAuthority::Unsandboxed,
-            CallAuthority::Sandboxed { network } => CallAuthority::Sandboxed {
-                network: network || input.network,
-            },
-            CallAuthority::Unsandboxed => CallAuthority::Unsandboxed,
-        };
-        if !SANDBOX_AVAILABLE && matches!(authority, CallAuthority::Sandboxed { .. }) {
-            return Err(no_sandbox_on_this_system());
-        }
-        shell_program::check_length(&input.command).map_err(SdkError::InvalidArgument)?;
-        let shell = self.config.check_shell().map_err(SdkError::NotFound)?;
-        Ok(CheckedCommand {
-            analysis,
-            authority,
-            shell,
-        })
+    /// Access the shared [`ShellJobController`] managing background jobs and named services.
+    pub fn job_controller(&self) -> &Arc<ShellJobController> {
+        &self.jobs
     }
 
-    fn resolve_cwd(&self, working_subdir: Option<&str>) -> Result<PathBuf, SdkError> {
+    /// Access the `direnv` `.envrc` preflight loader.
+    pub fn direnv_preflight(&self) -> &Arc<DirenvPreflight> {
+        &self.direnv
+    }
+
+    /// Look up the live [`PtyControlHandle`] for an in-flight `pty: true` invocation by typed
+    /// [`LogicalCallId`].
+    pub fn active_pty(&self, call_id: LogicalCallId) -> Option<PtyControlHandle> {
+        lock_ptys(&self.active_ptys).get(&call_id).cloned()
+    }
+
+    /// Subscribe to notifications fired as soon as a `pty: true` invocation spawns its PTY.
+    pub fn subscribe_pty_starts(&self) -> broadcast::Receiver<(LogicalCallId, PtyControlHandle)> {
+        self.pty_started_tx.subscribe()
+    }
+
+    fn resolve_cwd(
+        &self,
+        working_subdir: Option<&str>,
+        session_cwd: Option<&Path>,
+    ) -> Result<PathBuf, SdkError> {
         let base = &self.config.workspace_dir;
         if !base.is_dir() {
             return Err(SdkError::InvalidArgument(format!(
@@ -386,7 +163,23 @@ impl ShellTool {
             ))
         })?;
         match working_subdir {
-            None => Ok(canon_base),
+            None => {
+                if let Some(dir) = session_cwd {
+                    let canon_session = canonicalize(dir).map_err(|err| {
+                        SdkError::CapabilityDenied(format!(
+                            "persistent session cwd `{}` is inaccessible: {err}",
+                            dir.display()
+                        ))
+                    })?;
+                    if !canon_session.starts_with(&canon_base) {
+                        return Err(SdkError::CapabilityDenied(
+                            "persistent session cwd escapes workspace_dir".to_owned(),
+                        ));
+                    }
+                    return Ok(canon_session);
+                }
+                Ok(canon_base)
+            }
             Some(raw) => {
                 let rel = RelativeResourcePath::parse(raw)?;
                 if rel.is_root() {
@@ -432,257 +225,190 @@ impl ShellTool {
         }
     }
 
-    async fn run_process(
+    fn uses_streaming_pipeline(&self, input: &ShellInput) -> bool {
+        input.auto_background_ms.is_some()
+            || self.config.auto_background_after.is_some()
+            || self.config.scratch_dir.is_some()
+            || self.config.output_head_bytes > 0
+            || self.config.output_max_columns > 0
+            || self.config.stream_progress_chunks
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "classic execution path binds checked command, optional session/direnv state, and limits"
+    )]
+    async fn run_classic_process(
         &self,
-        input: &ShellInput,
+        command_text: &str,
         checked: &CheckedCommand,
         cwd: &Path,
         limits: CaptureLimits,
+        extra_env: Option<&[(String, String)]>,
+        session_state: Option<&ShellSessionState>,
         invocation: &ToolInvocation,
         ctx: &mut ToolExecutionContext,
-    ) -> Result<ProcessOutcome, SdkError> {
+    ) -> Result<(ProcessOutcome, Vec<(String, String)>, Option<PathBuf>), SdkError> {
         let CaptureLimits {
             timeout,
             max_output_bytes,
         } = limits;
-        let ShellInvocation { args, variable } = ShellInvocation::new(&input.command);
-        let streams = StdioConfig::NullStdinPipedOutputs;
-        let captured = match checked.authority {
-            CallAuthority::Sandboxed { network } => {
-                let domain = format!(
-                    "oms-tool-shell:session-{}:branch-{}",
-                    invocation.session_id.as_u64(),
-                    invocation.branch_id.as_u64()
-                );
-                // Keeps the private directory until the command and its processes have ended.
-                let sandbox =
-                    prepare_sandbox(&self.config, &checked.shell, cwd, domain, network).await?;
-                check_not_cancelled(ctx)?;
-                let child = spawn_confined_with_stdio(&sandbox.policy, args, streams)
-                    .map_err(|error| sandbox_error(&error))?;
-                capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled()).await
-            }
-            CallAuthority::Unsandboxed => {
-                check_not_cancelled(ctx)?;
-                let mut env = unsandboxed_env(&self.config, &checked.shell);
-                env.extend(variable.map(|(name, command)| (name.to_owned(), command.to_owned())));
-                let child = spawn_clean_env(&checked.shell, args, Some(cwd), &env, streams)
+        let (process, base_env, state_file) = spawn_managed_process(
+            &self.config,
+            command_text,
+            checked,
+            cwd,
+            extra_env,
+            session_state,
+            invocation,
+            ctx,
+        )
+        .await?;
+
+        let captured = match process {
+            ManagedProcess::Sandboxed { child, sandbox } => {
+                let cap = capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled())
+                    .await
                     .map_err(|error| {
-                        SdkError::Internal(format!("failed to spawn shell command: {error}"))
+                        SdkError::Internal(format!("failed waiting on shell child: {error}"))
                     })?;
-                capture_output(child, timeout, max_output_bytes, ctx.cancel.cancelled()).await
+                let persisted_copy = state_file
+                    .as_deref()
+                    .and_then(|src| copy_state_file_to_temp(src).ok());
+                drop(sandbox);
+                return Ok((finalize_outcome(&cap), base_env, persisted_copy));
             }
+            ManagedProcess::Unsandboxed { tree } => {
+                capture_output(tree, timeout, max_output_bytes, ctx.cancel.cancelled())
+                    .await
+                    .map_err(|error| {
+                        SdkError::Internal(format!("failed waiting on shell child: {error}"))
+                    })?
+            }
+        };
+        Ok((finalize_outcome(&captured), base_env, state_file))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "interactive PTY run binds size, limits, session/direnv env, and execution context"
+    )]
+    async fn run_pty_command(
+        &self,
+        command_text: &str,
+        checked: &CheckedCommand,
+        pty_size: PtySize,
+        cwd: &Path,
+        limits: CaptureLimits,
+        extra_env: Option<&[(String, String)]>,
+        session_state: Option<&ShellSessionState>,
+        invocation: &ToolInvocation,
+        ctx: &mut ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let mut env = unsandboxed_env(&self.config, &checked.shell);
+        if let Some(overlay) = extra_env {
+            merge_env_overlay(&mut env, overlay, false);
         }
-        .map_err(|error| SdkError::Internal(format!("failed waiting on shell child: {error}")))?;
-        Ok(finalize_outcome(&captured))
-    }
-}
-
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is reported as its own result field"
-)]
-struct ProcessOutcome {
-    exit_code: Option<i32>,
-    timed_out: bool,
-    cancelled: bool,
-    stdout: String,
-    stderr: String,
-    stdout_bytes: u64,
-    stderr_bytes: u64,
-    truncated: bool,
-    /// A background process still held the output open when collection stopped.
-    output_incomplete: bool,
-}
-
-/// The kept part of a stream without a character that the output limit cut in two.
-fn without_cut_character(kept: &[u8], seen_bytes: u64) -> &[u8] {
-    let is_cut = u64::try_from(kept.len()).is_ok_and(|kept| kept < seen_bytes);
-    let rest = kept
-        .utf8_chunks()
-        .last()
-        .map_or(&[][..], |chunk| chunk.invalid());
-    let is_unfinished = str::from_utf8(rest).is_err_and(|error| error.error_len().is_none());
-    if is_cut && is_unfinished {
-        kept.strip_suffix(rest).unwrap_or(kept)
-    } else {
-        kept
-    }
-}
-
-/// Remove terminal control sequences from program output. A carriage return that redraws a line,
-/// as in a progress display, becomes a line break so that the texts stay apart.
-fn plain_text(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
-    if text.contains('\r') {
-        sanitize_terminal_text(&text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        sanitize_terminal_text(&text)
-    }
-}
-
-/// Texts in the output of a failed command that can come from the limits of the sandbox.
-const SANDBOX_ERROR_TEXTS: &[&str] = &[
-    "Permission denied",
-    "permission denied",
-    "Operation not permitted",
-    "EACCES",
-    "EPERM",
-    "Could not resolve",
-    "Couldn't resolve",
-    "name resolution",
-    "ENOTFOUND",
-    "EAI_AGAIN",
-];
-
-/// Explain the sandbox after a failure that it may have caused.
-fn sandbox_hint(
-    outcome: &ProcessOutcome,
-    analysis: &ShellCommandAnalysis,
-    authority: CallAuthority,
-    automatic_approval: bool,
-) -> Option<String> {
-    let CallAuthority::Sandboxed { network } = authority else {
-        return None;
-    };
-    let failed = outcome.exit_code != Some(0) && !outcome.timed_out;
-    let may_be_sandbox = (analysis.network_program.is_some() && !network)
-        || SANDBOX_ERROR_TEXTS
-            .iter()
-            .any(|text| outcome.stderr.contains(text) || outcome.stdout.contains(text));
-    if !failed || !may_be_sandbox {
-        return None;
-    }
-    let no_network = if network { "" } else { "it has no network, " };
-    let advice = match (network, automatic_approval) {
-        (false, false) => {
-            " If the command needs more, set \"network\": true or \"unsandboxed\": true."
+        if let Some(state) = session_state {
+            env = state.merge_into_env(&env, false);
         }
-        (false, true) => " If the command needs the network, set \"network\": true.",
-        (true, false) => " If the command needs more, set \"unsandboxed\": true.",
-        (true, true) => "",
-    };
-    Some(format!(
-        "[the sandbox may have caused this error: {no_network}only the workspace and TMPDIR are writable, and other files of the user are hidden.{advice}]"
-    ))
-}
+        let ShellInvocation { args, variable } = ShellInvocation::new(command_text);
+        env.extend(variable.map(|(name, val)| (name.to_owned(), val.to_owned())));
+        let args_owned: Vec<String> = args.into_iter().map(ToOwned::to_owned).collect();
 
-fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
-    let (exit_code, timed_out, cancelled, output_incomplete) = match captured.end {
-        CaptureEnd::Exited {
-            status,
-            output_incomplete,
-        } => (status.code(), false, false, output_incomplete),
-        CaptureEnd::TimedOut => (None, true, false, false),
-        CaptureEnd::Cancelled => (None, false, true, false),
-    };
-    ProcessOutcome {
-        exit_code,
-        timed_out,
-        cancelled,
-        stdout: plain_text(without_cut_character(
-            &captured.stdout,
-            captured.stdout_seen_bytes,
-        )),
-        stderr: plain_text(without_cut_character(
-            &captured.stderr,
-            captured.stderr_seen_bytes,
-        )),
-        stdout_bytes: captured.stdout_seen_bytes,
-        stderr_bytes: captured.stderr_seen_bytes,
-        truncated: captured.truncated,
-        output_incomplete,
-    }
-}
-
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "writing to a String cannot fail"
-)]
-fn build_output(
-    outcome: &ProcessOutcome,
-    analysis: &ShellCommandAnalysis,
-    authority: CallAuthority,
-    cwd: &Path,
-    timeout_ms: u64,
-    max_output_bytes: usize,
-    automatic_approval: bool,
-) -> ToolOutput {
-    let mut rendered = String::new();
-    if !outcome.stdout.is_empty() {
-        rendered.push_str(&outcome.stdout);
-    }
-    if !outcome.stderr.is_empty() {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered.push_str("[stderr]\n");
-        rendered.push_str(&outcome.stderr);
-    }
-    if outcome.timed_out {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        let _ = write!(
-            rendered,
-            "[command timed out after {timeout_ms}ms and was terminated]"
+        let sink_config = self.build_sink_config(
+            limits.max_output_bytes,
+            Some(format!("pty-{}", invocation.logical_call_id.as_u64())),
         );
-    }
-    if outcome.truncated {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
+        let pty_cfg = PtyExecutionConfig {
+            size: pty_size,
+            timeout: limits.timeout,
+            input_wait: self.config.pty_input_wait,
+            output_sink: sink_config,
+            ..PtyExecutionConfig::default()
+        };
+
+        let session = ActivePtySession::spawn(&checked.shell, &args_owned, cwd, &env, pty_cfg)?;
+        let control = session.control();
+        let _guard = ActivePtyRegistryGuard::register(
+            Arc::clone(&self.active_ptys),
+            invocation.logical_call_id,
+            control.clone(),
+        );
+        drop(
+            self.pty_started_tx
+                .send((invocation.logical_call_id, control)),
+        );
+
+        let outcome = session
+            .wait_with_progress(ctx.cancel.clone(), Some(&ctx.progress))
+            .await?;
+
+        if outcome.cancelled {
+            return Err(SdkError::Cancelled(
+                "PTY shell command cancelled and terminated".to_owned(),
+            ));
         }
-        let _ = write!(rendered, "[output truncated to {max_output_bytes} bytes]");
-    }
-    let is_error = outcome.timed_out || outcome.exit_code != Some(0);
-    if rendered.is_empty() && is_error {
-        rendered = format!("shell command exited with code {:?}", outcome.exit_code);
-    }
-    if outcome.output_incomplete {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered.push_str(match authority {
-            CallAuthority::Sandboxed { .. } => {
-                "[output may be incomplete: a background process was still running and was stopped]"
-            }
-            CallAuthority::Unsandboxed => {
-                "[output may be incomplete: a background process was still running]"
-            }
-        });
-    }
-    if let Some(hint) = sandbox_hint(outcome, analysis, authority, automatic_approval) {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
-        }
-        rendered.push_str(&hint);
+
+        Ok(build_pty_output(
+            &outcome,
+            &checked.analysis,
+            checked.authority,
+            cwd,
+            u64::try_from(limits.timeout.as_millis()).unwrap_or(MAX_TIMEOUT_MS),
+            limits.max_output_bytes,
+            &checked.extra,
+        ))
     }
 
-    let details_json = serde_json::json!({
-        "exit_code": outcome.exit_code,
-        "timed_out": outcome.timed_out,
-        "truncated": outcome.truncated,
-        "output_incomplete": outcome.output_incomplete,
-        "stdout": outcome.stdout,
-        "stderr": outcome.stderr,
-        "stdout_bytes": outcome.stdout_bytes,
-        "stderr_bytes": outcome.stderr_bytes,
-        "max_output_bytes": max_output_bytes,
-        "timeout_ms": timeout_ms,
-        "cwd": cwd.to_string_lossy(),
-        "sandbox": authority.sandbox().as_str(),
-        "network": authority.has_network(),
-        "approval_severity": analysis.severity,
-        "requires_explicit_prompt": analysis.requires_explicit_prompt,
-        "reasons": analysis.reasons,
-    });
-
-    ToolOutput {
-        content_blocks: vec![ContentBlock::Text { text: rendered }],
-        details_json,
-        is_error,
-        artifacts: Vec::new(),
+    fn build_sink_config(
+        &self,
+        max_output_bytes: usize,
+        artifact_id: Option<String>,
+    ) -> OutputSinkConfig {
+        let mut cfg = OutputSinkConfig {
+            inline_max_bytes: max_output_bytes,
+            head_bytes: self.config.output_head_bytes,
+            max_columns: self.config.output_max_columns,
+            collapse_carriage_returns: false,
+            artifact_max_bytes: self.config.output_artifact_max_bytes,
+            artifact_head_bytes: DEFAULT_ARTIFACT_HEAD_BYTES,
+            scratch_dir: self.config.scratch_dir.clone(),
+            artifact_id,
+        };
+        if cfg.scratch_dir.is_none() {
+            cfg.artifact_max_bytes = 0;
+        }
+        cfg
     }
+}
+
+struct ActivePtyRegistryGuard {
+    map: Arc<Mutex<BTreeMap<LogicalCallId, PtyControlHandle>>>,
+    call_id: LogicalCallId,
+}
+
+impl ActivePtyRegistryGuard {
+    fn register(
+        map: Arc<Mutex<BTreeMap<LogicalCallId, PtyControlHandle>>>,
+        call_id: LogicalCallId,
+        handle: PtyControlHandle,
+    ) -> Self {
+        lock_ptys(&map).insert(call_id, handle);
+        Self { map, call_id }
+    }
+}
+
+impl Drop for ActivePtyRegistryGuard {
+    fn drop(&mut self) {
+        lock_ptys(&self.map).remove(&self.call_id);
+    }
+}
+
+fn lock_ptys(
+    mutex: &Mutex<BTreeMap<LogicalCallId, PtyControlHandle>>,
+) -> MutexGuard<'_, BTreeMap<LogicalCallId, PtyControlHandle>> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[async_trait]
@@ -692,8 +418,7 @@ impl Tool for ShellTool {
             clippy::expect_used,
             reason = "the handles are short, non-empty constants without NUL bytes"
         )]
-        let required_capabilities = self
-            .default_authority()
+        let required_capabilities = default_authority(&self.config)
             .capabilities()
             .expect("static handles are valid");
 
@@ -732,6 +457,45 @@ impl Tool for ShellTool {
                     "unsandboxed": {
                         "type": "boolean",
                         "description": "Set to true only if the command cannot work in the sandbox. It then runs with all rights of the user, who is asked to approve it. Refused if calls are approved automatically. No effect if the sandbox is off."
+                    },
+                    "pty": {
+                        "type": "boolean",
+                        "description": "Run the command attached to an interactive pseudoterminal (PTY) supporting live resize, input passthrough, and input-wait detection. Requires unsandboxed execution."
+                    },
+                    "pty_cols": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32_767,
+                        "description": "Optional initial PTY width in columns (default 80)."
+                    },
+                    "pty_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32_767,
+                        "description": "Optional initial PTY height in rows (default 24)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 48,
+                        "description": "Start a long-lived named background service under this identifier (1-48 chars of [A-Za-z0-9._-])."
+                    },
+                    "ready": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Optional readiness probe for a named service (`port` TCP probe and/or `log` stdout regex).",
+                        "properties": {
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65_535 },
+                            "host": { "type": "string", "minLength": 1 },
+                            "log": { "type": "string", "minLength": 1 },
+                            "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300_000 }
+                        }
+                    },
+                    "auto_background_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TIMEOUT_MS,
+                        "description": "Optional foreground wait threshold in milliseconds before promoting a long-running command to a managed background job."
                     }
                 },
                 "required": ["command"]
@@ -749,13 +513,10 @@ impl Tool for ShellTool {
         &self,
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let checked = self.check_command(&ShellInput::parse(arguments)?)?;
+        let checked = check_command(&self.config, &ShellInput::parse(arguments)?)?;
         Ok(checked.authority.capabilities()?)
     }
 
-    /// A command that is known to write files waits for earlier commands of the batch, and later
-    /// ones wait for it. All others run side by side, so that several builds or searches do not
-    /// queue up.
     fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
         let input = ShellInput::parse(arguments).ok()?;
         let workspace = vec![ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).ok()?];
@@ -785,12 +546,12 @@ impl Tool for ShellTool {
 
         let input = ShellInput::parse(&invocation.arguments_json)?;
 
-        // 1. Analyze command risk BEFORE spawning any process!
-        let checked = self.check_command(&input)?;
+        // 1. Analyze command risk & apply all policy guards BEFORE spawning any process!
+        let mut checked = check_command(&self.config, &input)?;
         let authority = checked.authority;
         authority.check_granted(&invocation.granted_capabilities)?;
 
-        // 2. Validate bounded timeout, output cap, and optional relative subdir.
+        // 2. Validate bounded timeout and output cap.
         let timeout_ms = match input.timeout_ms {
             None => self.config.default_timeout_ms,
             Some(0) => {
@@ -807,7 +568,48 @@ impl Tool for ShellTool {
             }
             Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
         };
-        let cwd = self.resolve_cwd(input.working_subdir.as_deref())?;
+
+        // 3. Load optional persistent shell session state and resolve confined `cwd`.
+        let session_key = ShellSessionKey::new(invocation.session_id, invocation.branch_id);
+        let mut session_state = if self.config.persistent_session {
+            Some(self.sessions.get_or_create(session_key)?)
+        } else {
+            None
+        };
+        let cwd = self.resolve_cwd(
+            input.working_subdir.as_deref(),
+            session_state.as_ref().map(ShellSessionState::cwd),
+        )?;
+
+        // 4. Optional `direnv` `.envrc` preflight hook.
+        let mut command_to_run = checked.effective_command.clone();
+        let mut direnv_overlay: Option<Vec<(String, String)>> = None;
+        if self.config.direnv.mode == DirenvMode::Auto {
+            let preflight_env = self.config.allowed_env.clone();
+            if let Some(diff) = self
+                .direnv
+                .load(
+                    &cwd,
+                    Some(Duration::from_millis(timeout_ms)),
+                    &preflight_env,
+                )
+                .await?
+            {
+                checked.extra.direnv_source = Some(diff.source_file.to_string_lossy().into_owned());
+                let session_overrides: Vec<(String, String)> =
+                    session_state.as_ref().map_or_default(|state| {
+                        state
+                            .exported_env()
+                            .iter()
+                            .map(|(key, val)| (key.clone(), val.clone()))
+                            .collect()
+                    });
+                let (prefixed_cmd, merged_diff_env) =
+                    apply_direnv_preflight(&command_to_run, &diff, &session_overrides);
+                command_to_run = prefixed_cmd;
+                direnv_overlay = Some(merged_diff_env);
+            }
+        }
 
         ctx.progress
             .emit(
@@ -817,24 +619,193 @@ impl Tool for ShellTool {
             )
             .await?;
 
-        let outcome = self
-            .run_process(
-                &input,
+        let limits = CaptureLimits {
+            timeout: Duration::from_millis(timeout_ms),
+            max_output_bytes,
+        };
+
+        // 5. Route to Named Service / PTY / Streaming+Auto-Background / Classic path.
+        if let Some(service_name) = checked.service_name.clone() {
+            let (process, _base_env, _state_file) = spawn_managed_process(
+                &self.config,
+                &command_to_run,
                 &checked,
                 &cwd,
-                CaptureLimits {
-                    timeout: Duration::from_millis(timeout_ms),
-                    max_output_bytes,
-                },
+                direnv_overlay.as_deref(),
+                session_state.as_ref(),
+                &invocation,
+                &ctx,
+            )
+            .await?;
+            let max_lifetime = input
+                .timeout_ms
+                .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)));
+            let sink_config =
+                self.build_sink_config(max_output_bytes, Some(format!("svc-{service_name}")));
+            let snapshot = self
+                .jobs
+                .start_named_service(
+                    service_name,
+                    invocation.session_id,
+                    invocation.branch_id,
+                    command_to_run,
+                    cwd,
+                    process,
+                    checked.readiness.clone(),
+                    max_lifetime,
+                    sink_config,
+                    ctx.cancel.clone(),
+                )
+                .await?;
+            return Ok(build_service_started_output(
+                &snapshot,
+                &checked.analysis,
+                authority,
+                &checked.extra,
+            ));
+        }
+
+        if let Some(pty_size) = checked.pty_size {
+            return self
+                .run_pty_command(
+                    &command_to_run,
+                    &checked,
+                    pty_size,
+                    &cwd,
+                    limits,
+                    direnv_overlay.as_deref(),
+                    session_state.as_ref(),
+                    &invocation,
+                    &mut ctx,
+                )
+                .await;
+        }
+
+        if self.uses_streaming_pipeline(&input) {
+            let auto_bg = input
+                .auto_background_ms
+                .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)))
+                .or(self.config.auto_background_after);
+            let (process, base_env, state_file) = spawn_managed_process(
+                &self.config,
+                &command_to_run,
+                &checked,
+                &cwd,
+                direnv_overlay.as_deref(),
+                session_state.as_ref(),
+                &invocation,
+                &ctx,
+            )
+            .await?;
+            let sink_config = self.build_sink_config(max_output_bytes, None);
+            let spec = ProcessLaunchSpec {
+                session_id: invocation.session_id,
+                branch_id: invocation.branch_id,
+                command: command_to_run.clone(),
+                cwd: cwd.clone(),
+                timeout: limits.timeout,
+                auto_background_after: auto_bg,
+                sink_config,
+                stream_progress: self.config.stream_progress_chunks,
+            };
+            let result = self
+                .jobs
+                .run_or_background(
+                    process,
+                    spec,
+                    ctx.cancel.clone(),
+                    Some(ctx.progress.clone()),
+                )
+                .await?;
+
+            match result {
+                ForegroundOrBackground::Backgrounded(snapshot) => {
+                    if let Some(path) = state_file {
+                        drop(std::fs::remove_file(path));
+                    }
+                    return Ok(build_background_promoted_output(
+                        &snapshot,
+                        &checked.analysis,
+                        authority,
+                        &checked.extra,
+                    ));
+                }
+                ForegroundOrBackground::Completed(outcome) => {
+                    if outcome.cancelled {
+                        if let Some(path) = state_file {
+                            drop(std::fs::remove_file(path));
+                        }
+                        return Err(SdkError::Cancelled(
+                            "shell command cancelled and terminated".into(),
+                        ));
+                    }
+                    if let (Some(state), Some(path)) = (session_state.as_mut(), state_file) {
+                        if !outcome.timed_out {
+                            let report =
+                                state.apply_captured_state_file(&path, &base_env, &command_to_run);
+                            checked.extra.session_report = Some(report);
+                            self.sessions.save(session_key, state.clone());
+                        }
+                        drop(std::fs::remove_file(path));
+                    }
+                    let total_bytes = outcome.stdout_bytes.saturating_add(outcome.stderr_bytes);
+                    ctx.progress
+                        .emit(
+                            format!(
+                                "shell command finished (exit={:?}, timed_out={}, truncated={})",
+                                outcome.exit_code, outcome.timed_out, outcome.summary.truncated
+                            ),
+                            Some(total_bytes),
+                            None,
+                        )
+                        .await?;
+                    let reported_cwd = session_state
+                        .as_ref()
+                        .map_or(cwd.as_path(), ShellSessionState::cwd);
+                    return Ok(build_streaming_output(
+                        &outcome,
+                        &checked.analysis,
+                        authority,
+                        reported_cwd,
+                        timeout_ms,
+                        max_output_bytes,
+                        self.config.automatic_approval,
+                        &checked.extra,
+                    ));
+                }
+            }
+        }
+
+        // Classic fast path preserving 100% existing behavior for all baseline tests.
+        let (outcome, base_env, state_file) = self
+            .run_classic_process(
+                &command_to_run,
+                &checked,
+                &cwd,
+                limits,
+                direnv_overlay.as_deref(),
+                session_state.as_ref(),
                 &invocation,
                 &mut ctx,
             )
             .await?;
 
         if outcome.cancelled {
+            if let Some(path) = state_file {
+                drop(std::fs::remove_file(path));
+            }
             return Err(SdkError::Cancelled(
                 "shell command cancelled and terminated".into(),
             ));
+        }
+
+        if let (Some(state), Some(path)) = (session_state.as_mut(), state_file) {
+            if !outcome.timed_out {
+                let report = state.apply_captured_state_file(&path, &base_env, &command_to_run);
+                checked.extra.session_report = Some(report);
+                self.sessions.save(session_key, state.clone());
+            }
+            drop(std::fs::remove_file(path));
         }
 
         let total_bytes = outcome.stdout_bytes.saturating_add(outcome.stderr_bytes);
@@ -849,21 +820,25 @@ impl Tool for ShellTool {
             )
             .await?;
 
-        Ok(build_output(
+        let reported_cwd = session_state
+            .as_ref()
+            .map_or(cwd.as_path(), ShellSessionState::cwd);
+        Ok(build_classic_output(
             &outcome,
             &checked.analysis,
             authority,
-            &cwd,
+            reported_cwd,
             timeout_ms,
             max_output_bytes,
             self.config.automatic_approval,
+            &checked.extra,
         ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::output::without_cut_character;
 
     #[test]
     fn a_character_that_the_limit_cut_is_left_out() {
@@ -871,7 +846,6 @@ mod tests {
         for (kept, seen_bytes, expected) in [
             (&text[..3], 4, &text[..1]),
             (&text[..4], 9, &text[..4]),
-            // The program itself wrote half a character, or bytes that are no text.
             (&text[..3], 3, &text[..3]),
             (&[b'a', 0xff], 9, &[b'a', 0xff]),
         ] {
