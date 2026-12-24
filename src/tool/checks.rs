@@ -1,6 +1,6 @@
 //! Pre-spawn command analysis, authority checks, and policy guards for [`super::ShellTool`].
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use oms_contracts::{
     CapabilitySpec, ContractError, FsConstraints, HOST_FILESYSTEM_HANDLE, ResourceHandleId,
@@ -25,7 +25,7 @@ use crate::{
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
         DirenvMode, DirenvTrustPolicy, ShellSessionState, is_safe_alias_name, posix_single_quote,
-        replay::{expand_session_aliases, extract_function_body, validate_function_definition},
+        replay::{expand_session_aliases, validate_and_extract_function},
     },
     shell_program,
 };
@@ -453,14 +453,9 @@ pub(super) fn check_session_replay(
         snippets.push(body.clone());
     }
     for (name, def) in session.functions() {
-        let valid_def = validate_function_definition(name, def).map_err(|err| {
+        let (valid_def, inner_body) = validate_and_extract_function(name, def).map_err(|err| {
             SdkError::CapabilityDenied(format!(
                 "refused replaying invalid persisted shell function `{name}`: {err}"
-            ))
-        })?;
-        let inner_body = extract_function_body(name, &valid_def).map_err(|err| {
-            SdkError::CapabilityDenied(format!(
-                "refused extracting body of persisted shell function `{name}`: {err}"
             ))
         })?;
         snippets.push(valid_def);
@@ -567,16 +562,20 @@ pub(super) fn check_session_replay(
                         )?;
                     }
                 }
-                for (fn_name, fn_body) in &function_bodies {
-                    if command_references_ident(&expanded_command, fn_name) && !fn_body.is_empty() {
-                        let body_analysis = analyze_shell_command(fn_body);
-                        let body_decision = policy.evaluate(fn_body, &body_analysis);
-                        if !matches!(body_decision, BashPatternDecision::Allow { .. }) {
-                            apply_stricter_pattern_decision(
-                                &mut checked.analysis,
-                                &mut checked.extra,
-                                body_decision,
-                            )?;
+                let reachable_functions =
+                    collect_reachable_functions(&expanded_command, &function_bodies);
+                for fn_idx in reachable_functions {
+                    if let Some((_, fn_body)) = function_bodies.get(fn_idx) {
+                        if !fn_body.is_empty() {
+                            let body_analysis = analyze_shell_command(fn_body);
+                            let body_decision = policy.evaluate(fn_body, &body_analysis);
+                            if !matches!(body_decision, BashPatternDecision::Allow { .. }) {
+                                apply_stricter_pattern_decision(
+                                    &mut checked.analysis,
+                                    &mut checked.extra,
+                                    body_decision,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -701,6 +700,35 @@ fn apply_stricter_pattern_decision(
         BashPatternDecision::Allow { .. } => {}
     }
     Ok(())
+}
+
+fn collect_reachable_functions(
+    expanded_command: &str,
+    function_bodies: &[(String, String)],
+) -> Vec<usize> {
+    let mut visited = BTreeSet::new();
+    let mut queue = Vec::new();
+    for (idx, (fn_name, _)) in function_bodies.iter().enumerate() {
+        if command_references_ident(expanded_command, fn_name) && visited.insert(idx) {
+            queue.push(idx);
+        }
+    }
+    let mut cursor = 0usize;
+    while let Some(&current_idx) = queue.get(cursor) {
+        cursor = cursor.saturating_add(1);
+        let Some((_, current_body)) = function_bodies.get(current_idx) else {
+            continue;
+        };
+        for (next_idx, (fn_name, _)) in function_bodies.iter().enumerate() {
+            if !visited.contains(&next_idx)
+                && command_references_ident(current_body, fn_name)
+                && visited.insert(next_idx)
+            {
+                queue.push(next_idx);
+            }
+        }
+    }
+    queue
 }
 
 fn command_references_ident(command: &str, ident: &str) -> bool {

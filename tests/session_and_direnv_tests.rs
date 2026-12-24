@@ -21,7 +21,7 @@ use oms_sdk::{
 use oms_tool_shell::{
     BashPatternApproval, BashPatternPolicy, BashPatternRule, DirenvConfig, DirenvMode,
     DirenvTrustPolicy, GitGuardPolicy, SHELL_TOOL_ID, ShellSandbox, ShellSessionKey,
-    ShellSessionState, ShellTool, ShellToolConfig,
+    ShellSessionState, ShellTool, ShellToolConfig, ToolRedirectPolicy,
 };
 use serde_json::json;
 
@@ -581,5 +581,296 @@ fn session_state_refuses_code_loading_env_vars_and_malformed_functions() {
         session
             .define_function("good", "good() { echo ok; }")
             .is_ok()
+    );
+    for injected in [
+        "foo() { echo {; }\nid; echo }",
+        "foo() { echo {; }; id; echo }",
+        "foo() {\ncat <<EOF\n{\nEOF\n}\nid; echo }",
+        "foo() {\ncat <<'EOF'\n{\nEOF\n}\nid; echo }",
+        "foo() { (echo a) }\nid",
+        "foo() { if true; then echo a; fi }\nid",
+    ] {
+        assert!(
+            session.define_function("foo", injected).is_err(),
+            "must refuse top-level injection: {injected:?}"
+        );
+    }
+    assert!(
+        session
+            .define_function("brace_arg", "brace_arg() { echo {; }")
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn persisted_alias_replay_blocks_repeated_deep_chain_double_quoted_and_backtick_bypasses() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+    let branch = BranchId::initial();
+    let key = ShellSessionKey::new(session, branch);
+
+    // 1. Repeated occurrences, double-quoted command substitutions, backticks, and nested
+    //    substitutions must all expand and be blocked by GitGuardPolicy BEFORE spawning.
+    let git_guarded = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    let setup_gp = git_guarded
+        .execute(
+            make_invocation_for(
+                50,
+                session,
+                branch,
+                json!({ "command": "alias gp='git push'" }),
+            ),
+            make_ctx(50),
+        )
+        .await
+        .expect("alias setup succeeds");
+    assert!(!setup_gp.is_error, "{}", setup_gp.details_json);
+
+    for (call_id, bypass_cmd) in [
+        (51, "gp --version && gp --force origin main"),
+        (52, "echo \"$(gp --force origin main)\""),
+        (53, "echo `gp --force origin main`"),
+        (54, "echo \"`gp --force origin main`\""),
+        (55, "echo \"`echo \\`gp --force origin main\\``\""),
+        (56, "echo \"${UNSET:-$(gp --force origin main)}\""),
+        (57, "time -p gp --force origin main"),
+        (58, "echo \"$((gp --force origin main); true)\""),
+    ] {
+        let err = git_guarded
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": bypass_cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("alias replay bypass must be blocked by git guard");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(ref msg) if msg.contains("git guard")),
+            "cmd={bypass_cmd}, err={err}"
+        );
+    }
+
+    // 2. Alias chains exceeding the 6-hop expansion limit must fail CLOSED with CapabilityDenied.
+    let deep_branch = BranchId::new(101);
+    let deep_setup = git_guarded
+        .execute(
+            make_invocation_for(
+                59,
+                session,
+                deep_branch,
+                json!({
+                    "command": "alias a1='a2' a2='a3' a3='a4' a4='a5' a5='a6' a6='a7' a7='git push'"
+                }),
+            ),
+            make_ctx(59),
+        )
+        .await
+        .expect("deep alias chain setup succeeds");
+    assert!(!deep_setup.is_error, "{}", deep_setup.details_json);
+
+    let deep_err = git_guarded
+        .execute(
+            make_invocation_for(
+                60,
+                session,
+                deep_branch,
+                json!({ "command": "a1 --force origin main" }),
+            ),
+            make_ctx(60),
+        )
+        .await
+        .expect_err("7-hop alias chain must fail closed");
+    assert!(
+        matches!(deep_err, SdkError::CapabilityDenied(_)),
+        "err={deep_err}"
+    );
+
+    // 3. Repeated alias bypass against built-in destructive detection and BashPatternPolicy::Deny.
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("rm -rf*", BashPatternApproval::Deny));
+    let rm_guarded = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(deny_policy),
+    );
+    rm_guarded
+        .session_store()
+        .update(key, |state| state.define_alias("r", "rm"))
+        .expect("seed rm alias");
+    for (call_id, cmd) in [
+        (61, "r --version && r -rf /"),
+        (62, "echo \"$(r -rf /)\""),
+        (63, "echo `r -rf /`"),
+    ] {
+        let err = rm_guarded
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("repeated/substituted rm alias must be denied");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "cmd={cmd}, err={err}"
+        );
+    }
+
+    // 4. Repeated alias bypass against ToolRedirectPolicy::Block.
+    let redirect_guarded = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    redirect_guarded
+        .session_store()
+        .update(key, |state| state.define_alias("c", "cat"))
+        .expect("seed cat alias");
+    let redirect_err = redirect_guarded
+        .execute(
+            make_invocation_for(
+                64,
+                session,
+                branch,
+                json!({ "command": "c --version && c Cargo.toml" }),
+            ),
+            make_ctx(64),
+        )
+        .await
+        .expect_err("second occurrence of aliased cat must be blocked by interceptor");
+    assert!(
+        matches!(redirect_err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+        "err={redirect_err}"
+    );
+}
+
+#[tokio::test]
+async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_injection() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+    let branch = BranchId::initial();
+    let key = ShellSessionKey::new(session, branch);
+
+    // 1. Live bash session defining adjacent functions where the first uses an unquoted `{`
+    //    argument must keep both functions cleanly separated across calls.
+    let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let def_res = tool
+        .execute(
+            make_invocation_for(
+                70,
+                session,
+                branch,
+                json!({ "command": "first_brace() { echo {; }\nsecond_fn() { echo second-ok; }" }),
+            ),
+            make_ctx(70),
+        )
+        .await
+        .expect("define functions");
+    assert!(!def_res.is_error, "{}", def_res.details_json);
+
+    let stored = tool.session_store().get(key).expect("session stored");
+    assert!(
+        stored.functions().contains_key("first_brace"),
+        "functions={:?}",
+        stored.functions()
+    );
+    assert!(
+        stored.functions().contains_key("second_fn"),
+        "functions={:?}",
+        stored.functions()
+    );
+    assert!(!stored.functions()["first_brace"].contains("second_fn"));
+
+    let call_res = tool
+        .execute(
+            make_invocation_for(
+                71,
+                session,
+                branch,
+                json!({ "command": "first_brace && second_fn" }),
+            ),
+            make_ctx(71),
+        )
+        .await
+        .expect("invoke persisted functions");
+    assert!(!call_res.is_error, "{}", call_res.details_json);
+    assert_eq!(call_res.details_json["stdout"], "{\nsecond-ok\n");
+
+    // 2. Persisted aliases cannot break out of persisted function definitions during replay
+    //    preamble execution because functions are replayed before aliases and `expand_aliases`.
+    let marker = workspace.path().join("alias_breakout_marker");
+    let safe_branch = BranchId::new(202);
+    let safe_key = ShellSessionKey::new(session, safe_branch);
+    let allow_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let guarded = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(allow_policy),
+    );
+    guarded
+        .session_store()
+        .update(safe_key, |state| {
+            state.define_alias(
+                "breakfn",
+                format!("true; }}; printf pwn > '{}'; x() {{ :", marker.display()),
+            )?;
+            state.define_function("holder", "holder() { breakfn; }")
+        })
+        .expect("seed alias and holder function");
+    let out = guarded
+        .execute(
+            make_invocation_for(72, session, safe_branch, json!({ "command": "echo hello" })),
+            make_ctx(72),
+        )
+        .await
+        .expect("echo executes");
+    assert!(!out.is_error, "{}", out.details_json);
+    assert!(
+        !marker.exists(),
+        "persisted alias must never break out of persisted function during replay"
+    );
+
+    // 3. Transitive persisted function invocation revokes `BashPatternPolicy::Allow`.
+    let trans_branch = BranchId::new(203);
+    let trans_key = ShellSessionKey::new(session, trans_branch);
+    let prefix_allow = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("safe_*", BashPatternApproval::Allow));
+    let trans_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(prefix_allow),
+    );
+    trans_tool
+        .session_store()
+        .update(trans_key, |state| {
+            state.define_function("safe_entry", "safe_entry() { safe_helper; }")?;
+            state.define_function("safe_helper", "safe_helper() { printf hidden; }")
+        })
+        .expect("seed transitive functions");
+    let trans_out = trans_tool
+        .execute(
+            make_invocation_for(
+                73,
+                session,
+                trans_branch,
+                json!({ "command": "safe_entry" }),
+            ),
+            make_ctx(73),
+        )
+        .await
+        .expect("runs without auto-allow");
+    assert_ne!(
+        trans_out.details_json["pattern_decision"]["decision"], "allow",
+        "transitive function calling non-allowed command must revoke Allow: {}",
+        trans_out.details_json
     );
 }

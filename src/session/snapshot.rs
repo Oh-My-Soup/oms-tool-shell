@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_safe_alias_name, is_safe_posix_ident,
-    replay::{ScanQuote, validate_function_definition},
+    replay::{extract_posix_functions, parse_declare_f_functions},
 };
 use crate::policy::detect_blocked_control_chars;
 
@@ -215,248 +215,13 @@ fn parse_alias_lines(lines: &[&str]) -> BTreeMap<String, String> {
 
 /// Parse `declare -f` / `typeset -f` output into validated `(name, definition)` pairs.
 fn parse_declare_f_lines(lines: &[&str]) -> BTreeMap<String, String> {
-    let mut funcs = BTreeMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_body = String::new();
-    let mut brace_depth: usize = 0;
-
-    for &line in lines {
-        if current_name.is_none() {
-            let trimmed = line.trim();
-            if let Some(name) = parse_function_header_name(trimmed) {
-                current_name = Some(name.to_owned());
-                current_body.clear();
-                current_body.push_str(line);
-                current_body.push('\n');
-                brace_depth = count_brace_delta(line, 0);
-                if brace_depth == 0 && trimmed.contains('{') && trimmed.ends_with('}') {
-                    if let Ok(valid) = validate_function_definition(name, &current_body) {
-                        funcs.insert(name.to_owned(), valid);
-                    }
-                    current_name = None;
-                }
-            }
-            continue;
-        }
-        current_body.push_str(line);
-        current_body.push('\n');
-        brace_depth = count_brace_delta(line, brace_depth);
-        if brace_depth == 0 && line.trim() == "}" {
-            if let Some(name) = current_name.take() {
-                if let Ok(valid) = validate_function_definition(&name, &current_body) {
-                    funcs.insert(name, valid);
-                }
-            }
-        }
-    }
-    funcs
-}
-
-fn parse_function_header_name(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("function ").unwrap_or(line).trim_start();
-    let (name_part, after) = rest.split_once("()")?;
-    let name = name_part.trim();
-    if !is_safe_posix_ident(name) {
-        return None;
-    }
-    let tail = after.trim();
-    if tail.is_empty() || tail.starts_with('{') {
-        Some(name)
-    } else {
-        None
-    }
-}
-
-fn count_brace_delta(line: &str, mut depth: usize) -> usize {
-    let chars: Vec<char> = line.chars().collect();
-    let mut quote = ScanQuote::None;
-    let mut escaped = false;
-    let mut prev_ws = true;
-    let mut idx = 0usize;
-    while let Some(&ch) = chars.get(idx) {
-        if escaped {
-            escaped = false;
-            prev_ws = false;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        match quote {
-            ScanQuote::Single => {
-                if ch == '\'' {
-                    quote = ScanQuote::None;
-                }
-                prev_ws = false;
-                idx = idx.saturating_add(1);
-            }
-            ScanQuote::AnsiSingle => {
-                if ch == '\\' {
-                    idx = idx.saturating_add(2);
-                    prev_ws = false;
-                    continue;
-                }
-                if ch == '\'' {
-                    quote = ScanQuote::None;
-                }
-                prev_ws = false;
-                idx = idx.saturating_add(1);
-            }
-            ScanQuote::Double => {
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    quote = ScanQuote::None;
-                }
-                prev_ws = false;
-                idx = idx.saturating_add(1);
-            }
-            ScanQuote::None => {
-                if ch == '\\' {
-                    escaped = true;
-                    prev_ws = false;
-                    idx = idx.saturating_add(1);
-                    continue;
-                }
-                if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'\'') {
-                    quote = ScanQuote::AnsiSingle;
-                    prev_ws = false;
-                    idx = idx.saturating_add(2);
-                    continue;
-                }
-                if ch == '\'' {
-                    quote = ScanQuote::Single;
-                    prev_ws = false;
-                    idx = idx.saturating_add(1);
-                    continue;
-                }
-                if ch == '"' {
-                    quote = ScanQuote::Double;
-                    prev_ws = false;
-                    idx = idx.saturating_add(1);
-                    continue;
-                }
-                if ch == '#' && prev_ws {
-                    break;
-                }
-                if ch == '{' {
-                    depth = depth.saturating_add(1);
-                } else if ch == '}' {
-                    depth = depth.saturating_sub(1);
-                }
-                prev_ws = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '{');
-                idx = idx.saturating_add(1);
-            }
-        }
-    }
-    depth
+    parse_declare_f_functions(lines)
 }
 
 /// Extract top-level `name() { ... }` function definitions from a POSIX command script
 /// (used as fallback on shells like `dash` that do not implement `declare -f`).
 pub(super) fn extract_posix_function_definitions(script: &str) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let chars: Vec<char> = script.chars().collect();
-    let len = chars.len();
-    let mut idx = 0usize;
-
-    while idx < len {
-        while idx < len
-            && chars
-                .get(idx)
-                .is_some_and(|ch| ch.is_whitespace() || *ch == ';')
-        {
-            idx = idx.saturating_add(1);
-        }
-        let start = idx;
-        if chars
-            .get(idx)
-            .is_none_or(|ch| !(ch.is_ascii_alphabetic() || *ch == '_'))
-        {
-            while idx < len && chars.get(idx) != Some(&'\n') && chars.get(idx) != Some(&';') {
-                idx = idx.saturating_add(1);
-            }
-            continue;
-        }
-        while idx < len
-            && chars
-                .get(idx)
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-        {
-            idx = idx.saturating_add(1);
-        }
-        let name: String = chars.get(start..idx).unwrap_or_default().iter().collect();
-        while idx < len && chars.get(idx).is_some_and(|ch| matches!(*ch, ' ' | '\t')) {
-            idx = idx.saturating_add(1);
-        }
-        if chars.get(idx..idx.saturating_add(2)) != Some(&['(', ')']) {
-            while idx < len && chars.get(idx) != Some(&'\n') && chars.get(idx) != Some(&';') {
-                idx = idx.saturating_add(1);
-            }
-            continue;
-        }
-        idx = idx.saturating_add(2);
-        while idx < len && chars.get(idx).is_some_and(|ch| ch.is_whitespace()) {
-            idx = idx.saturating_add(1);
-        }
-        if chars.get(idx) != Some(&'{') {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut quote = ScanQuote::None;
-        let mut escaped = false;
-        while let Some(&ch) = chars.get(idx) {
-            idx = idx.saturating_add(1);
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match quote {
-                ScanQuote::Single => {
-                    if ch == '\'' {
-                        quote = ScanQuote::None;
-                    }
-                }
-                ScanQuote::AnsiSingle => {
-                    if ch == '\\' {
-                        idx = idx.saturating_add(1);
-                    } else if ch == '\'' {
-                        quote = ScanQuote::None;
-                    }
-                }
-                ScanQuote::Double => {
-                    if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        quote = ScanQuote::None;
-                    }
-                }
-                ScanQuote::None => {
-                    if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '$' && chars.get(idx) == Some(&'\'') {
-                        quote = ScanQuote::AnsiSingle;
-                        idx = idx.saturating_add(1);
-                    } else if ch == '\'' {
-                        quote = ScanQuote::Single;
-                    } else if ch == '"' {
-                        quote = ScanQuote::Double;
-                    } else if ch == '{' {
-                        depth = depth.saturating_add(1);
-                    } else if ch == '}' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            let def: String =
-                                chars.get(start..idx).unwrap_or_default().iter().collect();
-                            if let Ok(valid) = validate_function_definition(&name, &def) {
-                                found.push((name, valid));
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    found
+    extract_posix_functions(script)
 }
 
 pub(super) fn extract_unset_function_names(script: &str) -> Vec<String> {
@@ -588,5 +353,46 @@ mod tests {
             "{cwd_m}\n/tmp\n{env_m}\n{alias_m}\nalias pwn='evil'\n{alias_m}\n{funcs_m}\n{footer_m}\n"
         );
         assert!(parse_state_snapshot(&spoofed, &nonce).is_none());
+    }
+
+    #[test]
+    fn declare_f_snapshot_does_not_merge_adjacent_functions_with_brace_args_or_heredocs() {
+        let nonce = generate_snapshot_nonce();
+        let cwd_m = state_marker("CWD", &nonce);
+        let env_m = state_marker("ENV", &nonce);
+        let alias_m = state_marker("ALIAS", &nonce);
+        let funcs_m = state_marker("FUNCS", &nonce);
+        let footer_m = state_marker("END", &nonce);
+
+        let snapshot = format!(
+            "{cwd_m}\n/tmp/work\n{env_m}\n{alias_m}\n{funcs_m}\n\
+             __oms_capture_state ()\n{{\n  true\n}}\n\
+             first_fn ()\n{{\n  echo {{\n}}\n\
+             heredoc_fn ()\n{{\n  cat <<EOF\n{{\nEOF\n\n}}\n\
+             second_fn ()\n{{\n  echo ok\n}}\n\
+             {footer_m}\n"
+        );
+        let parsed = parse_state_snapshot(&snapshot, &nonce).expect("parse snapshot");
+        assert!(parsed.saw_function_dump);
+        assert!(parsed.functions.contains_key("first_fn"));
+        assert!(parsed.functions.contains_key("heredoc_fn"));
+        assert!(parsed.functions.contains_key("second_fn"));
+        assert!(!parsed.functions["first_fn"].contains("heredoc_fn"));
+        assert!(!parsed.functions["heredoc_fn"].contains("second_fn"));
+    }
+
+    #[test]
+    fn posix_fallback_extraction_strips_top_level_code_after_brace_arg_or_heredoc() {
+        let from_arg = extract_posix_function_definitions("foo() { echo {; }; id; echo }");
+        assert_eq!(
+            from_arg,
+            vec![("foo".to_owned(), "foo() { echo {; }".to_owned())]
+        );
+
+        let from_heredoc =
+            extract_posix_function_definitions("foo() {\ncat <<EOF\n{\nEOF\n}\nid; echo }");
+        assert_eq!(from_heredoc.len(), 1);
+        assert_eq!(from_heredoc[0].0, "foo");
+        assert!(!from_heredoc[0].1.contains("id"));
     }
 }

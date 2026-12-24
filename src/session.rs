@@ -473,8 +473,24 @@ impl ShellSessionState {
         merged.into_iter().collect()
     }
 
-    /// Render the alias and validated function restoration preamble replayed before user commands.
-    pub(crate) fn replay_preamble(&self) -> String {
+    /// Render validated persisted function definitions (emitted before aliases and
+    /// `shopt -s expand_aliases` so persisted aliases cannot alter or break out of function
+    /// definitions during replay).
+    fn replay_functions_preamble(&self) -> String {
+        let mut preamble = String::new();
+        for (name, definition) in &self.functions {
+            if let Ok(valid) = validate_function_definition(name, definition) {
+                preamble.push_str(&valid);
+                if !valid.ends_with('\n') {
+                    preamble.push('\n');
+                }
+            }
+        }
+        preamble
+    }
+
+    /// Render validated persisted alias definitions.
+    fn replay_aliases_preamble(&self) -> String {
         let mut preamble = String::new();
         for (name, body) in &self.aliases {
             if is_safe_alias_name(name)
@@ -488,14 +504,13 @@ impl ShellSessionState {
                 preamble.push('\n');
             }
         }
-        for (name, definition) in &self.functions {
-            if let Ok(valid) = validate_function_definition(name, definition) {
-                preamble.push_str(&valid);
-                if !valid.ends_with('\n') {
-                    preamble.push('\n');
-                }
-            }
-        }
+        preamble
+    }
+
+    /// Render the validated function and alias restoration preamble replayed before user commands.
+    pub(crate) fn replay_preamble(&self) -> String {
+        let mut preamble = self.replay_functions_preamble();
+        preamble.push_str(&self.replay_aliases_preamble());
         preamble
     }
 
@@ -521,9 +536,10 @@ impl ShellSessionState {
         };
 
         let mut script = String::with_capacity(user_command.len().saturating_add(640));
-        // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
-        script.push_str("shopt -s expand_aliases 2>/dev/null || true\n");
-        script.push_str(&self.replay_preamble());
+        // Replay validated functions and define the state-capture trap BEFORE enabling alias
+        // expansion or restoring persisted aliases so aliases cannot rewrite function bodies or
+        // hijack `__oms_capture_state`.
+        script.push_str(&self.replay_functions_preamble());
         script.push_str("__oms_state_file=");
         script.push_str(&posix_single_quote(&state_file.to_string_lossy()));
         script.push('\n');
@@ -567,6 +583,9 @@ impl ShellSessionState {
         script.push_str("  exit \"$__oms_ec\"\n");
         script.push_str("}\n");
         script.push_str("trap '__oms_capture_state' EXIT\n");
+        // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
+        script.push_str("shopt -s expand_aliases 2>/dev/null || true\n");
+        script.push_str(&self.replay_aliases_preamble());
         script.push_str(user_command);
         if !user_command.ends_with('\n') {
             script.push('\n');
