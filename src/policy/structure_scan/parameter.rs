@@ -2,6 +2,7 @@
 //! of quoted parameter bodies for downstream subscript and assignment inspection.
 
 use super::{ScanFrame, Scanner, is_blank, without_continuations};
+use crate::policy::risk::AnalysisAccumulator;
 
 /// State of an open `${…}` parameter expansion frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,17 +302,14 @@ impl Scanner<'_> {
     fn close_parameter(&mut self, stage_length: usize, has_quotes: bool) {
         self.stack.pop();
         if has_quotes && self.hiding_frames == 0 {
+            let first_inner = self
+                .hidden_parameters
+                .partition_point(|hidden| hidden.offset < stage_length);
+            let inner_hidden = self.hidden_parameters.split_off(first_inner);
             if let Some(body) = self.stage.get(stage_length..) {
-                let raw_len = body.len().saturating_add(1);
-                if self.acc.charge(raw_len) {
-                    let mut raw = String::with_capacity(raw_len);
-                    raw.push_str(body);
-                    raw.push('}');
-                    for hidden in &mut self.hidden_parameters {
-                        if hidden.offset >= stage_length {
-                            hidden.offset = stage_length;
-                        }
-                    }
+                if let Some(raw) =
+                    rebuild_with_hidden_parameters(body, stage_length, &inner_hidden, '}', self.acc)
+                {
                     self.hidden_parameters.push(HiddenParameter {
                         offset: stage_length,
                         raw,
@@ -349,4 +347,50 @@ impl Scanner<'_> {
             .last_mut()
             .filter(|(frames, _)| *frames == base_frames)
     }
+}
+
+/// Rebuild a collapsed stage slice `body` (originally starting at `base_offset` in `Scanner.stage`)
+/// by splicing any enclosed `inner_hidden` `${…}` expansions back in place of `${}`, appending
+/// `closer`, and charging the reconstructed length against `acc`.
+fn rebuild_with_hidden_parameters(
+    body: &str,
+    base_offset: usize,
+    inner_hidden: &[HiddenParameter],
+    closer: char,
+    acc: &mut AnalysisAccumulator,
+) -> Option<String> {
+    let mut total_len = body.len().saturating_add(closer.len_utf8());
+    for hidden in inner_hidden {
+        let rel = hidden.offset.saturating_sub(base_offset);
+        if body.get(rel..rel.saturating_add(3)) == Some("${}") {
+            total_len = total_len.saturating_sub(3);
+        }
+        total_len = total_len.saturating_add(hidden.raw.len());
+    }
+    if !acc.charge(total_len) {
+        return None;
+    }
+    let mut rebuilt = String::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for hidden in inner_hidden {
+        let rel = hidden.offset.saturating_sub(base_offset).min(body.len());
+        if rel >= cursor {
+            if let Some(prefix) = body.get(cursor..rel) {
+                rebuilt.push_str(prefix);
+            }
+            rebuilt.push_str(&hidden.raw);
+            cursor = if body.get(rel..rel.saturating_add(3)) == Some("${}") {
+                rel.saturating_add(3)
+            } else {
+                rel
+            };
+        } else {
+            rebuilt.push_str(&hidden.raw);
+        }
+    }
+    if let Some(tail) = body.get(cursor..) {
+        rebuilt.push_str(tail);
+    }
+    rebuilt.push(closer);
+    Some(rebuilt)
 }

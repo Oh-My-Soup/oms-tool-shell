@@ -1,7 +1,10 @@
 //! Splits one pipeline stage into words, without its redirections, and expands `$IFS`.
 
+mod parameter_decode;
+
 use std::{iter::Peekable, mem, slice};
 
+pub(super) use self::parameter_decode::{decode_parameter_rhs, expand_unquoted_parameter_words};
 use super::{
     launcher::{is_env_assignment, is_variable_name},
     structure_scan::{HiddenParameter, PipelineStage, is_blank},
@@ -191,73 +194,13 @@ fn tokenize_with_parameters(stage: &str, hidden_parameters: &[HiddenParameter]) 
 
 /// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a collapsed `${…}` parameter expansion so
 /// subscript and assignment analyzers can inspect substitutions that Phase-1 word expansion
-/// exposes. Returns the decoded body and whether an ambiguous ANSI-C escape was encountered.
+/// exposes. Returns the full decoded body and whether an ambiguous ANSI-C escape was encountered.
 pub(super) fn decode_parameter_expansion(raw: &str) -> (String, bool) {
     let inner = raw
         .strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
         .unwrap_or(raw);
-    let chars: Vec<char> = inner.chars().collect();
-    let mut decoded = String::with_capacity(inner.len());
-    let mut has_ambiguous = false;
-    let mut quote = None;
-    let mut i = 0usize;
-    while let Some(&ch) = chars.get(i) {
-        let next = chars.get(i.saturating_add(1)).copied();
-        match quote {
-            Some(Quote::Single) => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    decoded.push(ch);
-                }
-                i = i.saturating_add(1);
-            }
-            Some(Quote::Double) => match (ch, next) {
-                ('"', _) => {
-                    quote = None;
-                    i = i.saturating_add(1);
-                }
-                ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
-                    decoded.push(escaped);
-                    i = i.saturating_add(2);
-                }
-                _ => {
-                    decoded.push(ch);
-                    i = i.saturating_add(1);
-                }
-            },
-            None => match (ch, next) {
-                ('\\', Some(escaped)) => {
-                    decoded.push(escaped);
-                    i = i.saturating_add(2);
-                }
-                ('\'', _) => {
-                    quote = Some(Quote::Single);
-                    i = i.saturating_add(1);
-                }
-                ('"', _) => {
-                    quote = Some(Quote::Double);
-                    i = i.saturating_add(1);
-                }
-                ('$', Some('\'')) => {
-                    let rest = chars.get(i.saturating_add(2)..).unwrap_or_default();
-                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut decoded);
-                    has_ambiguous |= ambiguous;
-                    i = i.saturating_add(2).saturating_add(consumed);
-                }
-                ('$', Some('"')) => {
-                    quote = Some(Quote::Double);
-                    i = i.saturating_add(2);
-                }
-                _ => {
-                    decoded.push(ch);
-                    i = i.saturating_add(1);
-                }
-            },
-        }
-    }
-    (decoded, has_ambiguous)
+    parameter_decode::decode_raw_word(inner, false, 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

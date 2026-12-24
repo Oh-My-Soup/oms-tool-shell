@@ -4,10 +4,13 @@
 
 use crate::policy::{
     analysis::{analyze_expansions, analyze_quoted_commands, analyze_recursive},
-    launcher::{is_variable_name, split_assignment},
+    launcher::{is_variable_name, split_assignment_with_eq},
     risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk},
     structure_scan::{HiddenParameter, PayloadSource},
-    tokenizer::{ShellToken, decode_parameter_expansion},
+    tokenizer::{
+        ShellToken, decode_parameter_expansion, decode_parameter_rhs,
+        expand_unquoted_parameter_words,
+    },
 };
 
 /// Variables that make another program load and run a file.
@@ -43,39 +46,134 @@ fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisA
     }
 }
 
-/// Inspect a collapsed `${…}` parameter expansion that stands inside an arithmetic subscript or
-/// output-redirection target, where quotes removed during word expansion still expose command
-/// substitutions.
-pub(super) fn inspect_subscript_hidden_parameter(
-    hidden: &HiddenParameter,
+/// Reconstruct byte range `start..end` of `shell_token.text` by splicing each collapsed `${…}`
+/// `HiddenParameter` in that range back in place of `${}`, returning `(full, rhs, has_ambiguous)`.
+fn reconstruct_token_slice(
+    shell_token: &ShellToken,
+    start: usize,
+    end: usize,
+) -> (String, String, bool) {
+    let slice = shell_token.text.get(start..end).unwrap_or_default();
+    let in_range: Vec<&HiddenParameter> = shell_token
+        .hidden_parameters
+        .iter()
+        .filter(|hidden| hidden.offset >= start && hidden.offset < end)
+        .collect();
+    if in_range.is_empty() {
+        let rhs = expand_unquoted_parameter_words(slice);
+        return (slice.to_owned(), rhs, false);
+    }
+
+    let mut full = String::with_capacity(slice.len());
+    let mut rhs_spliced = String::with_capacity(slice.len());
+    let mut has_ambiguous = false;
+    let mut cursor = 0usize;
+
+    for hidden in in_range {
+        let rel = hidden.offset.saturating_sub(start).min(slice.len());
+        let (decoded_full, amb_full) = decode_parameter_expansion(&hidden.raw);
+        let (decoded_rhs, amb_rhs) = decode_parameter_rhs(&hidden.raw);
+        has_ambiguous |= amb_full || amb_rhs;
+        if rel >= cursor {
+            if let Some(prefix) = slice.get(cursor..rel) {
+                full.push_str(prefix);
+                rhs_spliced.push_str(prefix);
+            }
+            full.push_str(&decoded_full);
+            rhs_spliced.push_str(&decoded_rhs);
+            cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
+                rel.saturating_add(3)
+            } else {
+                rel
+            };
+        } else {
+            full.push_str(&decoded_full);
+            rhs_spliced.push_str(&decoded_rhs);
+        }
+    }
+    if let Some(tail) = slice.get(cursor..) {
+        full.push_str(tail);
+        rhs_spliced.push_str(tail);
+    }
+    let rhs = expand_unquoted_parameter_words(&rhs_spliced);
+    (full, rhs, has_ambiguous)
+}
+
+fn analyze_subscript_candidates(
+    base: &str,
+    full: &str,
+    rhs: &str,
+    require_brackets: bool,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let (decoded, has_ambiguous) = decode_parameter_expansion(&hidden.raw);
-    if has_ambiguous {
-        acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+    let matches = if require_brackets {
+        has_command_in_brackets
+    } else {
+        has_quoted_command
+    };
+    if matches(base) {
+        analyze_expansions(base, depth + 1, acc);
     }
-    if has_quoted_command(&decoded) {
-        analyze_expansions(&decoded, depth + 1, acc);
+    if full != base && matches(full) {
+        analyze_expansions(full, depth + 1, acc);
+    }
+    if rhs != base && rhs != full && matches(rhs) {
+        analyze_expansions(rhs, depth + 1, acc);
     }
 }
 
-/// Inspect a collapsed `${…}` parameter expansion standing in the RHS value of an assignment or a
-/// plain array element.
-pub(super) fn inspect_value_hidden_parameter(
-    name: Option<&str>,
-    hidden: &HiddenParameter,
+/// Inspect a byte slice `start..end` of `shell_token` standing in an arithmetic subscript or
+/// output-redirection target, splicing collapsed `${…}` parameter expansions back into place so
+/// substitutions split across parameter boundaries are reconstructed.
+pub(super) fn inspect_subscript_slice(
+    shell_token: &ShellToken,
+    start: usize,
+    end: usize,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let (decoded, has_ambiguous) = decode_parameter_expansion(&hidden.raw);
+    let slice = shell_token.text.get(start..end).unwrap_or_default();
+    let (full, rhs, has_ambiguous) = reconstruct_token_slice(shell_token, start, end);
     if has_ambiguous {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    if name.is_some_and(holds_command) {
-        analyze_recursive(&decoded, PayloadSource::Input, depth + 1, acc);
-    } else if has_quoted_command(&decoded) {
-        analyze_quoted_commands(&decoded, depth + 1, acc);
+    analyze_subscript_candidates(slice, &full, &rhs, false, depth, acc);
+}
+
+/// Inspect a byte slice `start..end` of `shell_token` standing in an assignment RHS, plain array
+/// element, or here-string, splicing collapsed `${…}` parameter expansions back into place.
+pub(super) fn inspect_value_slice(
+    shell_token: &ShellToken,
+    start: usize,
+    end: usize,
+    name: Option<&str>,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    let slice = shell_token.text.get(start..end).unwrap_or_default();
+    let (full, rhs, has_ambiguous) = reconstruct_token_slice(shell_token, start, end);
+    if has_ambiguous {
+        acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+    }
+    if let Some(var_name) = name {
+        inspect_assignment(var_name, slice, depth, acc);
+        if full != slice {
+            inspect_assignment(var_name, &full, depth, acc);
+        }
+        if rhs != slice && rhs != full {
+            inspect_assignment(var_name, &rhs, depth, acc);
+        }
+    } else {
+        if has_quoted_command(slice) {
+            analyze_quoted_commands(slice, depth + 1, acc);
+        }
+        if full != slice && has_quoted_command(&full) {
+            analyze_quoted_commands(&full, depth + 1, acc);
+        }
+        if rhs != slice && rhs != full && has_quoted_command(&rhs) {
+            analyze_quoted_commands(&rhs, depth + 1, acc);
+        }
     }
 }
 
@@ -89,71 +187,69 @@ pub(super) fn inspect_assignment_token(
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    if let Some(eq_pos) = shell_token.text.find('=') {
+    if let Some((_, eq_pos, _)) = split_assignment_with_eq(&shell_token.text) {
         let lhs = shell_token.text.get(..eq_pos).unwrap_or_default();
         if lhs.contains('[') {
-            if has_command_in_subscript(lhs) {
-                analyze_expansions(lhs, depth + 1, acc);
-            }
-            for hidden in shell_token
-                .hidden_parameters
-                .iter()
-                .filter(|hidden| hidden.offset < eq_pos)
-            {
-                inspect_subscript_hidden_parameter(hidden, depth, acc);
-            }
+            inspect_subscript_slice(shell_token, 0, eq_pos, depth, acc);
         }
-        for hidden in shell_token
-            .hidden_parameters
-            .iter()
-            .filter(|hidden| hidden.offset > eq_pos)
-        {
-            inspect_value_hidden_parameter(Some(name), hidden, depth, acc);
+        inspect_value_slice(
+            shell_token,
+            eq_pos.saturating_add(1),
+            shell_token.text.len(),
+            Some(name),
+            depth,
+            acc,
+        );
+    } else {
+        inspect_assignment(name, value, depth, acc);
+    }
+}
+
+/// Whether byte `offset` lies inside any `[…]` bracket span in `text`.
+fn offset_in_brackets(text: &str, offset: usize) -> bool {
+    let Some(before) = text.get(..offset) else {
+        return false;
+    };
+    let Some(after) = text.get(offset..) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for ch in before.chars() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
-    inspect_assignment(name, value, depth, acc);
+    depth > 0 && after.contains(']')
 }
 
 /// Inspect a token passed to a subscript-evaluating construct (`[[`, `declare`, `printf`, `read`,
 /// `let`, `unset`, etc.), checking both direct quoted substitutions and collapsed `${…}` parameter
-/// expansions.
+/// expansions anywhere inside `[…]` brackets (including after `=` or split across `${…}`).
 pub(super) fn inspect_subscript_token(
     shell_token: &ShellToken,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    if has_command_in_subscript(&shell_token.text) {
-        analyze_expansions(&shell_token.text, depth + 1, acc);
-    }
-    let eq_pos = split_assignment(&shell_token.text).and_then(|_| shell_token.text.find('='));
+    let (full, rhs, has_ambiguous) =
+        reconstruct_token_slice(shell_token, 0, shell_token.text.len());
+    let mut flagged_ambiguous = false;
     for hidden in &shell_token.hidden_parameters {
-        let before = shell_token.text.get(..hidden.offset).unwrap_or_default();
-        let after = shell_token.text.get(hidden.offset..).unwrap_or_default();
-        let in_subscript = match eq_pos {
-            Some(pos) => {
-                hidden.offset < pos
-                    && shell_token
-                        .text
-                        .get(..pos)
-                        .is_some_and(|lhs| lhs.contains('['))
-            }
-            None => before.contains('[') && after.contains(']'),
-        };
-        let (decoded, has_ambiguous) = decode_parameter_expansion(&hidden.raw);
-        if in_subscript {
-            if has_ambiguous {
-                acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
-            }
-            if has_quoted_command(&decoded) {
-                analyze_expansions(&decoded, depth + 1, acc);
-            }
-        } else if has_command_in_subscript(&decoded) {
-            if has_ambiguous {
-                acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
-            }
+        let in_brackets = offset_in_brackets(&shell_token.text, hidden.offset);
+        let (decoded, hidden_ambiguous) = decode_parameter_expansion(&hidden.raw);
+        if hidden_ambiguous && (in_brackets || decoded.contains('[')) {
+            acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+            flagged_ambiguous = true;
+        }
+        if in_brackets && has_quoted_command(&decoded) {
             analyze_expansions(&decoded, depth + 1, acc);
         }
     }
+    if has_ambiguous && !flagged_ambiguous && (rhs.contains('[') || full.contains('[')) {
+        acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+    }
+    analyze_subscript_candidates(&shell_token.text, &full, &rhs, true, depth, acc);
 }
 
 /// Split a `[subscript]=value` or `[subscript]+=value` prefix into
@@ -269,38 +365,18 @@ fn inspect_multi_token_subscript_span(
     acc: &mut AnalysisAccumulator,
 ) {
     for tok in tokens.get(span.start_idx..span.end_idx).unwrap_or_default() {
-        if has_quoted_command(&tok.text) {
-            analyze_expansions(&tok.text, depth + 1, acc);
-        }
-        for hidden in &tok.hidden_parameters {
-            inspect_subscript_hidden_parameter(hidden, depth, acc);
-        }
+        inspect_subscript_slice(tok, 0, tok.text.len(), depth, acc);
     }
     if let Some(end_token) = tokens.get(span.end_idx) {
-        let lhs = end_token.text.get(..span.sub_end).unwrap_or_default();
-        if has_quoted_command(lhs) {
-            analyze_expansions(lhs, depth + 1, acc);
-        }
-        for hidden in end_token
-            .hidden_parameters
-            .iter()
-            .filter(|hidden| hidden.offset < span.sub_end)
-        {
-            inspect_subscript_hidden_parameter(hidden, depth, acc);
-        }
-        let rhs = end_token.text.get(span.val_start..).unwrap_or_default();
-        if let Some(var_name) = name {
-            inspect_assignment(var_name, rhs, depth, acc);
-        } else if has_quoted_command(rhs) {
-            analyze_quoted_commands(rhs, depth + 1, acc);
-        }
-        for hidden in end_token
-            .hidden_parameters
-            .iter()
-            .filter(|hidden| hidden.offset >= span.val_start)
-        {
-            inspect_value_hidden_parameter(name, hidden, depth, acc);
-        }
+        inspect_subscript_slice(end_token, 0, span.sub_end, depth, acc);
+        inspect_value_slice(
+            end_token,
+            span.val_start,
+            end_token.text.len(),
+            name,
+            depth,
+            acc,
+        );
     }
 }
 
@@ -314,30 +390,8 @@ fn inspect_split_subscript_token(
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let lhs = token.text.get(..sub_end).unwrap_or_default();
-    if has_command_in_subscript(lhs) {
-        analyze_expansions(lhs, depth + 1, acc);
-    }
-    for hidden in token
-        .hidden_parameters
-        .iter()
-        .filter(|hidden| hidden.offset < sub_end)
-    {
-        inspect_subscript_hidden_parameter(hidden, depth, acc);
-    }
-    let rhs = token.text.get(val_start..).unwrap_or_default();
-    if let Some(var_name) = name {
-        inspect_assignment(var_name, rhs, depth, acc);
-    } else if has_quoted_command(rhs) {
-        analyze_quoted_commands(rhs, depth + 1, acc);
-    }
-    for hidden in token
-        .hidden_parameters
-        .iter()
-        .filter(|hidden| hidden.offset >= val_start)
-    {
-        inspect_value_hidden_parameter(name, hidden, depth, acc);
-    }
+    inspect_subscript_slice(token, 0, sub_end, depth, acc);
+    inspect_value_slice(token, val_start, token.text.len(), name, depth, acc);
 }
 
 /// Inspect the elements of a compound array literal `name=( … )`, checking `[subscript]=value` and
@@ -361,12 +415,7 @@ pub(super) fn inspect_array_elements(
                 continue;
             }
         }
-        if has_quoted_command(&elem.text) {
-            analyze_quoted_commands(&elem.text, depth + 1, acc);
-        }
-        for hidden in &elem.hidden_parameters {
-            inspect_value_hidden_parameter(None, hidden, depth, acc);
-        }
+        inspect_value_slice(elem, 0, elem.text.len(), None, depth, acc);
         elem_idx = elem_idx.saturating_add(1);
     }
 }
@@ -403,14 +452,43 @@ pub(super) fn try_inspect_complex_array_assignment(
     Some(span.end_idx.saturating_add(1))
 }
 
-/// Whether the text has a `[` with a substitution behind it.
-fn has_command_in_subscript(text: &str) -> bool {
-    text.split_once('[')
-        .is_some_and(|(_, subscript)| has_quoted_command(subscript))
+/// Whether `text` contains a non-empty `$(…)` or `` `…` `` substitution inside `[…]` brackets (at
+/// bracket depth > 0).
+fn has_command_in_brackets(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        match byte {
+            b'[' => depth = depth.saturating_add(1),
+            b']' => depth = depth.saturating_sub(1),
+            b'$' if bytes.get(idx.saturating_add(1)) == Some(&b'(') => {
+                if bytes.get(idx.saturating_add(2)) == Some(&b')') {
+                    idx = idx.saturating_add(3);
+                    continue;
+                }
+                if depth > 0 {
+                    return true;
+                }
+            }
+            b'`' => {
+                if bytes.get(idx.saturating_add(1)) == Some(&b'`') {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if depth > 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
 }
 
 /// Whether the text has a substitution that quotes protected from the shell. One that they did not
 /// protect is empty here.
-pub(super) fn has_quoted_command(text: &str) -> bool {
+fn has_quoted_command(text: &str) -> bool {
     text.replace("$()", "").contains("$(") || text.replace("``", "").contains('`')
 }

@@ -3,12 +3,11 @@
 mod assignments;
 
 use self::assignments::{
-    has_quoted_command, inspect_array_elements, inspect_assignment_token,
-    inspect_subscript_hidden_parameter, inspect_subscript_token, inspect_value_hidden_parameter,
-    try_inspect_complex_array_assignment,
+    inspect_array_elements, inspect_assignment_token, inspect_subscript_slice,
+    inspect_subscript_token, inspect_value_slice, try_inspect_complex_array_assignment,
 };
 use super::{
-    analysis::{analyze_expansions, analyze_recursive},
+    analysis::analyze_recursive,
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
@@ -65,18 +64,11 @@ pub(super) fn analyze_simple_command(
     for file in &tokenized.output_files {
         inspect_output_file(&file.text, acc);
         // `>&'$(command)'` runs the command in spite of the quotes.
-        if has_quoted_command(&file.text) {
-            analyze_expansions(&file.text, depth + 1, acc);
-        }
-        for hidden in &file.hidden_parameters {
-            inspect_subscript_hidden_parameter(hidden, depth, acc);
-        }
+        inspect_subscript_slice(file, 0, file.text.len(), depth, acc);
     }
     for input in &tokenized.here_strings {
         analyze_recursive(&input.text, PayloadSource::Input, depth + 1, acc);
-        for hidden in &input.hidden_parameters {
-            inspect_value_hidden_parameter(None, hidden, depth, acc);
-        }
+        inspect_value_slice(input, 0, input.text.len(), None, depth, acc);
     }
     // A command can follow a `)`, as in `case x in x) command` and `name() { command`.
     let mut parts = tokenized
