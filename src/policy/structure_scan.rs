@@ -274,8 +274,17 @@ impl<'a> Scanner<'a> {
                     ..
                 }) = self.stack.iter().nth_back(1)
                 {
-                    let starts_expansion =
-                        ch == '`' || (ch == '$' && matches!(self.peek(1), Some('(' | '{')));
+                    let starts_expansion = ch == '`'
+                        || (ch == '$'
+                            && matches!(
+                                without_continuations(
+                                    self.chars
+                                        .get(self.pos.saturating_add(1)..)
+                                        .unwrap_or_default(),
+                                )
+                                .next(),
+                                Some('(' | '{' | '[')
+                            ));
                     if (subscript_depth.is_some() && matches!(ch, '$' | '`'))
                         || (*in_double_quotes && (matches!(ch, '}' | '"') || starts_expansion))
                     {

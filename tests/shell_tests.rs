@@ -1874,6 +1874,120 @@ fn zsh_and_cross_shell_ansi_c_control_and_meta_escapes_do_not_hide_commands() {
     assert_eq!(benign.risks, [ShellRisk::Benign]);
 }
 
+#[test]
+fn ansi_c_braced_hex_escapes_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'\x{72}\x{6d}' -rf /",
+        r"$'rm\x{00}safe' -rf /",
+        r"$'rm\x{100}safe' -rf /",
+        r"$'rm\x{}safe' -rf /",
+        r"$'rm\x{safe' -rf /",
+        r"$'\x{100000000000000000072}\x{6d}' -rf /",
+        r"$'rm\x{100000000000000000000}safe' -rf /",
+        r"rm $'\x{2d}rf' /",
+        r"cat image > $'/dev/sda\x{00}safe'",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "braced hex ANSI-C escape command must claim write footprint: {command}"
+        );
+    }
+
+    let escalated = analyze_shell_command(r"$'\x{73}\x{75}\x{64}\x{6f}' id");
+    assert_eq!(escalated.severity, ApprovalSeverity::Critical);
+    assert!(escalated.requires_explicit_prompt);
+    assert!(
+        escalated.has_risk(
+            |risk| matches!(risk, ShellRisk::PrivilegeEscalation { wrapper } if wrapper == "sudo")
+        ),
+        "got {:?}",
+        escalated.risks
+    );
+    assert!(
+        escalated
+            .derived_capabilities
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+        "braced hex sudo command must derive FsWrite capability"
+    );
+    let escalated_footprint = tool
+        .invocation_footprint(&serde_json::json!({ "command": r"$'\x{73}\x{75}\x{64}\x{6f}' id" }))
+        .expect("a valid command has a footprint");
+    assert!(
+        !escalated_footprint.write_resources.is_empty(),
+        "braced hex sudo command must claim write footprint"
+    );
+}
+
+#[test]
+fn line_continued_expansions_in_double_quoted_pattern_single_quotes_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        "echo \"${x%'$\\\n(rm -rf /)'}\"",
+        "echo \"${a[0]%'$\\\n(rm -rf /)'}\"",
+        "echo \"${x/1/'$\\\n(rm -rf /)'}\"",
+        "echo \"${x%'$\\\n\\\n(rm -rf /)'}\"",
+        "echo \"${x%'$\\\n{a}'}\"",
+        "echo \"${x%'$\\\n[1+1]'}\"",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "line-continued pattern single-quote expansion must claim write footprint: {command}"
+        );
+    }
+
+    for benign in [
+        r#"echo "${x%'$'}""#,
+        r#"echo "${x%'$y'}""#,
+        "echo \"${x%'$\\\ny'}\"",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

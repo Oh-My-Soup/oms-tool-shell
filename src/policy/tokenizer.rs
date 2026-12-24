@@ -544,6 +544,25 @@ fn read_ansi_escape(
             }
             char::from(byte)
         }
+        'x' if chars.peek() == Some(&&'{') => {
+            // GNU bash and ksh93 support braced `\x{…}` escapes, while POSIX and zsh leave them
+            // literal, and bash masks to 8 bits while ksh93 decodes multi-byte values as Unicode.
+            *has_ambiguous = true;
+            chars.next();
+            let mut byte = 0u8;
+            while let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(16)) {
+                chars.next();
+                let digit = u8::try_from(digit).ok()?;
+                byte = (byte & 0x0F).checked_mul(16)?.checked_add(digit)?;
+            }
+            if chars.peek() == Some(&&'}') {
+                chars.next();
+            }
+            if byte == 0 {
+                return Some(AnsiEscape::Nul);
+            }
+            char::from(byte)
+        }
         'x' | 'u' | 'U' => {
             let max_digits = match escape {
                 'x' => 2,
@@ -615,6 +634,29 @@ mod tests {
                 stage.has_ambiguous_ansi_escape, expected_ambiguous,
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn ansi_c_braced_hex_escapes_match_bash_decoding() {
+        for (input, expected_text) in [
+            (r"$'\x{72}\x{6d}'", "rm"),
+            (r"$'rm\x{00}safe'", "rm"),
+            (r"$'rm\x{100}safe'", "rm"),
+            (r"$'rm\x{}safe'", "rm"),
+            (r"$'rm\x{safe'", "rm"),
+            (r"$'\x{100000000000000000072}\x{6d}'", "rm"),
+            (r"$'\x{100000000000000000000}safe'", ""),
+            (r"$'rm\x{100000000000000000000}safe'", "rm"),
+            (r"$'\x{2d}rf'", "-rf"),
+            (r"$'\x{72g}a'", "rg}a"),
+            (r"$'\x{72\x{6d}'", "rm"),
+            (r"$'r\x{00}junk'm", "rm"),
+        ] {
+            let stage = tokenize_command(input);
+            assert_eq!(stage.tokens.len(), 1, "{input}");
+            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
+            assert!(stage.has_ambiguous_ansi_escape, "{input}");
         }
     }
 }
