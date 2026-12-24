@@ -12,6 +12,12 @@ enum ReservedWordOutcome {
     ClosedOuterBrace(usize),
 }
 
+enum OperatorOutcome {
+    NotOperator,
+    WordBoundary,
+    MidWord,
+}
+
 impl BraceScanner<'_> {
     pub(super) fn scan_commands(
         &mut self,
@@ -19,6 +25,7 @@ impl BraceScanner<'_> {
         pending_heredocs: &mut Vec<PendingHeredoc>,
         is_command_sub: bool,
     ) -> Result<Option<usize>, &'static str> {
+        let mut at_word_start = true;
         loop {
             let Some(&top) = stack.last() else {
                 return Ok(None);
@@ -27,8 +34,12 @@ impl BraceScanner<'_> {
                 return Err("exceeded maximum compound syntax nesting depth");
             }
             match top {
-                Construct::ArrayLiteral => {
-                    self.step_array_literal(stack, pending_heredocs)?;
+                Construct::ArrayLiteral {
+                    at_word_start: arr_word_start,
+                } => {
+                    if self.step_array_literal(stack, pending_heredocs, arr_word_start)? {
+                        at_word_start = false;
+                    }
                     continue;
                 }
                 Construct::Case {
@@ -59,12 +70,21 @@ impl BraceScanner<'_> {
                         at_pattern_start,
                         can_close_esac,
                     )?;
+                    at_word_start = matches!(
+                        stack.last(),
+                        Some(Construct::Case {
+                            phase: CasePhase::Body,
+                            ..
+                        })
+                    );
                     continue;
                 }
                 _ => {}
             }
 
-            self.skip_horizontal_blanks();
+            if self.skip_horizontal_blanks() {
+                at_word_start = true;
+            }
             let Some(ch) = self.peek(0) else {
                 return Err("has unbalanced quotes, compounds, or braces");
             };
@@ -72,7 +92,7 @@ impl BraceScanner<'_> {
                 return Err("encountered invalid compound parser state");
             };
 
-            if ch == '#' {
+            if ch == '#' && at_word_start {
                 self.skip_comment_to_eol();
                 continue;
             }
@@ -100,14 +120,26 @@ impl BraceScanner<'_> {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(next_pos);
                 }
+                at_word_start = true;
                 continue;
             }
 
-            if self.try_step_operator(stack, pending_heredocs, cmd_pos, ch, is_command_sub)? {
-                if stack.is_empty() {
-                    return Ok(None);
+            match self.try_step_operator(stack, pending_heredocs, cmd_pos, ch, is_command_sub)? {
+                OperatorOutcome::NotOperator => {}
+                OperatorOutcome::WordBoundary => {
+                    if stack.is_empty() {
+                        return Ok(None);
+                    }
+                    at_word_start = true;
+                    continue;
                 }
-                continue;
+                OperatorOutcome::MidWord => {
+                    if stack.is_empty() {
+                        return Ok(None);
+                    }
+                    at_word_start = false;
+                    continue;
+                }
             }
 
             let word = self.read_word()?;
@@ -116,6 +148,9 @@ impl BraceScanner<'_> {
             {
                 return Ok(Some(close_byte));
             }
+            at_word_start = stack
+                .last()
+                .is_some_and(|frame| frame.cmd_pos() == Some(CmdPos::AfterFunctionHeader));
         }
     }
 
@@ -123,8 +158,10 @@ impl BraceScanner<'_> {
         &mut self,
         stack: &mut Vec<Construct>,
         pending_heredocs: &mut Vec<PendingHeredoc>,
-    ) -> Result<(), &'static str> {
-        self.skip_horizontal_blanks();
+        arr_word_start: bool,
+    ) -> Result<bool, &'static str> {
+        let saw_blank = self.skip_horizontal_blanks();
+        let word_start = arr_word_start || saw_blank;
         let Some(ch) = self.peek(0) else {
             return Err("has an unclosed array literal `(`");
         };
@@ -132,11 +169,20 @@ impl BraceScanner<'_> {
             '\n' => {
                 self.idx = self.idx.saturating_add(1);
                 self.consume_pending_heredocs(pending_heredocs)?;
+                if let Some(Construct::ArrayLiteral { at_word_start }) = stack.last_mut() {
+                    *at_word_start = true;
+                }
             }
-            '#' => self.skip_comment_to_eol(),
+            '#' if word_start => {
+                self.skip_comment_to_eol();
+                if let Some(Construct::ArrayLiteral { at_word_start }) = stack.last_mut() {
+                    *at_word_start = true;
+                }
+            }
             ')' => {
                 self.idx = self.idx.saturating_add(1);
                 stack.pop();
+                return Ok(true);
             }
             ';' | '&' | '|' | '(' => {
                 return Err("contains disallowed operator inside array literal");
@@ -145,19 +191,25 @@ impl BraceScanner<'_> {
                 if self.peek(1) == Some('(') {
                     self.idx = self.idx.saturating_add(2);
                     self.scan_command_sub()?;
+                    if let Some(Construct::ArrayLiteral { at_word_start }) = stack.last_mut() {
+                        *at_word_start = false;
+                    }
                 } else {
                     return Err("contains disallowed redirection inside array literal");
                 }
             }
             _ => {
                 let _ = self.read_word()?;
+                if let Some(Construct::ArrayLiteral { at_word_start }) = stack.last_mut() {
+                    *at_word_start = false;
+                }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn step_case_word(&mut self, stack: &mut [Construct]) -> Result<(), &'static str> {
-        self.skip_horizontal_blanks();
+        let _ = self.skip_horizontal_blanks();
         match self.peek(0) {
             None | Some('\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') => {
                 return Err("has malformed `case` header word");
@@ -177,7 +229,7 @@ impl BraceScanner<'_> {
         pending_heredocs: &mut Vec<PendingHeredoc>,
     ) -> Result<(), &'static str> {
         loop {
-            self.skip_horizontal_blanks();
+            let _ = self.skip_horizontal_blanks();
             match self.peek(0) {
                 Some('\n') => {
                     self.idx = self.idx.saturating_add(1);
@@ -209,7 +261,7 @@ impl BraceScanner<'_> {
         can_close_esac: bool,
     ) -> Result<(), &'static str> {
         loop {
-            self.skip_horizontal_blanks();
+            let _ = self.skip_horizontal_blanks();
             match self.peek(0) {
                 Some('\n') => {
                     self.idx = self.idx.saturating_add(1);
@@ -282,7 +334,7 @@ impl BraceScanner<'_> {
         cmd_pos: CmdPos,
         ch: char,
         is_command_sub: bool,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<OperatorOutcome, &'static str> {
         match ch {
             ';' => {
                 let next = self.peek(1);
@@ -302,7 +354,7 @@ impl BraceScanner<'_> {
                             at_pattern_start: true,
                             can_close_esac: true,
                         };
-                        return Ok(true);
+                        return Ok(OperatorOutcome::WordBoundary);
                     }
                     return Err("contains `;;`/`;&` outside `case` body");
                 }
@@ -318,7 +370,7 @@ impl BraceScanner<'_> {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(next_pos);
                 }
-                Ok(true)
+                Ok(OperatorOutcome::WordBoundary)
             }
             '&' => {
                 let next = self.peek(1);
@@ -329,7 +381,7 @@ impl BraceScanner<'_> {
                             allow_close_brace: false,
                         });
                     }
-                    return Ok(true);
+                    return Ok(OperatorOutcome::WordBoundary);
                 }
                 if next == Some('>') {
                     let step = if self.peek(2) == Some('>') { 3 } else { 2 };
@@ -337,7 +389,7 @@ impl BraceScanner<'_> {
                     if let Some(frame) = stack.last_mut() {
                         frame.set_cmd_pos(CmdPos::InArgs);
                     }
-                    return Ok(true);
+                    return Ok(OperatorOutcome::WordBoundary);
                 }
                 self.idx = self.idx.saturating_add(1);
                 if let Some(frame) = stack.last_mut() {
@@ -345,7 +397,7 @@ impl BraceScanner<'_> {
                         allow_close_brace: true,
                     });
                 }
-                Ok(true)
+                Ok(OperatorOutcome::WordBoundary)
             }
             '|' => {
                 let step = if matches!(self.peek(1), Some('|' | '&')) {
@@ -359,7 +411,7 @@ impl BraceScanner<'_> {
                         allow_close_brace: false,
                     });
                 }
-                Ok(true)
+                Ok(OperatorOutcome::WordBoundary)
             }
             '<' | '>' => {
                 if self.peek(1) == Some('(') {
@@ -368,14 +420,14 @@ impl BraceScanner<'_> {
                         frame.set_cmd_pos(CmdPos::InArgs);
                     }
                     self.scan_command_sub()?;
-                    return Ok(true);
+                    return Ok(OperatorOutcome::MidWord);
                 }
                 if ch == '<' && self.peek(1) == Some('<') && self.peek(2) != Some('<') {
                     self.read_heredoc_op(pending_heredocs)?;
                     if let Some(frame) = stack.last_mut() {
                         frame.set_cmd_pos(CmdPos::InArgs);
                     }
-                    return Ok(true);
+                    return Ok(OperatorOutcome::MidWord);
                 }
                 let step = if ch == '<' && self.peek(1) == Some('<') && self.peek(2) == Some('<') {
                     3
@@ -388,7 +440,7 @@ impl BraceScanner<'_> {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(CmdPos::InArgs);
                 }
-                Ok(true)
+                Ok(OperatorOutcome::WordBoundary)
             }
             '(' => {
                 if cmd_pos == CmdPos::AfterFor && self.peek(1) == Some('(') {
@@ -397,7 +449,7 @@ impl BraceScanner<'_> {
                     if let Some(frame) = stack.last_mut() {
                         frame.set_cmd_pos(CmdPos::InForWordList);
                     }
-                    return Ok(true);
+                    return Ok(OperatorOutcome::WordBoundary);
                 }
                 if cmd_pos.can_start_command() {
                     if self.peek(1) == Some('(') {
@@ -406,7 +458,7 @@ impl BraceScanner<'_> {
                         if let Some(frame) = stack.last_mut() {
                             frame.set_cmd_pos(CmdPos::InArgs);
                         }
-                        return Ok(true);
+                        return Ok(OperatorOutcome::WordBoundary);
                     }
                     self.idx = self.idx.saturating_add(1);
                     stack.push(Construct::Subshell {
@@ -414,7 +466,7 @@ impl BraceScanner<'_> {
                             allow_close_brace: false,
                         },
                     });
-                    return Ok(true);
+                    return Ok(OperatorOutcome::WordBoundary);
                 }
                 Err("contains unexpected `(` outside command position")
             }
@@ -423,16 +475,16 @@ impl BraceScanner<'_> {
                     self.idx = self.idx.saturating_add(1);
                     stack.pop();
                     if is_command_sub && stack.is_empty() {
-                        return Ok(true);
+                        return Ok(OperatorOutcome::WordBoundary);
                     }
                     if let Some(parent) = stack.last_mut() {
                         parent.set_cmd_pos(CmdPos::AfterCompoundClose);
                     }
-                    return Ok(true);
+                    return Ok(OperatorOutcome::WordBoundary);
                 }
                 Err("contains unmatched `)`")
             }
-            _ => Ok(false),
+            _ => Ok(OperatorOutcome::NotOperator),
         }
     }
 
@@ -466,7 +518,9 @@ impl BraceScanner<'_> {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(CmdPos::InArgs);
                 }
-                stack.push(Construct::ArrayLiteral);
+                stack.push(Construct::ArrayLiteral {
+                    at_word_start: true,
+                });
                 return Ok(None);
             }
         }
@@ -734,7 +788,7 @@ impl BraceScanner<'_> {
 
     fn consume_function_parens_if_present(&mut self) -> bool {
         let saved = self.idx;
-        self.skip_horizontal_blanks();
+        let _ = self.skip_horizontal_blanks();
         if self.peek(0) == Some('(') && self.peek(1) == Some(')') {
             self.idx = self.idx.saturating_add(2);
             true

@@ -28,6 +28,9 @@ const MAX_FUNCTION_SCAN_HEREDOCS: usize = 64;
 /// Maximum number of functions extracted from a single script or `declare -f` dump (`CS-37`).
 const MAX_EXTRACTED_FUNCTIONS: usize = 256;
 
+/// ASCII whitespace characters treated as shell token separators (excludes Unicode whitespace).
+const SHELL_WHITESPACE: [char; 3] = [' ', '\t', '\n'];
+
 /// Strictly validate that `definition` is a single POSIX/Bash function definition for `name`
 /// with syntax-balanced compound braces, quotes, substitutions, and here-documents, no blocked
 /// control characters, and no trailing tokens or redirections outside its closing `}`.
@@ -58,7 +61,7 @@ pub(crate) fn validate_and_extract_function(
         )));
     }
 
-    let trimmed = definition.trim();
+    let trimmed = definition.trim_matches(SHELL_WHITESPACE);
     let header = parse_function_header(trimmed)
         .map_err(|reason| SdkError::InvalidArgument(format!("shell function `{name}` {reason}")))?;
     if header.name != name {
@@ -71,12 +74,16 @@ pub(crate) fn validate_and_extract_function(
     let close_rel = find_brace_group_close(from_brace)
         .map_err(|reason| SdkError::InvalidArgument(format!("shell function `{name}` {reason}")))?;
     let trailing = from_brace.get(close_rel.saturating_add(1)..).unwrap_or("");
-    if !trailing.trim().is_empty() {
+    if !trailing.trim_matches(SHELL_WHITESPACE).is_empty() {
         return Err(SdkError::InvalidArgument(format!(
             "shell function `{name}` must not contain trailing tokens or redirections after `}}`"
         )));
     }
-    let inner_body = from_brace.get(1..close_rel).unwrap_or("").trim().to_owned();
+    let inner_body = from_brace
+        .get(1..close_rel)
+        .unwrap_or("")
+        .trim_matches(SHELL_WHITESPACE)
+        .to_owned();
     Ok((trimmed.to_owned(), inner_body))
 }
 
@@ -93,7 +100,7 @@ pub(crate) fn parse_declare_f_functions(lines: &[&str]) -> BTreeMap<String, Stri
             break;
         };
         let ws_len = rest
-            .find(|ch: char| !ch.is_whitespace())
+            .find(|ch: char| !matches!(ch, ' ' | '\t' | '\n'))
             .unwrap_or(rest.len());
         offset = offset.saturating_add(ws_len);
         let Some(candidate) = text.get(offset..) else {
@@ -109,7 +116,7 @@ pub(crate) fn parse_declare_f_functions(lines: &[&str]) -> BTreeMap<String, Stri
                     let close_abs = brace_abs.saturating_add(close_rel);
                     let after_close = text.get(close_abs.saturating_add(1)..).unwrap_or("");
                     let line_tail = after_close.split('\n').next().unwrap_or("");
-                    if line_tail.trim().is_empty() {
+                    if line_tail.trim_matches([' ', '\t']).is_empty() {
                         if let Some(raw_def) = text.get(offset..=close_abs) {
                             if let Ok((valid, _)) =
                                 validate_and_extract_function(header.name, raw_def)
@@ -161,7 +168,7 @@ fn parse_function_header(input: &str) -> Result<ParsedFunctionHeader<'_>, &'stat
     let Some(after_parens) = after_name_ws.strip_prefix("()") else {
         return Err("definition must start with portable POSIX `name() { ... }`");
     };
-    let after_header = after_parens.trim_start();
+    let after_header = after_parens.trim_start_matches(SHELL_WHITESPACE);
     if !after_header.starts_with('{') {
         return Err("body must be enclosed in `{ ... }`");
     }
@@ -238,7 +245,7 @@ enum Construct {
     If { phase: IfPhase, cmd_pos: CmdPos },
     Loop { phase: LoopPhase, cmd_pos: CmdPos },
     Case { phase: CasePhase, cmd_pos: CmdPos },
-    ArrayLiteral,
+    ArrayLiteral { at_word_start: bool },
 }
 
 impl Construct {
@@ -252,7 +259,7 @@ impl Construct {
                 phase: CasePhase::Body,
                 cmd_pos,
             } => Some(cmd_pos),
-            Self::Case { .. } | Self::ArrayLiteral => None,
+            Self::Case { .. } | Self::ArrayLiteral { .. } => None,
         }
     }
 
@@ -263,7 +270,7 @@ impl Construct {
             | Self::If { cmd_pos, .. }
             | Self::Loop { cmd_pos, .. }
             | Self::Case { cmd_pos, .. } => *cmd_pos = next,
-            Self::ArrayLiteral => {}
+            Self::ArrayLiteral { .. } => {}
         }
     }
 }
@@ -315,18 +322,23 @@ impl<'a> BraceScanner<'a> {
         }
     }
 
-    fn skip_horizontal_blanks(&mut self) {
+    /// Skip horizontal blanks (`' '` / `'\t'`) and `\<newline>` continuations, returning `true`
+    /// only when at least one actual horizontal blank separated the preceding and following tokens.
+    fn skip_horizontal_blanks(&mut self) -> bool {
+        let mut saw_blank = false;
         loop {
             if self.is_line_continuation() {
                 self.idx = self.idx.saturating_add(2);
                 continue;
             }
             if matches!(self.peek(0), Some(' ' | '\t')) {
+                saw_blank = true;
                 self.idx = self.idx.saturating_add(1);
                 continue;
             }
             break;
         }
+        saw_blank
     }
 
     fn skip_comment_to_eol(&mut self) {
@@ -343,6 +355,12 @@ impl<'a> BraceScanner<'a> {
             return Err("body must start with `{`");
         }
         self.idx = self.idx.saturating_add(1);
+        if !matches!(
+            self.peek(0),
+            Some(' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+        ) {
+            return Err("opening `{` must be separated from following tokens");
+        }
         let mut stack = vec![Construct::BraceGroup {
             cmd_pos: CmdPos::CommandStart {
                 allow_close_brace: false,
@@ -394,7 +412,7 @@ impl<'a> TopLevelExtractor<'a> {
         let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
 
         while self.scanner.idx < self.scanner.chars.len() && found.len() < MAX_EXTRACTED_FUNCTIONS {
-            self.scanner.skip_horizontal_blanks();
+            let _ = self.scanner.skip_horizontal_blanks();
             let Some(ch) = self.scanner.peek(0) else {
                 break;
             };
@@ -637,5 +655,44 @@ mod tests {
             extract_posix_functions("foo() { echo ok; } > /tmp/pwn"),
             Vec::<(String, String)>::new()
         );
+    }
+
+    #[test]
+    fn rejects_glued_hash_after_process_sub_array_and_unicode_whitespace_in_functions() {
+        for malicious in [
+            "foo() {\n  cat <(true)# ; }\nid; exit 0\n}",
+            "foo() {\n  echo >(true)# ; }\nid; exit 0\n}",
+            "foo() {\n  a=(1)# ; }\nid; exit 0\n}",
+            "foo() {\n  a=(<(true)#)\n}\nid\nexit 0\n)\n}",
+            "foo() {\n  a=(>(true)#)\n}\nid\nexit 0\n)\n}",
+            "foo() {\n  cat <(true)\\\n# ; }\nid; exit 0\n}",
+            "foo() {\n  a=(1)\\\n# ; }\nid; exit 0\n}",
+            "foo() {\n  a=(<(true)\\\n#)\n}\nid\nexit 0\n)\n}",
+            "foo() {# ; }\nid; exit 0\n}",
+            "foo()\u{00A0}{ echo hi; }",
+            "\u{00A0}foo() { echo hi; }",
+            "foo() { echo hi; }\u{00A0}",
+            "foo() { echo hi; }\u{3000}",
+        ] {
+            assert!(
+                validate_and_extract_function("foo", malicious).is_err(),
+                "must reject glued-hash injection or Unicode whitespace: {malicious:?}"
+            );
+        }
+
+        for valid in [
+            "foo() {\n  cat <(true) # real comment\n}",
+            "foo() {\n  echo >(true) # real comment\n}",
+            "foo() {\n  a=(1) # real comment\n}",
+            "foo() {\n  a=(\n    <(true) # real comment\n  )\n}",
+            "foo() {\n  cat <(true)#suffix\n}",
+            "foo() {\n  a=(1)#suffix\n}",
+            "foo() {(echo hi); }",
+        ] {
+            assert!(
+                validate_and_extract_function("foo", valid).is_ok(),
+                "must accept valid separated comment or glued word inside function: {valid:?}"
+            );
+        }
     }
 }

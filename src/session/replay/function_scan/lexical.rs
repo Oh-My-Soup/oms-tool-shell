@@ -407,7 +407,7 @@ impl BraceScanner<'_> {
                     break Err("contains ambiguous single `)` closing `((`");
                 }
                 other => {
-                    word_start = other.is_whitespace() || matches!(other, ';' | ',' | '(' | ')');
+                    word_start = matches!(other, ' ' | '\t' | '\n' | ';' | ',' | '(' | ')');
                     self.idx = self.idx.saturating_add(1);
                 }
             }
@@ -431,7 +431,7 @@ impl BraceScanner<'_> {
         if self.is_line_continuation() {
             return Err("contains ambiguous line continuation after `<<`");
         }
-        self.skip_horizontal_blanks();
+        let _ = self.skip_horizontal_blanks();
 
         let mut delimiter = String::new();
         let mut has_quotes = false;
@@ -446,6 +446,7 @@ impl BraceScanner<'_> {
                 {
                     break;
                 }
+                (None, '#') if delimiter.is_empty() => break,
                 (None, '\'' | '"') => {
                     has_quotes = true;
                     quote = Some(ch);
