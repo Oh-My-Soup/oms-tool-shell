@@ -5,10 +5,12 @@ mod parameter_decode;
 use std::{iter::Peekable, mem, slice};
 
 pub(super) use self::parameter_decode::{
-    decode_parameter_rhs, decode_raw_word, expand_unquoted_parameter_words,
+    DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, decode_parameter_with_mode,
+    decode_raw_word, expand_unquoted_parameter_words,
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},
+    risk::AnalysisAccumulator,
     structure_scan::{HiddenParameter, PipelineStage, is_blank},
 };
 
@@ -197,12 +199,12 @@ fn tokenize_with_parameters(stage: &str, hidden_parameters: &[HiddenParameter]) 
 /// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a collapsed `${…}` parameter expansion so
 /// subscript and assignment analyzers can inspect substitutions that Phase-1 word expansion
 /// exposes. Returns the full decoded body and whether an ambiguous ANSI-C escape was encountered.
-pub(super) fn decode_parameter_expansion(raw: &str) -> (String, bool) {
-    let inner = raw
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(raw);
-    decode_raw_word(inner, false, 0)
+pub(super) fn decode_parameter_expansion(
+    raw: &str,
+    acc: &mut AnalysisAccumulator,
+) -> (String, bool) {
+    let result = decode_parameter_with_mode(raw, ParameterDecodeMode::Literal, acc);
+    (result.text, result.diagnostics.has_ambiguous_ansi)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,6 +764,7 @@ mod tests {
 
     #[test]
     fn parameter_expansion_decoding_unquotes_single_double_and_ansi_c_words() {
+        let mut acc = AnalysisAccumulator::default();
         for (raw, expected_decoded, expected_ambiguous) in [
             (r"${x:-'$(rm -rf /)'}", "x:-$(rm -rf /)", false),
             (r"${x:-'`rm -rf /`'}", "x:-`rm -rf /`", false),
@@ -775,7 +778,7 @@ mod tests {
             (r#"${x:-"\$(rm -rf /)"}"#, "x:-$(rm -rf /)", false),
             (r"${x:-'default'}", "x:-default", false),
         ] {
-            let (decoded, ambiguous) = decode_parameter_expansion(raw);
+            let (decoded, ambiguous) = decode_parameter_expansion(raw, &mut acc);
             assert_eq!(decoded, expected_decoded, "{raw}");
             assert_eq!(ambiguous, expected_ambiguous, "{raw}");
         }

@@ -5,10 +5,11 @@
 use crate::policy::{
     analysis::{analyze_expansions, analyze_quoted_commands, analyze_recursive},
     launcher::{is_variable_name, split_assignment_with_eq},
-    risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk},
+    risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk, TOO_LONG},
     structure_scan::{HiddenParameter, PayloadSource},
     tokenizer::{
-        ShellToken, decode_parameter_expansion, decode_parameter_rhs, decode_raw_word,
+        DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, ShellToken,
+        decode_parameter_expansion, decode_parameter_with_mode, decode_raw_word,
         expand_unquoted_parameter_words,
     },
 };
@@ -46,63 +47,206 @@ fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisA
     }
 }
 
-/// Reconstruct byte range `start..end` of `shell_token.text` by splicing each collapsed `${…}`
-/// `HiddenParameter` in that range back in place of `${}`, returning `(full, rhs, has_ambiguous)`.
-fn reconstruct_token_slice(
-    shell_token: &ShellToken,
-    start: usize,
-    end: usize,
-) -> (String, String, bool) {
-    let slice = shell_token.text.get(start..end).unwrap_or_default();
-    let in_range: Vec<&HiddenParameter> = shell_token
-        .hidden_parameters
-        .iter()
-        .filter(|hidden| hidden.offset >= start && hidden.offset < end)
-        .collect();
-    if in_range.is_empty() {
-        let rhs = expand_unquoted_parameter_words(slice);
-        return (slice.to_owned(), rhs, false);
+/// Reconstructed candidate forms of a token slice across literal, RHS-word, unset-variable,
+/// empty-elided, and emptyable-bridged parameter resolution modes.
+struct ReconstructedCandidates {
+    full: String,
+    rhs: String,
+    unset: String,
+    elided: String,
+    bridged: String,
+    diagnostics: DecodeDiagnostics,
+}
+
+impl ReconstructedCandidates {
+    fn as_slice(&self) -> [&str; 5] {
+        [
+            &self.full,
+            &self.rhs,
+            &self.unset,
+            &self.elided,
+            &self.bridged,
+        ]
     }
+}
 
-    let mut full = String::with_capacity(slice.len());
-    let mut rhs_spliced = String::with_capacity(slice.len());
-    let mut has_ambiguous = false;
+fn splice_slice_in_mode(
+    slice: &str,
+    in_range: &[&HiddenParameter],
+    start: usize,
+    mode: ParameterDecodeMode,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    if in_range.is_empty() {
+        return expand_unquoted_parameter_words(slice, mode, false, acc);
+    }
+    if mode == ParameterDecodeMode::BridgeEmptyable {
+        return splice_slice_bridged(slice, in_range, start, acc);
+    }
+    let mut spliced = String::with_capacity(slice.len());
+    let mut diagnostics = DecodeDiagnostics::default();
     let mut cursor = 0usize;
-
     for hidden in in_range {
         let rel = hidden.offset.saturating_sub(start).min(slice.len());
-        let (decoded_full, amb_full) = decode_parameter_expansion(&hidden.raw);
-        let (decoded_rhs, amb_rhs) = decode_parameter_rhs(&hidden.raw);
-        has_ambiguous |= amb_full || amb_rhs;
+        let decoded = decode_parameter_with_mode(&hidden.raw, mode, acc);
+        diagnostics.merge(decoded.diagnostics);
         if rel >= cursor {
             if let Some(prefix) = slice.get(cursor..rel) {
-                full.push_str(prefix);
-                rhs_spliced.push_str(prefix);
+                spliced.push_str(prefix);
             }
-            full.push_str(&decoded_full);
-            rhs_spliced.push_str(&decoded_rhs);
+            spliced.push_str(&decoded.text);
             cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
                 rel.saturating_add(3)
             } else {
                 rel
             };
         } else {
-            full.push_str(&decoded_full);
-            rhs_spliced.push_str(&decoded_rhs);
+            spliced.push_str(&decoded.text);
         }
     }
     if let Some(tail) = slice.get(cursor..) {
-        full.push_str(tail);
-        rhs_spliced.push_str(tail);
+        spliced.push_str(tail);
     }
-    let rhs = expand_unquoted_parameter_words(&rhs_spliced);
-    (full, rhs, has_ambiguous)
+    if mode == ParameterDecodeMode::Literal {
+        return ParameterDecodeResult {
+            text: spliced,
+            diagnostics,
+            ..ParameterDecodeResult::default()
+        };
+    }
+    let mut expanded = expand_unquoted_parameter_words(&spliced, mode, false, acc);
+    expanded.diagnostics.merge(diagnostics);
+    expanded
+}
+
+/// Reconstruct `slice` in [`ParameterDecodeMode::BridgeEmptyable`] mode while carrying
+/// `pending_dollar` across interleaved uncollapsed prefixes and collapsed [`HiddenParameter`]s.
+fn splice_slice_bridged(
+    slice: &str,
+    in_range: &[&HiddenParameter],
+    start: usize,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    let mut out = String::with_capacity(slice.len());
+    let mut diagnostics = DecodeDiagnostics::default();
+    let mut pending_dollar = false;
+    let mut cursor = 0usize;
+
+    let append_unquoted_chunk = |out: &mut String,
+                                 chunk: &str,
+                                 pending_dollar: &mut bool,
+                                 diagnostics: &mut DecodeDiagnostics,
+                                 acc: &mut AnalysisAccumulator| {
+        if chunk.is_empty() {
+            return;
+        }
+        let expanded = expand_unquoted_parameter_words(
+            chunk,
+            ParameterDecodeMode::BridgeEmptyable,
+            *pending_dollar,
+            acc,
+        );
+        diagnostics.merge(expanded.diagnostics);
+        let text = if *pending_dollar
+            && out.ends_with('$')
+            && !chunk.starts_with('$')
+            && expanded.text.starts_with("$(")
+        {
+            expanded.text.strip_prefix('$').unwrap_or(&expanded.text)
+        } else {
+            expanded.text.as_str()
+        };
+        out.push_str(text);
+        *pending_dollar = expanded.ends_with_dollar;
+    };
+
+    for hidden in in_range {
+        let rel = hidden.offset.saturating_sub(start).min(slice.len());
+        if rel >= cursor {
+            if let Some(prefix) = slice.get(cursor..rel) {
+                append_unquoted_chunk(&mut out, prefix, &mut pending_dollar, &mut diagnostics, acc);
+            }
+            cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
+                rel.saturating_add(3)
+            } else {
+                rel
+            };
+        }
+        let decoded =
+            decode_parameter_with_mode(&hidden.raw, ParameterDecodeMode::BridgeEmptyable, acc);
+        diagnostics.merge(decoded.diagnostics);
+        let was_pending = pending_dollar;
+        let is_filler_emptyable =
+            decoded.all_emptyable && !decoded.text.contains(['$', '(', ')', '`', '[', ']']);
+        if !is_filler_emptyable && !decoded.text.is_empty() {
+            if was_pending && decoded.text.starts_with('(') && !out.ends_with('$') {
+                out.push('$');
+            }
+            out.push_str(&decoded.text);
+            pending_dollar = decoded.text.ends_with('$');
+        }
+        pending_dollar |= decoded.ends_with_dollar || (decoded.all_emptyable && was_pending);
+    }
+    if let Some(tail) = slice.get(cursor..) {
+        append_unquoted_chunk(&mut out, tail, &mut pending_dollar, &mut diagnostics, acc);
+    }
+    ParameterDecodeResult {
+        text: out,
+        diagnostics,
+        ends_with_dollar: pending_dollar,
+        all_emptyable: false,
+    }
+}
+
+/// Reconstruct byte range `start..end` of `shell_token.text` across literal, RHS-word,
+/// unset-variable, empty-elided, and emptyable-bridged parameter modes.
+fn reconstruct_token_slice(
+    shell_token: &ShellToken,
+    start: usize,
+    end: usize,
+    acc: &mut AnalysisAccumulator,
+) -> ReconstructedCandidates {
+    let slice = shell_token.text.get(start..end).unwrap_or_default();
+    let in_range: Vec<&HiddenParameter> = shell_token
+        .hidden_parameters
+        .iter()
+        .filter(|hidden| hidden.offset >= start && hidden.offset < end)
+        .collect();
+    let full = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::Literal, acc);
+    let rhs = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::RhsWords, acc);
+    let unset = splice_slice_in_mode(
+        slice,
+        &in_range,
+        start,
+        ParameterDecodeMode::UnsetVariables,
+        acc,
+    );
+    let elided = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::ElideAll, acc);
+    let bridged = splice_slice_in_mode(
+        slice,
+        &in_range,
+        start,
+        ParameterDecodeMode::BridgeEmptyable,
+        acc,
+    );
+    let mut diagnostics = full.diagnostics;
+    diagnostics.merge(rhs.diagnostics);
+    diagnostics.merge(unset.diagnostics);
+    diagnostics.merge(elided.diagnostics);
+    diagnostics.merge(bridged.diagnostics);
+    ReconstructedCandidates {
+        full: full.text,
+        rhs: rhs.text,
+        unset: unset.text,
+        elided: elided.text,
+        bridged: bridged.text,
+        diagnostics,
+    }
 }
 
 fn analyze_subscript_candidates(
     base: &str,
-    full: &str,
-    rhs: &str,
+    candidates: &ReconstructedCandidates,
     require_brackets: bool,
     depth: usize,
     acc: &mut AnalysisAccumulator,
@@ -112,35 +256,63 @@ fn analyze_subscript_candidates(
     } else {
         has_quoted_command
     };
-    if matches(base) {
-        analyze_expansions(base, depth + 1, acc);
-    }
-    if full != base && matches(full) {
-        analyze_expansions(full, depth + 1, acc);
-    }
-    if rhs != base && rhs != full && matches(rhs) {
-        analyze_expansions(rhs, depth + 1, acc);
+    let mut seen: Vec<&str> = Vec::with_capacity(6);
+    for candidate in std::iter::once(base).chain(candidates.as_slice()) {
+        if seen.contains(&candidate) {
+            continue;
+        }
+        seen.push(candidate);
+        if matches(candidate) {
+            analyze_expansions(candidate, depth + 1, acc);
+        }
     }
 }
 
-/// Inspect a raw bare array-assignment subscript (`[…]` from `name[…]=…` or `name[…]+=…`) captured
-/// by `structure_scan` before quote removal and operator splitting, decoding both full quotes and
-/// nested `${name<op>word}` parameter RHS words.
+/// Inspect a raw array-assignment subscript (`[…]` from `name[…]=…` or `name[…]+=…`) or arithmetic
+/// expression body (`$((…))`, `((…))`, `${a[…]}`, `${x:…}`) captured by `structure_scan`, decoding
+/// quotes and resolving nested parameter boundaries across literal, RHS, unset, empty-elided, and
+/// emptyable-bridged candidates.
 pub(in crate::policy) fn inspect_raw_array_subscript(
     raw_subscript: &str,
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let (full, amb_full) = decode_raw_word(raw_subscript, false, 0);
-    let (rhs, amb_rhs) = decode_raw_word(raw_subscript, true, 0);
-    if amb_full || amb_rhs {
+    let full = decode_raw_word(raw_subscript, ParameterDecodeMode::Literal, 0, acc);
+    let rhs = decode_raw_word(raw_subscript, ParameterDecodeMode::RhsWords, 0, acc);
+    let unset = decode_raw_word(raw_subscript, ParameterDecodeMode::UnsetVariables, 0, acc);
+    let elided = decode_raw_word(raw_subscript, ParameterDecodeMode::ElideAll, 0, acc);
+    let bridged = decode_raw_word(raw_subscript, ParameterDecodeMode::BridgeEmptyable, 0, acc);
+    let mut diagnostics = full.diagnostics;
+    diagnostics.merge(rhs.diagnostics);
+    diagnostics.merge(unset.diagnostics);
+    diagnostics.merge(elided.diagnostics);
+    diagnostics.merge(bridged.diagnostics);
+    if diagnostics.has_ambiguous_ansi {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    if has_quoted_command(&full) {
-        analyze_expansions(&full, depth + 1, acc);
+    if diagnostics.hit_depth_limit {
+        acc.reach_limit(TOO_LONG);
     }
-    if rhs != full && has_quoted_command(&rhs) {
-        analyze_expansions(&rhs, depth + 1, acc);
+    let mut seen: Vec<&str> = Vec::with_capacity(5);
+    for candidate in [
+        full.text.as_str(),
+        rhs.text.as_str(),
+        unset.text.as_str(),
+        elided.text.as_str(),
+        bridged.text.as_str(),
+    ] {
+        if seen.contains(&candidate) {
+            continue;
+        }
+        seen.push(candidate);
+        let should_analyze = if candidate == raw_subscript {
+            has_non_arithmetic_quoted_command(candidate)
+        } else {
+            has_quoted_command(candidate)
+        };
+        if should_analyze {
+            analyze_expansions(candidate, depth + 1, acc);
+        }
     }
 }
 
@@ -155,11 +327,14 @@ pub(super) fn inspect_subscript_slice(
     acc: &mut AnalysisAccumulator,
 ) {
     let slice = shell_token.text.get(start..end).unwrap_or_default();
-    let (full, rhs, has_ambiguous) = reconstruct_token_slice(shell_token, start, end);
-    if has_ambiguous {
+    let candidates = reconstruct_token_slice(shell_token, start, end, acc);
+    if candidates.diagnostics.has_ambiguous_ansi {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    analyze_subscript_candidates(slice, &full, &rhs, false, depth, acc);
+    if candidates.diagnostics.hit_depth_limit {
+        acc.reach_limit(TOO_LONG);
+    }
+    analyze_subscript_candidates(slice, &candidates, false, depth, acc);
 }
 
 /// Inspect a byte slice `start..end` of `shell_token` standing in an assignment RHS, plain array
@@ -173,27 +348,23 @@ pub(super) fn inspect_value_slice(
     acc: &mut AnalysisAccumulator,
 ) {
     let slice = shell_token.text.get(start..end).unwrap_or_default();
-    let (full, rhs, has_ambiguous) = reconstruct_token_slice(shell_token, start, end);
-    if has_ambiguous {
+    let candidates = reconstruct_token_slice(shell_token, start, end, acc);
+    if candidates.diagnostics.has_ambiguous_ansi {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    if let Some(var_name) = name {
-        inspect_assignment(var_name, slice, depth, acc);
-        if full != slice {
-            inspect_assignment(var_name, &full, depth, acc);
+    if candidates.diagnostics.hit_depth_limit {
+        acc.reach_limit(TOO_LONG);
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(6);
+    for candidate in std::iter::once(slice).chain(candidates.as_slice()) {
+        if seen.contains(&candidate) {
+            continue;
         }
-        if rhs != slice && rhs != full {
-            inspect_assignment(var_name, &rhs, depth, acc);
-        }
-    } else {
-        if has_quoted_command(slice) {
-            analyze_quoted_commands(slice, depth + 1, acc);
-        }
-        if full != slice && has_quoted_command(&full) {
-            analyze_quoted_commands(&full, depth + 1, acc);
-        }
-        if rhs != slice && rhs != full && has_quoted_command(&rhs) {
-            analyze_quoted_commands(&rhs, depth + 1, acc);
+        seen.push(candidate);
+        if let Some(var_name) = name {
+            inspect_assignment(var_name, candidate, depth, acc);
+        } else if has_quoted_command(candidate) {
+            analyze_quoted_commands(candidate, depth + 1, acc);
         }
     }
 }
@@ -253,12 +424,11 @@ pub(super) fn inspect_subscript_token(
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
-    let (full, rhs, has_ambiguous) =
-        reconstruct_token_slice(shell_token, 0, shell_token.text.len());
+    let candidates = reconstruct_token_slice(shell_token, 0, shell_token.text.len(), acc);
     let mut flagged_ambiguous = false;
     for hidden in &shell_token.hidden_parameters {
         let in_brackets = offset_in_brackets(&shell_token.text, hidden.offset);
-        let (decoded, hidden_ambiguous) = decode_parameter_expansion(&hidden.raw);
+        let (decoded, hidden_ambiguous) = decode_parameter_expansion(&hidden.raw, acc);
         if hidden_ambiguous && (in_brackets || decoded.contains('[')) {
             acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
             flagged_ambiguous = true;
@@ -267,10 +437,16 @@ pub(super) fn inspect_subscript_token(
             analyze_expansions(&decoded, depth + 1, acc);
         }
     }
-    if has_ambiguous && !flagged_ambiguous && (rhs.contains('[') || full.contains('[')) {
+    if candidates.diagnostics.has_ambiguous_ansi
+        && !flagged_ambiguous
+        && candidates.as_slice().iter().any(|text| text.contains('['))
+    {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    analyze_subscript_candidates(&shell_token.text, &full, &rhs, true, depth, acc);
+    if candidates.diagnostics.hit_depth_limit {
+        acc.reach_limit(TOO_LONG);
+    }
+    analyze_subscript_candidates(&shell_token.text, &candidates, true, depth, acc);
 }
 
 /// Split a `[subscript]=value` or `[subscript]+=value` prefix into
@@ -500,6 +676,35 @@ fn has_command_in_brackets(text: &str) -> bool {
                 if depth > 0 {
                     return true;
                 }
+            }
+            _ => {}
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
+/// Whether `text` contains a non-empty, non-arithmetic `$(…)` (not `$((…))`) or `` `…` ``
+/// substitution. Used when a candidate is unchanged from the raw scanned arithmetic slice so deeply
+/// nested benign `$(( $((…)) ))` does not needlessly re-recurse.
+fn has_non_arithmetic_quoted_command(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        match byte {
+            b'$' if bytes.get(idx.saturating_add(1)) == Some(&b'(') => {
+                if matches!(bytes.get(idx.saturating_add(2)), Some(&b')' | &b'(')) {
+                    idx = idx.saturating_add(3);
+                    continue;
+                }
+                return true;
+            }
+            b'`' => {
+                if bytes.get(idx.saturating_add(1)) == Some(&b'`') {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                return true;
             }
             _ => {}
         }

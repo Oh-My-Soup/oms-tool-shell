@@ -1,246 +1,282 @@
 //! Parameter-expansion (`${…}`) word extraction and quote decoding for subscript, assignment, and
 //! output-target inspection.
 
-use super::{Quote, read_ansi_quote, split_ansi_quote};
+mod syntax;
+
+use self::syntax::{
+    BraceMatch, ParameterOp, extract_parameter_op, find_matching_brace, simple_emptyable_var_end,
+};
+use super::{Quote, read_ansi_quote};
+use crate::policy::risk::AnalysisAccumulator;
 
 /// Maximum nesting depth when recursively unwrapping `${name<op>word}` parameter expansions.
 const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
 
-/// Frame stack for finding a matching `}` of `${…}` without recursion.
+/// How parameter expansions (`${…}` and `$var`) are resolved during word decoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::policy) enum ParameterDecodeMode {
+    /// Keep parameter syntax intact (only decode quotes and escapes).
+    Literal,
+    /// Expand every word-producing `${…}` RHS (`:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`, `/`)
+    /// and elide non-RHS emptyable expansions (`$var`, `${var}`, `#`, `%`, `:offset`, `^`, `,`,
+    /// `@`).
+    RhsWords,
+    /// Unset-variable semantics: expand `:-`, `-`, `:=`, `=`, `:?`, `?` to their decoded word and
+    /// elide `$var` and `${…}` forms that yield `""` when unset (`:+`, `+`, `/`, `#`, `%`,
+    /// `:offset`, `^`, `,`, `@`, bare `${var}`).
+    UnsetVariables,
+    /// Elide every `${…}` and `$var` expansion to `""` (covering empty-set variables such as
+    /// `x=; ${x-'foo'}` as well as runtime overrides bridging `$` and `(`).
+    ElideAll,
+    /// Expand word-producing RHS words while carrying a trailing `$` across any parameter
+    /// expansion that can evaluate to `""`, reconstructing mixed-operator splits such as
+    /// `${x:+'$'}${y:+'foo'}'(cmd)'` in a single linear pass.
+    BridgeEmptyable,
+}
+
+/// Safety diagnostics collected while decoding a parameter word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::policy) struct DecodeDiagnostics {
+    pub(in crate::policy) has_ambiguous_ansi: bool,
+    pub(in crate::policy) hit_depth_limit: bool,
+}
+
+impl DecodeDiagnostics {
+    pub(in crate::policy) const fn merge(&mut self, other: Self) {
+        self.has_ambiguous_ansi |= other.has_ambiguous_ansi;
+        self.hit_depth_limit |= other.hit_depth_limit;
+    }
+}
+
+/// Decoded string together with safety/bridging metadata propagated across nested parameter
+/// expansions.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::policy) struct ParameterDecodeResult {
+    pub(in crate::policy) text: String,
+    pub(in crate::policy) diagnostics: DecodeDiagnostics,
+    pub(in crate::policy) all_emptyable: bool,
+    pub(in crate::policy) ends_with_dollar: bool,
+}
+
+/// Recursion context shared across raw and tokenized parameter-decoding loops.
 #[derive(Clone, Copy)]
-enum BraceFrame {
-    Param,
-    Single,
-    Ansi,
-    Double,
+struct DecodeContext {
+    mode: ParameterDecodeMode,
+    depth: usize,
+    decode_quotes: bool,
 }
 
-/// Find the index in `chars` of the `}` matching the `${` that ends just before `start`.
-fn find_matching_brace(chars: &[char], start: usize) -> Option<usize> {
-    let mut stack = vec![BraceFrame::Param];
-    let mut idx = start;
-    while let Some(&ch) = chars.get(idx) {
-        let next = chars.get(idx.saturating_add(1)).copied();
-        match stack.last().copied() {
-            Some(BraceFrame::Single) => {
-                if ch == '\'' {
-                    stack.pop();
-                }
-                idx = idx.saturating_add(1);
-            }
-            Some(BraceFrame::Ansi) => {
-                if ch == '\\' && next.is_some() {
-                    idx = idx.saturating_add(2);
-                } else {
-                    if ch == '\'' {
-                        stack.pop();
-                    }
-                    idx = idx.saturating_add(1);
-                }
-            }
-            Some(BraceFrame::Double) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
-                ('"', _) => {
-                    stack.pop();
-                    idx = idx.saturating_add(1);
-                }
-                ('$', Some('{')) => {
-                    stack.push(BraceFrame::Param);
-                    idx = idx.saturating_add(2);
-                }
-                _ => idx = idx.saturating_add(1),
+struct DecodeState {
+    diagnostics: DecodeDiagnostics,
+    all_emptyable: bool,
+    pending_dollar: bool,
+}
+
+impl DecodeState {
+    const fn new(initial_pending_dollar: bool) -> Self {
+        Self {
+            diagnostics: DecodeDiagnostics {
+                has_ambiguous_ansi: false,
+                hit_depth_limit: false,
             },
-            Some(BraceFrame::Param) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
-                ('}', _) => {
-                    stack.pop();
-                    if stack.is_empty() {
-                        return Some(idx);
-                    }
-                    idx = idx.saturating_add(1);
-                }
-                ('\'', _) => {
-                    stack.push(BraceFrame::Single);
-                    idx = idx.saturating_add(1);
-                }
-                ('"', _) => {
-                    stack.push(BraceFrame::Double);
-                    idx = idx.saturating_add(1);
-                }
-                ('$', Some('\'')) => {
-                    stack.push(BraceFrame::Ansi);
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('{')) => {
-                    stack.push(BraceFrame::Param);
-                    idx = idx.saturating_add(2);
-                }
-                _ => idx = idx.saturating_add(1),
-            },
-            None => break,
+            all_emptyable: true,
+            pending_dollar: initial_pending_dollar,
         }
     }
-    None
-}
 
-/// Advance past a quote, escape, or nested `${…}` starting at `chars[idx]`, returning the next
-/// character index (always strictly greater than `idx`).
-fn advance_raw_atom(chars: &[char], idx: usize) -> usize {
-    let Some(&ch) = chars.get(idx) else {
-        return idx;
-    };
-    let next = chars.get(idx.saturating_add(1)).copied();
-    match (ch, next) {
-        ('\\', Some(_)) => idx.saturating_add(2).min(chars.len()),
-        ('\'', _) => {
-            let mut cursor = idx.saturating_add(1);
-            while let Some(&inner_ch) = chars.get(cursor) {
-                cursor = cursor.saturating_add(1);
-                if inner_ch == '\'' {
-                    break;
-                }
-            }
-            cursor
+    const fn merge_child(&mut self, child: &ParameterDecodeResult) {
+        self.diagnostics.merge(child.diagnostics);
+    }
+
+    fn finish(self, text: String) -> ParameterDecodeResult {
+        ParameterDecodeResult {
+            text,
+            diagnostics: self.diagnostics,
+            all_emptyable: self.all_emptyable,
+            ends_with_dollar: self.pending_dollar,
         }
-        ('$', Some('\'')) => {
-            let after = chars.get(idx.saturating_add(2)..).unwrap_or_default();
-            let (_, consumed) = split_ansi_quote(after);
-            idx.saturating_add(2)
-                .saturating_add(consumed)
-                .min(chars.len())
-        }
-        ('"', _) => {
-            let mut cursor = idx.saturating_add(1);
-            while let Some(&inner_ch) = chars.get(cursor) {
-                let inner_next = chars.get(cursor.saturating_add(1)).copied();
-                match (inner_ch, inner_next) {
-                    ('\\', Some(_)) => cursor = cursor.saturating_add(2),
-                    ('"', _) => return cursor.saturating_add(1),
-                    ('$', Some('{')) => {
-                        if let Some(close) = find_matching_brace(chars, cursor.saturating_add(2)) {
-                            cursor = close.saturating_add(1);
-                        } else {
-                            return chars.len();
-                        }
-                    }
-                    _ => cursor = cursor.saturating_add(1),
-                }
-            }
-            chars.len()
-        }
-        ('$', Some('{')) => find_matching_brace(chars, idx.saturating_add(2))
-            .map_or(chars.len(), |close| close.saturating_add(1)),
-        _ => idx.saturating_add(1),
     }
 }
 
-/// Extract the raw word-producing RHS of a `${…}` parameter expansion body (without outer `${` and
-/// `}`), handling `:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`, and `/pat/replacement`.
-fn extract_parameter_word(inner: &str) -> Option<&str> {
-    let indexed: Vec<(usize, char)> = inner.char_indices().collect();
-    let chars: Vec<char> = indexed.iter().map(|(_, ch)| *ch).collect();
-    let mut pos = 0usize;
-    if chars.first() == Some(&'!')
-        && chars.get(1).is_some_and(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(ch, '_' | '@' | '*' | '#' | '?' | '-' | '$' | '!')
-        })
+fn push_char_bridged(
+    out: &mut String,
+    ch: char,
+    mode: ParameterDecodeMode,
+    pending_dollar: &mut bool,
+    all_emptyable: &mut bool,
+) {
+    if mode == ParameterDecodeMode::BridgeEmptyable
+        && *pending_dollar
+        && ch == '('
+        && !out.ends_with('$')
     {
-        pos = 1;
+        out.push('$');
     }
-    match chars.get(pos).copied()? {
-        ch if ch.is_ascii_alphabetic() || ch == '_' => {
-            pos = pos.saturating_add(1);
-            while chars
-                .get(pos)
-                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+    out.push(ch);
+    *pending_dollar = ch == '$';
+    *all_emptyable = false;
+}
+
+fn push_str_bridged(
+    out: &mut String,
+    text: &str,
+    mode: ParameterDecodeMode,
+    pending_dollar: &mut bool,
+    all_emptyable: &mut bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if mode == ParameterDecodeMode::BridgeEmptyable
+        && *pending_dollar
+        && text.starts_with('(')
+        && !out.ends_with('$')
+    {
+        out.push('$');
+    }
+    out.push_str(text);
+    *pending_dollar = text.ends_with('$');
+    *all_emptyable = false;
+}
+
+/// Apply one decoded `${inner}` parameter expansion into the output buffer according to `ctx.mode`.
+/// Returns `true` when the expansion was consumed (advancing past `}`), or `false` when it should
+/// remain literal.
+fn apply_parameter_op(
+    inner: &str,
+    ctx: DecodeContext,
+    out: &mut String,
+    state: &mut DecodeState,
+    acc: &mut AnalysisAccumulator,
+) -> bool {
+    let op = extract_parameter_op(inner, acc);
+    match ctx.mode {
+        ParameterDecodeMode::Literal => false,
+        ParameterDecodeMode::ElideAll => true,
+        ParameterDecodeMode::RhsWords => match op.rhs_word() {
+            Some(word) => {
+                let child = decode_nested(word, ctx, acc);
+                state.merge_child(&child);
+                out.push_str(&child.text);
+                true
+            }
+            None if matches!(op, ParameterOp::Emptyable) => true,
+            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+                out.push('0');
+                true
+            }
+            None => false,
+        },
+        ParameterDecodeMode::UnsetVariables => match op.unset_word() {
+            Some(word) => {
+                let child = decode_nested(word, ctx, acc);
+                state.merge_child(&child);
+                out.push_str(&child.text);
+                true
+            }
+            None if matches!(
+                op,
+                ParameterOp::Alternate(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable
+            ) =>
             {
-                pos = pos.saturating_add(1);
+                true
             }
-            if chars.get(pos) == Some(&'[') {
-                pos = pos.saturating_add(1);
-                let mut depth = 1usize;
-                while pos < chars.len() && depth > 0 {
-                    match chars.get(pos).copied() {
-                        Some('[') => {
-                            depth = depth.saturating_add(1);
-                            pos = pos.saturating_add(1);
-                        }
-                        Some(']') => {
-                            depth = depth.saturating_sub(1);
-                            pos = pos.saturating_add(1);
-                        }
-                        Some(_) => pos = advance_raw_atom(&chars, pos),
-                        None => break,
+            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+                out.push('0');
+                true
+            }
+            None => false,
+        },
+        ParameterDecodeMode::BridgeEmptyable => match op.rhs_word() {
+            Some(word) => {
+                let child = decode_nested(word, ctx, acc);
+                let op_can_be_empty =
+                    !matches!(op, ParameterOp::ColonDefault(_)) || child.all_emptyable;
+                state.merge_child(&child);
+                state.all_emptyable &= op_can_be_empty;
+                let was_pending = state.pending_dollar;
+                let is_filler_emptyable =
+                    op_can_be_empty && !child.text.contains(['$', '(', ')', '`', '[', ']']);
+                if !is_filler_emptyable && !child.text.is_empty() {
+                    if was_pending && child.text.starts_with('(') && !out.ends_with('$') {
+                        out.push('$');
                     }
+                    out.push_str(&child.text);
+                    state.pending_dollar = child.text.ends_with('$');
                 }
-                if depth > 0 {
-                    return None;
-                }
+                state.pending_dollar |= child.ends_with_dollar || (op_can_be_empty && was_pending);
+                true
             }
-        }
-        ch if ch.is_ascii_digit() => {
-            while chars.get(pos).is_some_and(char::is_ascii_digit) {
-                pos = pos.saturating_add(1);
+            None if matches!(op, ParameterOp::Emptyable) => true,
+            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+                push_char_bridged(
+                    out,
+                    '0',
+                    ctx.mode,
+                    &mut state.pending_dollar,
+                    &mut state.all_emptyable,
+                );
+                true
             }
-        }
-        '@' | '*' | '#' | '?' | '-' | '$' | '!' => {
-            pos = pos.saturating_add(1);
-        }
-        _ => return None,
+            None => false,
+        },
     }
-    let byte_pos = indexed.get(pos)?.0;
-    let rest = inner.get(byte_pos..)?;
-    if rest.starts_with(":-")
-        || rest.starts_with(":=")
-        || rest.starts_with(":?")
-        || rest.starts_with(":+")
-    {
-        return rest.get(2..);
-    }
-    if rest.starts_with(['-', '=', '?', '+']) {
-        return rest.get(1..);
-    }
-    if rest.starts_with('/') {
-        let mut pat_pos = pos.saturating_add(1);
-        if matches!(chars.get(pat_pos), Some('/' | '#' | '%')) {
-            pat_pos = pat_pos.saturating_add(1);
-        }
-        while let Some(&ch) = chars.get(pat_pos) {
-            if ch == '/' {
-                let rep_idx = pat_pos.saturating_add(1);
-                return match indexed.get(rep_idx) {
-                    Some(&(rep_byte, _)) => inner.get(rep_byte..),
-                    None => Some(""),
-                };
-            }
-            pat_pos = advance_raw_atom(&chars, pat_pos);
-        }
-    }
-    None
 }
 
-/// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a raw shell word fragment and, when
-/// `unwrap_parameters` is true, recursively unwrap nested `${name<op>word}` expansions to their
-/// decoded RHS words.
+fn decode_nested(
+    word: &str,
+    ctx: DecodeContext,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    let next_depth = ctx.depth.saturating_add(1);
+    if ctx.decode_quotes {
+        decode_raw_word_at(word, ctx.mode, next_depth, false, acc)
+    } else {
+        expand_unquoted_parameter_words_at(word, ctx.mode, next_depth, false, acc)
+    }
+}
+
+/// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a raw shell word fragment and resolve nested
+/// `${…}` / `$var` expansions according to `mode`, charging brace scans against `acc` and failing
+/// closed when parameter nesting reaches `MAX_PARAMETER_DECODE_DEPTH`.
 pub(in crate::policy) fn decode_raw_word(
     raw: &str,
-    unwrap_parameters: bool,
+    mode: ParameterDecodeMode,
     depth: usize,
-) -> (String, bool) {
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    decode_raw_word_at(raw, mode, depth, false, acc)
+}
+
+fn decode_raw_word_at(
+    raw: &str,
+    mode: ParameterDecodeMode,
+    depth: usize,
+    initial_pending_dollar: bool,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
     let chars: Vec<char> = raw.chars().collect();
     let mut decoded = String::with_capacity(raw.len());
-    let mut has_ambiguous = false;
+    let mut state = DecodeState::new(initial_pending_dollar);
     let mut quote = None;
     let mut idx = 0usize;
     while let Some(&ch) = chars.get(idx) {
+        if !acc.charge(1) {
+            break;
+        }
         let next = chars.get(idx.saturating_add(1)).copied();
         match quote {
             Some(Quote::Single) => {
                 if ch == '\'' {
                     quote = None;
                 } else {
-                    decoded.push(ch);
+                    push_char_bridged(
+                        &mut decoded,
+                        ch,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                 }
                 idx = idx.saturating_add(1);
             }
@@ -249,37 +285,70 @@ pub(in crate::policy) fn decode_raw_word(
                     quote = None;
                     idx = idx.saturating_add(1);
                 }
-                ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
-                    decoded.push(escaped);
+                ('\\', Some('\n')) => {
                     idx = idx.saturating_add(2);
                 }
-                ('$', Some('{')) if unwrap_parameters && depth < MAX_PARAMETER_DECODE_DEPTH => {
-                    if let Some(close) = find_matching_brace(&chars, idx.saturating_add(2)) {
-                        let inner: String = chars
-                            .get(idx.saturating_add(2)..close)
-                            .unwrap_or_default()
-                            .iter()
-                            .collect();
-                        if let Some(rhs) = extract_parameter_word(&inner) {
-                            let (expanded, amb) =
-                                decode_raw_word(rhs, true, depth.saturating_add(1));
-                            has_ambiguous |= amb;
-                            decoded.push_str(&expanded);
-                            idx = close.saturating_add(1);
-                            continue;
-                        }
+                ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
+                    push_char_bridged(
+                        &mut decoded,
+                        escaped,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) if mode != ParameterDecodeMode::Literal => {
+                    let ctx = DecodeContext {
+                        mode,
+                        depth,
+                        decode_quotes: true,
+                    };
+                    if let Some(next_idx) =
+                        step_braced_parameter(&chars, idx, ctx, &mut decoded, &mut state, acc)
+                    {
+                        idx = next_idx;
+                        continue;
                     }
-                    decoded.push(ch);
+                    break;
+                }
+                ('$', _) if mode != ParameterDecodeMode::Literal => {
+                    if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                        idx = var_end;
+                        continue;
+                    }
+                    push_char_bridged(
+                        &mut decoded,
+                        ch,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(1);
                 }
                 _ => {
-                    decoded.push(ch);
+                    push_char_bridged(
+                        &mut decoded,
+                        ch,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(1);
                 }
             },
             None => match (ch, next) {
+                ('\\', Some('\n')) => {
+                    idx = idx.saturating_add(2);
+                }
                 ('\\', Some(escaped)) => {
-                    decoded.push(escaped);
+                    push_char_bridged(
+                        &mut decoded,
+                        escaped,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(2);
                 }
                 ('\'', _) => {
@@ -292,133 +361,359 @@ pub(in crate::policy) fn decode_raw_word(
                 }
                 ('$', Some('\'')) => {
                     let rest = chars.get(idx.saturating_add(2)..).unwrap_or_default();
-                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut decoded);
-                    has_ambiguous |= ambiguous;
+                    let mut ansi_text = String::new();
+                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut ansi_text);
+                    state.diagnostics.has_ambiguous_ansi |= ambiguous;
+                    push_str_bridged(
+                        &mut decoded,
+                        &ansi_text,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(2).saturating_add(consumed);
                 }
                 ('$', Some('"')) => {
                     quote = Some(Quote::Double);
                     idx = idx.saturating_add(2);
                 }
-                ('$', Some('{')) if unwrap_parameters && depth < MAX_PARAMETER_DECODE_DEPTH => {
-                    if let Some(close) = find_matching_brace(&chars, idx.saturating_add(2)) {
-                        let inner: String = chars
-                            .get(idx.saturating_add(2)..close)
-                            .unwrap_or_default()
-                            .iter()
-                            .collect();
-                        if let Some(rhs) = extract_parameter_word(&inner) {
-                            let (expanded, amb) =
-                                decode_raw_word(rhs, true, depth.saturating_add(1));
-                            has_ambiguous |= amb;
-                            decoded.push_str(&expanded);
-                            idx = close.saturating_add(1);
-                            continue;
-                        }
+                ('$', Some('{')) if mode != ParameterDecodeMode::Literal => {
+                    let ctx = DecodeContext {
+                        mode,
+                        depth,
+                        decode_quotes: true,
+                    };
+                    if let Some(next_idx) =
+                        step_braced_parameter(&chars, idx, ctx, &mut decoded, &mut state, acc)
+                    {
+                        idx = next_idx;
+                        continue;
                     }
-                    decoded.push(ch);
+                    break;
+                }
+                ('$', _) if mode != ParameterDecodeMode::Literal => {
+                    if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                        idx = var_end;
+                        continue;
+                    }
+                    push_char_bridged(
+                        &mut decoded,
+                        ch,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(1);
                 }
                 _ => {
-                    decoded.push(ch);
+                    push_char_bridged(
+                        &mut decoded,
+                        ch,
+                        mode,
+                        &mut state.pending_dollar,
+                        &mut state.all_emptyable,
+                    );
                     idx = idx.saturating_add(1);
                 }
             },
         }
     }
-    (decoded, has_ambiguous)
+    state.finish(decoded)
 }
 
-/// Decode the word-producing RHS of a collapsed `${…}` parameter expansion (stripping `name<op>`
-/// and recursively unwrapping nested `${…}` words) so split boundaries such as `'$'${x:-'(cmd)'}`
-/// reconstruct `$(cmd)`. Falls back to full-body decoding when there is no word-producing operator.
-pub(in crate::policy) fn decode_parameter_rhs(raw: &str) -> (String, bool) {
+/// Process `${…}` starting at `chars[idx]`, returning the next index or `None` if decoding should
+/// terminate immediately (depth limit or analysis budget reached).
+fn step_braced_parameter(
+    chars: &[char],
+    idx: usize,
+    ctx: DecodeContext,
+    out: &mut String,
+    state: &mut DecodeState,
+    acc: &mut AnalysisAccumulator,
+) -> Option<usize> {
+    if ctx.mode != ParameterDecodeMode::ElideAll && ctx.depth >= MAX_PARAMETER_DECODE_DEPTH {
+        state.diagnostics.hit_depth_limit = true;
+        return None;
+    }
+    match find_matching_brace(chars, idx.saturating_add(2), acc) {
+        BraceMatch::LimitReached => None,
+        BraceMatch::Found(close) => {
+            let inner: String = chars
+                .get(idx.saturating_add(2)..close)
+                .unwrap_or_default()
+                .iter()
+                .collect();
+            if apply_parameter_op(&inner, ctx, out, state, acc) {
+                Some(close.saturating_add(1))
+            } else {
+                push_char_bridged(
+                    out,
+                    '$',
+                    ctx.mode,
+                    &mut state.pending_dollar,
+                    &mut state.all_emptyable,
+                );
+                Some(idx.saturating_add(1))
+            }
+        }
+        BraceMatch::Unclosed => {
+            push_char_bridged(
+                out,
+                '$',
+                ctx.mode,
+                &mut state.pending_dollar,
+                &mut state.all_emptyable,
+            );
+            Some(idx.saturating_add(1))
+        }
+    }
+}
+
+/// Decode a collapsed `${…}` parameter expansion according to `mode`, charging brace scans against
+/// `acc` and failing closed when parameter nesting reaches `MAX_PARAMETER_DECODE_DEPTH`.
+pub(in crate::policy) fn decode_parameter_with_mode(
+    raw: &str,
+    mode: ParameterDecodeMode,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
     let inner = raw
         .strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
         .unwrap_or(raw);
-    match extract_parameter_word(inner) {
-        Some(rhs) => decode_raw_word(rhs, true, 0),
-        None => decode_raw_word(inner, false, 0),
+    match mode {
+        ParameterDecodeMode::Literal => decode_raw_word_at(inner, mode, 0, false, acc),
+        ParameterDecodeMode::ElideAll => ParameterDecodeResult {
+            all_emptyable: true,
+            ..ParameterDecodeResult::default()
+        },
+        ParameterDecodeMode::RhsWords
+        | ParameterDecodeMode::UnsetVariables
+        | ParameterDecodeMode::BridgeEmptyable => {
+            let mut out = String::with_capacity(inner.len());
+            let mut state = DecodeState::new(false);
+            let ctx = DecodeContext {
+                mode,
+                depth: 0,
+                decode_quotes: true,
+            };
+            if apply_parameter_op(inner, ctx, &mut out, &mut state, acc) {
+                state.finish(out)
+            } else {
+                decode_raw_word_at(inner, ParameterDecodeMode::Literal, 0, false, acc)
+            }
+        }
     }
 }
 
-/// Unwrap uncollapsed `${name<op>word}` expansions (such as `${x:-$}`) inside an already-tokenized
-/// string without re-stripping literal quotes, so split boundaries like `${x:-$}'(cmd)'` also
-/// reconstruct `$(cmd)`.
-pub(in crate::policy) fn expand_unquoted_parameter_words(text: &str) -> String {
-    expand_unquoted_parameter_words_at(text, 0)
+/// Resolve uncollapsed `${…}` and `$var` expansions inside an already-tokenized string without
+/// re-stripping literal quotes, charging brace scans against `acc` and failing closed at
+/// `MAX_PARAMETER_DECODE_DEPTH`.
+pub(in crate::policy) fn expand_unquoted_parameter_words(
+    text: &str,
+    mode: ParameterDecodeMode,
+    initial_pending_dollar: bool,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    expand_unquoted_parameter_words_at(text, mode, 0, initial_pending_dollar, acc)
 }
 
-fn expand_unquoted_parameter_words_at(text: &str, depth: usize) -> String {
-    if depth >= MAX_PARAMETER_DECODE_DEPTH || !text.contains("${") {
-        return text.to_owned();
+fn expand_unquoted_parameter_words_at(
+    text: &str,
+    mode: ParameterDecodeMode,
+    depth: usize,
+    initial_pending_dollar: bool,
+    acc: &mut AnalysisAccumulator,
+) -> ParameterDecodeResult {
+    if mode == ParameterDecodeMode::Literal {
+        let mut state = DecodeState::new(initial_pending_dollar);
+        let mut out = String::with_capacity(text.len());
+        push_str_bridged(
+            &mut out,
+            text,
+            mode,
+            &mut state.pending_dollar,
+            &mut state.all_emptyable,
+        );
+        return state.finish(out);
+    }
+    if mode != ParameterDecodeMode::ElideAll
+        && depth >= MAX_PARAMETER_DECODE_DEPTH
+        && text.contains("${")
+    {
+        return ParameterDecodeResult {
+            text: text.to_owned(),
+            diagnostics: DecodeDiagnostics {
+                has_ambiguous_ansi: false,
+                hit_depth_limit: true,
+            },
+            ..ParameterDecodeResult::default()
+        };
+    }
+    if !text.contains('$') {
+        let mut state = DecodeState::new(initial_pending_dollar);
+        let mut out = String::with_capacity(text.len());
+        push_str_bridged(
+            &mut out,
+            text,
+            mode,
+            &mut state.pending_dollar,
+            &mut state.all_emptyable,
+        );
+        return state.finish(out);
     }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
+    let mut state = DecodeState::new(initial_pending_dollar);
     let mut idx = 0usize;
     while let Some(&ch) = chars.get(idx) {
+        if !acc.charge(1) {
+            break;
+        }
         if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'{') {
-            if let Some(close) = find_matching_brace(&chars, idx.saturating_add(2)) {
-                let inner: String = chars
-                    .get(idx.saturating_add(2)..close)
-                    .unwrap_or_default()
-                    .iter()
-                    .collect();
-                if let Some(rhs) = extract_parameter_word(&inner) {
-                    out.push_str(&expand_unquoted_parameter_words_at(
-                        rhs,
-                        depth.saturating_add(1),
-                    ));
-                    idx = close.saturating_add(1);
-                    continue;
-                }
+            let ctx = DecodeContext {
+                mode,
+                depth,
+                decode_quotes: false,
+            };
+            if let Some(next_idx) =
+                step_braced_parameter(&chars, idx, ctx, &mut out, &mut state, acc)
+            {
+                idx = next_idx;
+                continue;
+            }
+            break;
+        }
+        if ch == '$' {
+            if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                idx = var_end;
+                continue;
             }
         }
-        out.push(ch);
+        push_char_bridged(
+            &mut out,
+            ch,
+            mode,
+            &mut state.pending_dollar,
+            &mut state.all_emptyable,
+        );
         idx = idx.saturating_add(1);
     }
-    out
+    state.finish(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::risk::ShellRisk;
 
     #[test]
-    fn parameter_word_extraction_handles_operators_and_subscripts() {
+    fn parameter_operator_classification_handles_operators_and_subscripts() {
+        let mut acc = AnalysisAccumulator::default();
         for (inner, expected) in [
-            ("x:-'$'", Some("'$'")),
-            ("x:-'(rm -rf /)'", Some("'(rm -rf /)'")),
-            ("x:=$'\\x24'", Some("$'\\x24'")),
-            ("x+word", Some("word")),
-            ("a[0]:-'$'", Some("'$'")),
-            ("a['x:-y']:-'$'", Some("'$'")),
-            ("1:-'$'", Some("'$'")),
-            ("!#:-'$'", Some("'$'")),
-            ("x/a/'$'", Some("'$'")),
-            ("x//'a/b'/'$'", Some("'$'")),
-            ("x", None),
-            ("x:0:1", None),
-            ("#x", None),
+            ("x:-'$'", ParameterOp::ColonDefault("'$'")),
+            ("x:-'(rm -rf /)'", ParameterOp::ColonDefault("'(rm -rf /)'")),
+            ("x:=$'\\x24'", ParameterOp::ColonDefault("$'\\x24'")),
+            ("x-'foo'", ParameterOp::UnsetDefault("'foo'")),
+            ("x+word", ParameterOp::Alternate("word")),
+            ("x:+'y'", ParameterOp::Alternate("'y'")),
+            ("a[0]:-'$'", ParameterOp::ColonDefault("'$'")),
+            ("a['x:-y']:-'$'", ParameterOp::ColonDefault("'$'")),
+            ("1:-'$'", ParameterOp::ColonDefault("'$'")),
+            ("!#:-'$'", ParameterOp::ColonDefault("'$'")),
+            ("x/a/'$'", ParameterOp::Replace("'$'")),
+            ("x//'a/b'/'$'", ParameterOp::Replace("'$'")),
+            ("x/a", ParameterOp::Replace("")),
+            ("x", ParameterOp::Emptyable),
+            ("x:0:1", ParameterOp::Emptyable),
+            ("x#'y'", ParameterOp::Emptyable),
+            ("x%'y'", ParameterOp::Emptyable),
+            ("#x", ParameterOp::NonEmptySpecial),
+            ("#a[0]", ParameterOp::NonEmptySpecial),
+            ("#", ParameterOp::NonEmptySpecial),
         ] {
-            assert_eq!(extract_parameter_word(inner), expected, "{inner}");
+            assert_eq!(extract_parameter_op(inner, &mut acc), expected, "{inner}");
         }
     }
 
     #[test]
-    fn nested_parameter_rhs_decoding_reconstructs_split_substitutions() {
-        assert_eq!(
-            decode_parameter_rhs("${x:-'$'${y:-'(rm -rf /)'}}"),
-            ("$(rm -rf /)".to_owned(), false)
+    fn nested_parameter_decoding_reconstructs_rhs_empty_and_bridged_splits() {
+        let mut acc = AnalysisAccumulator::default();
+        let rhs = decode_parameter_with_mode(
+            "${x:-'$'${y:-'(rm -rf /)'}}",
+            ParameterDecodeMode::RhsWords,
+            &mut acc,
         );
-        assert_eq!(
-            decode_parameter_rhs("${x:-$'\\x24'}"),
-            ("$".to_owned(), false)
+        assert_eq!(rhs.text, "$(rm -rf /)");
+        assert!(!rhs.diagnostics.has_ambiguous_ansi);
+        assert!(!rhs.diagnostics.hit_depth_limit);
+
+        let ansi =
+            decode_parameter_with_mode("${x:-$'\\x24'}", ParameterDecodeMode::RhsWords, &mut acc);
+        assert_eq!(ansi.text, "$");
+
+        let unquoted = expand_unquoted_parameter_words(
+            "a[${x:-$}(rm -rf /)]",
+            ParameterDecodeMode::RhsWords,
+            false,
+            &mut acc,
         );
-        assert_eq!(
-            expand_unquoted_parameter_words("a[${x:-$}(rm -rf /)]"),
-            "a[$(rm -rf /)]"
+        assert_eq!(unquoted.text, "a[$(rm -rf /)]");
+
+        let unset = decode_raw_word(
+            "[${x:-'$'}${y:+'z'}'(rm -rf /)']",
+            ParameterDecodeMode::UnsetVariables,
+            0,
+            &mut acc,
+        );
+        assert_eq!(unset.text, "[$(rm -rf /)]");
+
+        let elided = decode_raw_word(
+            "['$'${x-'foo'}'(rm -rf /)']",
+            ParameterDecodeMode::ElideAll,
+            0,
+            &mut acc,
+        );
+        assert_eq!(elided.text, "[$(rm -rf /)]");
+
+        let bridged = decode_raw_word(
+            "[${x:+'$'}${y:+'$(true)'}'(rm -rf /)']",
+            ParameterDecodeMode::BridgeEmptyable,
+            0,
+            &mut acc,
+        );
+        assert_eq!(bridged.text, "[$$(true)$(rm -rf /)]");
+
+        let bridged_filler = decode_raw_word(
+            "[${x:+'`'}${y:+'foo'}'rm -rf /'${x:+'`'}]",
+            ParameterDecodeMode::BridgeEmptyable,
+            0,
+            &mut acc,
+        );
+        assert_eq!(bridged_filler.text, "[`rm -rf /`]");
+    }
+
+    #[test]
+    fn parameter_decode_depth_limit_signals_fail_closed_and_bounds_brace_scans() {
+        let mut acc = AnalysisAccumulator::default();
+        let deep = format!("{}${}", "${x:-".repeat(9), "}".repeat(9));
+        let res =
+            expand_unquoted_parameter_words(&deep, ParameterDecodeMode::RhsWords, false, &mut acc);
+        assert!(
+            res.diagnostics.hit_depth_limit,
+            "depth 9 must signal depth limit"
+        );
+
+        let mut scan_acc = AnalysisAccumulator::default();
+        let many_unclosed = "${".repeat(5_000);
+        let _ = expand_unquoted_parameter_words(
+            &many_unclosed,
+            ParameterDecodeMode::RhsWords,
+            false,
+            &mut scan_acc,
+        );
+        assert!(
+            scan_acc.risks.contains(&ShellRisk::AnalysisLimitReached),
+            "repeated unclosed `${{` must exhaust analysis budget and fail closed"
         );
     }
 }

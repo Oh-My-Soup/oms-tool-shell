@@ -9,8 +9,9 @@ use std::{iter, mem};
 
 pub(super) use self::parameter::HiddenParameter;
 use self::{
-    array_subscript::AssignmentTracker, here_documents::PendingHereDocument,
-    parameter::ParameterFrame,
+    array_subscript::AssignmentTracker,
+    here_documents::PendingHereDocument,
+    parameter::{ParameterFrame, strip_unquoted_continuations},
 };
 use super::{
     host_system::HostSystem, launcher::is_grouping_or_shell_prefix_keyword,
@@ -133,13 +134,34 @@ fn without_continuations(chars: &[char]) -> impl Iterator<Item = char> + '_ {
     })
 }
 
+/// State of a `((` that may begin either arithmetic (`((…))`) or nested subshells (`( (…) )`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnclearParen {
+    frames: usize,
+    depth: usize,
+    start: usize,
+    saw_param_paren: bool,
+}
+
 /// How far the arithmetic goes that `chars` begins with, after its `((`. `None` if a shell could read
-/// it as commands with a quote, a comment or a here-document in them, or if it is long.
+/// it as commands with a quote, a comment, parens inside `${…}`, or a here-document in them, or if
+/// it is long.
 fn arithmetic_length(chars: &[char]) -> Option<usize> {
     const MAX_LENGTH: usize = 256;
     let mut depth = 0usize;
+    let mut param_depth = 0usize;
+    let mut skip_next = false;
     for (length, pair) in chars.windows(2).enumerate().take(MAX_LENGTH) {
+        if mem::take(&mut skip_next) {
+            continue;
+        }
         match pair {
+            ['$', '{'] => {
+                param_depth = param_depth.saturating_add(1);
+                skip_next = true;
+            }
+            ['}', _] if param_depth > 0 => param_depth = param_depth.saturating_sub(1),
+            ['(' | ')', _] if param_depth > 0 => return None,
             [')', ')'] if depth == 0 => return Some(length),
             [')', _] => depth = depth.checked_sub(1)?,
             ['$', '('] | ['\'' | '"' | '`' | '\\' | '#' | '\n', _] => return None,
@@ -182,9 +204,9 @@ struct Scanner<'a> {
     /// Position of the `))` that ends the last `((` which can only be arithmetic.
     arithmetic_end: usize,
     /// Each `((` that can begin arithmetic or two subshells, which differ in the meaning of `'`, `#`
-    /// and `<<`: how many frames were open there, and how many parentheses are open in it. The first
-    /// `)` that does not belong to one of those ends the doubt.
-    unclear_parens: Vec<(usize, usize)>,
+    /// and `<<`: how many frames were open there, how many parentheses are open in it, and where its
+    /// body begins. The first `)` that does not belong to one of those ends the doubt.
+    unclear_parens: Vec<UnclearParen>,
     /// The character before `pos`, or the backslash that escapes it.
     previous: Option<char>,
     /// Whether the end of a continued line is between `previous` and `pos`.
@@ -371,6 +393,7 @@ impl<'a> Scanner<'a> {
                 self.take(1);
             }
             ')' if self.peek(1) == Some(')') => {
+                self.push_arithmetic_expression(start, self.pos);
                 self.is_word_start = false;
                 self.close_hiding_frame(')', 2);
             }
@@ -408,17 +431,27 @@ impl<'a> Scanner<'a> {
 
     fn follow_open_paren(&mut self) {
         let frame_count = self.stack.len();
-        if let Some((_, depth)) = self
+        if let Some(paren) = self
             .unclear_parens
             .last_mut()
-            .filter(|(frames, _)| *frames == frame_count)
+            .filter(|paren| paren.frames == frame_count)
         {
-            *depth += 1;
+            paren.depth = paren.depth.saturating_add(1);
         } else if self.previous == Some('(') && !self.is_in_arithmetic() {
-            let rest = self.chars.get(self.pos + 1..).unwrap_or_default();
+            let body_start = self.pos.saturating_add(1);
+            let rest = self.chars.get(body_start..).unwrap_or_default();
             match arithmetic_length(rest) {
-                Some(length) => self.arithmetic_end = self.pos + 1 + length,
-                None => self.unclear_parens.push((frame_count, 0)),
+                Some(length) => {
+                    let body_end = body_start.saturating_add(length);
+                    self.arithmetic_end = body_end;
+                    self.push_arithmetic_expression(body_start, body_end);
+                }
+                None => self.unclear_parens.push(UnclearParen {
+                    frames: frame_count,
+                    depth: 0,
+                    start: body_start,
+                    saw_param_paren: false,
+                }),
             }
         }
     }
@@ -426,10 +459,16 @@ impl<'a> Scanner<'a> {
     fn follow_close_paren(&mut self) {
         let frame_count = self.stack.len();
         match self.unclear_parens.last_mut() {
-            Some((frames, 0)) if *frames == frame_count => {
-                self.unclear_parens.pop();
+            Some(paren) if paren.frames == frame_count && paren.depth == 0 => {
+                if let Some(closed) = self.unclear_parens.pop() {
+                    if self.peek(1) == Some(')') || closed.saw_param_paren {
+                        self.push_arithmetic_expression(closed.start, self.pos);
+                    }
+                }
             }
-            Some((frames, depth)) if *frames == frame_count => *depth -= 1,
+            Some(paren) if paren.frames == frame_count => {
+                paren.depth = paren.depth.saturating_sub(1);
+            }
             _ => {}
         }
     }
@@ -442,7 +481,7 @@ impl<'a> Scanner<'a> {
     fn is_in_unclear_parens(&self) -> bool {
         self.unclear_parens
             .last()
-            .is_some_and(|(frames, _)| *frames == self.stack.len())
+            .is_some_and(|paren| paren.frames == self.stack.len())
     }
 
     /// Read the word at `pos`, where a keyword can stand, and follow `case … esac`.
@@ -565,8 +604,11 @@ impl<'a> Scanner<'a> {
         self.open_cases.truncate(first);
         let first = self
             .unclear_parens
-            .partition_point(|(frames, _)| *frames < frame_count);
-        self.unclear_parens.truncate(first);
+            .partition_point(|paren| paren.frames < frame_count);
+        let remaining: Vec<UnclearParen> = self.unclear_parens.drain(first..).collect();
+        for paren in remaining {
+            self.push_arithmetic_expression(paren.start, self.pos);
+        }
         // For some shells, the body of such a here-document follows after the substitution.
         self.scan.has_unclear_end |= !self.take_documents_of_frame().is_empty();
         self.is_word_start = false;
@@ -770,6 +812,20 @@ impl<'a> Scanner<'a> {
         self.close_hiding_frame('`', 1);
     }
 
+    /// Capture a raw arithmetic/subscript expression (`$((…))`, `((…))`, `${a[…]}`, `${x:…}`)
+    /// for parameter-boundary subscript inspection when it contains `$` or `` ` ``.
+    fn push_arithmetic_expression(&mut self, start: usize, end: usize) {
+        let slice = self.chars.get(start..end).unwrap_or_default();
+        if !slice.iter().any(|ch| matches!(ch, '$' | '`')) {
+            return;
+        }
+        if self.acc.charge(slice.len()) {
+            self.scan
+                .array_subscripts
+                .push(strip_unquoted_continuations(slice));
+        }
+    }
+
     fn push_slice(&mut self, start: usize, end: usize) {
         let content = self.chars.get(start..end).unwrap_or_default();
         if self.acc.charge(content.len()) {
@@ -815,21 +871,33 @@ impl<'a> Scanner<'a> {
 
     fn finish(mut self) -> ShellScan {
         self.scan.has_unclear_end |= self.is_in_array;
+        for paren in mem::take(&mut self.unclear_parens) {
+            self.push_arithmetic_expression(paren.start, self.chars.len());
+        }
         // The content of a substitution that does not end is analyzed all the same.
         for frame in mem::take(&mut self.stack).into_iter().rev() {
             match frame {
-                ScanFrame::CommandSubstitution { start, .. }
-                | ScanFrame::Arithmetic { start, .. }
-                | ScanFrame::Backtick { start } => {
+                ScanFrame::CommandSubstitution { start, .. } | ScanFrame::Backtick { start } => {
                     if start < self.chars.len() {
                         self.push_slice(start, self.chars.len());
                     }
                 }
+                ScanFrame::Arithmetic { start, .. } => {
+                    if start < self.chars.len() {
+                        self.push_arithmetic_expression(start, self.chars.len());
+                        self.push_slice(start, self.chars.len());
+                    }
+                }
                 ScanFrame::HereDocument => {}
+                ScanFrame::Parameter(parameter) => {
+                    self.scan.has_unclear_end = true;
+                    if let Some(start) = parameter.open_arithmetic_start() {
+                        self.push_arithmetic_expression(start, self.chars.len());
+                    }
+                }
                 ScanFrame::SingleQuote
                 | ScanFrame::AnsiQuote
                 | ScanFrame::DoubleQuote
-                | ScanFrame::Parameter(_)
                 | ScanFrame::ArraySubscript { .. } => self.scan.has_unclear_end = true,
             }
         }

@@ -1,7 +1,7 @@
 //! Parameter-expansion (`${…}`) scanning, subscript/pattern/substring quote rules, and capture
 //! of quoted parameter bodies for downstream subscript and assignment inspection.
 
-use super::{ScanFrame, Scanner, is_blank, without_continuations};
+use super::{ScanFrame, Scanner, UnclearParen, is_blank, without_continuations};
 use crate::policy::risk::AnalysisAccumulator;
 
 /// State of an open `${…}` parameter expansion frame.
@@ -15,7 +15,34 @@ pub(super) struct ParameterFrame {
     /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
     /// it, a shell can expand even the text in single quotes.
     subscript_depth: Option<usize>,
+    /// Character offset in `Scanner.chars` right after the opening `[` of `${name[…]}`.
+    subscript_start: Option<usize>,
+    /// Character offset in `Scanner.chars` where a substring arithmetic expression (`${name:…}` or
+    /// `${name[…]:…}`) begins.
+    arithmetic_start: Option<usize>,
     has_quotes: bool,
+    /// Whether collapsing `${…}` to `${}` in `Scanner.stage` is required so tokenization does not
+    /// split on inner quotes, blanks, parentheses, or redirection operators.
+    needs_collapse: bool,
+}
+
+impl ParameterFrame {
+    pub(super) const fn open_arithmetic_start(self) -> Option<usize> {
+        match self.subscript_start {
+            Some(start) => Some(start),
+            None => self.arithmetic_start,
+        }
+    }
+}
+
+/// Whether `body` (starting at `${`) names `$IFS` (`${IFS…}`) so unquoted `$IFS` detection in the
+/// tokenizer continues to see it when there are no quotes inside.
+fn is_ifs_parameter_body(body: &str) -> bool {
+    body.strip_prefix("${IFS").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    })
 }
 
 /// A parameter expansion (`${…}`) whose quoted content was collapsed to `${}` in the stage text so
@@ -117,20 +144,37 @@ impl Scanner<'_> {
             '}' => {
                 self.scan.has_unclear_end |=
                     frame.subscript_depth.is_some() || in_plain_single_quote;
-                self.close_parameter(frame.stage_length, frame.has_quotes);
+                if let Some(start) = frame.arithmetic_start {
+                    self.push_arithmetic_expression(start, self.pos);
+                }
+                self.close_parameter(frame.stage_length, frame.has_quotes, frame.needs_collapse);
             }
             '[' if frame.subscript_depth.is_some() => {
                 if let Some(depth) = frame.subscript_depth {
-                    self.set_subscript_depth(Some(depth.saturating_add(1)));
+                    let next_start = if depth == 0 {
+                        Some(self.pos.saturating_add(1))
+                    } else {
+                        frame.subscript_start
+                    };
+                    self.set_subscript_state(Some(depth.saturating_add(1)), next_start);
                 }
                 self.take(1);
             }
             ']' if frame.subscript_depth.is_some_and(|depth| depth > 0) => {
-                self.take(1);
                 if frame.subscript_depth == Some(1) {
+                    if let Some(start) = frame.subscript_start {
+                        self.push_arithmetic_expression(start, self.pos);
+                    }
+                    self.take(1);
                     self.close_subscript(frame.context);
-                } else if let Some(depth) = frame.subscript_depth {
-                    self.set_subscript_depth(Some(depth.saturating_sub(1)));
+                } else {
+                    self.take(1);
+                    if let Some(depth) = frame.subscript_depth {
+                        self.set_subscript_state(
+                            Some(depth.saturating_sub(1)),
+                            frame.subscript_start,
+                        );
+                    }
                 }
             }
             '$' if self.peek(1) == Some('\'') => {
@@ -157,6 +201,7 @@ impl Scanner<'_> {
             '<' | '>'
                 if frame.context.allows_process_substitution() && self.peek(1) == Some('(') =>
             {
+                self.note_separator_in_parameter();
                 self.open_substitution(2);
             }
             '(' | ')' => {
@@ -164,15 +209,22 @@ impl Scanner<'_> {
                 // inside `${…}` (including nested subscripts/substrings), so `${x:+(}` shifts
                 // which `)` closes the outer `((`. Flag ambiguity and keep `unclear_parens` depth
                 // synchronized so subsequent expansions still run under `UnclearParens`.
-                if let Some((_, depth)) = self.unclear_parens_for_parameter() {
+                if let Some(paren) = self.unclear_parens_for_parameter() {
                     if ch == '(' {
-                        *depth = depth.saturating_add(1);
+                        paren.depth = paren.depth.saturating_add(1);
                     }
+                    paren.saw_param_paren = true;
                     self.scan.has_unclear_end = true;
+                }
+                self.note_separator_in_parameter();
+                self.take(1);
+            }
+            _ => {
+                if is_blank(ch) || matches!(ch, '<' | '>' | '&') {
+                    self.note_separator_in_parameter();
                 }
                 self.take(1);
             }
-            _ => self.take(1),
         }
     }
 
@@ -264,14 +316,18 @@ impl Scanner<'_> {
             context,
             single_quotes,
             subscript_depth: has_subscript.then_some(0),
+            subscript_start: None,
+            arithmetic_start: is_substring.then_some(self.pos),
             has_quotes: false,
+            needs_collapse: false,
         }));
     }
 
     fn close_subscript(&mut self, context: ParameterContext) {
         let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
         let operator = rest.next();
-        let next_context = if is_substring_operator(operator, rest.next()) {
+        let is_substring = is_substring_operator(operator, rest.next());
+        let next_context = if is_substring {
             ParameterContext::DoubleQuotedOrArithmetic
         } else {
             context
@@ -282,9 +338,12 @@ impl Scanner<'_> {
             } else {
                 ParameterSingleQuotes::Quoted
             };
+        let next_arithmetic_start = is_substring.then_some(self.pos);
         if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
             frame.context = next_context;
             frame.subscript_depth = None;
+            frame.subscript_start = None;
+            frame.arithmetic_start = next_arithmetic_start;
             frame.single_quotes = next_single_quotes;
         }
     }
@@ -299,26 +358,42 @@ impl Scanner<'_> {
         }
     }
 
-    fn close_parameter(&mut self, stage_length: usize, has_quotes: bool) {
+    fn close_parameter(&mut self, stage_length: usize, has_quotes: bool, needs_collapse: bool) {
         self.stack.pop();
-        if has_quotes && self.hiding_frames == 0 {
-            let first_inner = self
-                .hidden_parameters
-                .partition_point(|hidden| hidden.offset < stage_length);
-            let inner_hidden = self.hidden_parameters.split_off(first_inner);
-            if let Some(body) = self.stage.get(stage_length..) {
-                if let Some(raw) =
-                    rebuild_with_hidden_parameters(body, stage_length, &inner_hidden, '}', self.acc)
-                {
-                    self.hidden_parameters.push(HiddenParameter {
-                        offset: stage_length,
-                        raw,
-                    });
+        if needs_collapse && self.hiding_frames == 0 {
+            if let Some(ScanFrame::Parameter(parent)) = self.stack.last_mut() {
+                parent.needs_collapse = true;
+                parent.has_quotes |= has_quotes;
+            } else {
+                let skip_collapse = !has_quotes
+                    && self
+                        .stage
+                        .get(stage_length..)
+                        .is_some_and(is_ifs_parameter_body);
+                if !skip_collapse {
+                    let first_inner = self
+                        .hidden_parameters
+                        .partition_point(|hidden| hidden.offset < stage_length);
+                    let inner_hidden = self.hidden_parameters.split_off(first_inner);
+                    if let Some(body) = self.stage.get(stage_length..) {
+                        if let Some(raw) = rebuild_with_hidden_parameters(
+                            body,
+                            stage_length,
+                            &inner_hidden,
+                            '}',
+                            self.acc,
+                        ) {
+                            self.hidden_parameters.push(HiddenParameter {
+                                offset: stage_length,
+                                raw,
+                            });
+                        }
+                    }
+                    // The words of the stage must not depend on quotes or word separators in here.
+                    self.stage.truncate(stage_length);
+                    self.stage.push_str("${");
                 }
             }
-            // The words of the stage must not depend on quotes in here.
-            self.stage.truncate(stage_length);
-            self.stage.push_str("${");
         }
         self.take(1);
     }
@@ -326,18 +401,32 @@ impl Scanner<'_> {
     fn note_quotes_in_parameter(&mut self) {
         if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
             frame.has_quotes = true;
+            frame.needs_collapse = true;
         }
     }
 
-    fn set_subscript_depth(&mut self, depth: Option<usize>) {
+    fn note_separator_in_parameter(&mut self) {
+        let in_double_quotes = self
+            .stack
+            .iter()
+            .any(|frame| matches!(frame, ScanFrame::DoubleQuote));
+        if !in_double_quotes {
+            if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
+                frame.needs_collapse = true;
+            }
+        }
+    }
+
+    fn set_subscript_state(&mut self, depth: Option<usize>, start: Option<usize>) {
         if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
             frame.subscript_depth = depth;
+            frame.subscript_start = start;
         }
     }
 
     /// Return the active `unclear_parens` entry if the current chain of `Parameter` frames sits
     /// directly inside it (with no intervening quote, arithmetic, or command substitution frame).
-    fn unclear_parens_for_parameter(&mut self) -> Option<&mut (usize, usize)> {
+    fn unclear_parens_for_parameter(&mut self) -> Option<&mut UnclearParen> {
         let base_frames = self
             .stack
             .iter()
@@ -345,7 +434,7 @@ impl Scanner<'_> {
             .map_or(0, |index| index.saturating_add(1));
         self.unclear_parens
             .last_mut()
-            .filter(|(frames, _)| *frames == base_frames)
+            .filter(|paren| paren.frames == base_frames)
     }
 }
 
@@ -393,4 +482,60 @@ pub(super) fn rebuild_with_hidden_parameters(
     }
     rebuilt.push(closer);
     Some(rebuilt)
+}
+
+/// Remove `\\\n` line continuations outside single quotes and `$'…'` ANSI-C quotes so captured
+/// raw arithmetic/subscript slices match how bash joins continued parameter syntax.
+pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
+    let mut out = String::with_capacity(slice.len());
+    let mut in_single = false;
+    let mut in_ansi = false;
+    let mut idx = 0usize;
+    while let Some(&ch) = slice.get(idx) {
+        let next = slice.get(idx.saturating_add(1)).copied();
+        if in_single {
+            out.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            idx = idx.saturating_add(1);
+        } else if in_ansi {
+            if let ('\\', Some(escaped)) = (ch, next) {
+                out.push(ch);
+                out.push(escaped);
+                idx = idx.saturating_add(2);
+            } else {
+                out.push(ch);
+                if ch == '\'' {
+                    in_ansi = false;
+                }
+                idx = idx.saturating_add(1);
+            }
+        } else {
+            match (ch, next) {
+                ('\\', Some('\n')) => idx = idx.saturating_add(2),
+                ('\\', Some(escaped)) => {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('\'')) => {
+                    in_ansi = true;
+                    out.push('$');
+                    out.push('\'');
+                    idx = idx.saturating_add(2);
+                }
+                ('\'', _) => {
+                    in_single = true;
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            }
+        }
+    }
+    out
 }

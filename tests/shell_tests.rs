@@ -2795,6 +2795,325 @@ fn operators_inside_bare_array_subscripts_do_not_split_or_hide_commands() {
     assert!(analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)));
 }
 
+#[test]
+fn empty_expanding_parameter_boundaries_in_subscripts_and_redirections_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        // Empty-expanding parameter operators, bare variables, and unset/empty-set boundaries
+        r"a=( 0 ['$'${x:+'y'}'(rm -rf /)']=1 )",
+        r"a=( 0 ['$'${x#'y'}'(rm -rf /)']=1 )",
+        r"a=( 0 ['$'${x/'a'/'b'}'(rm -rf /)']=1 )",
+        r"a=( 0 [${x:-'$'}${y:+'z'}'(rm -rf /)']=1 )",
+        r"a=( 0 ['$'$x'(rm -rf /)']=1 )",
+        r"a=( 0 ['$'${x}'(rm -rf /)']=1 )",
+        r"[[ a['$'${x:+'y'}'(rm -rf /)'] -eq 0 ]]",
+        r"[[ a['$'$x'(rm -rf /)'] -eq 0 ]]",
+        r"declare a['$'${x:+'y'}'(rm -rf /)']=1",
+        r"printf -v a['$'${x:+'y'}'(rm -rf /)'] 1",
+        r"read a['$'${x:+'y'}'(rm -rf /)'] <<< 1",
+        r"let a['$'${x:+'y'}'(rm -rf /)']=1",
+        r"declare -i w=a['$'${x:+'y'}'(rm -rf /)']",
+        r"a[a[${x:-$}${y:+'z'}${z:-(rm -rf /)}]]=1",
+        r"a[a[${x:-$}$y${z:-(rm -rf /)}]]=1",
+        r"x=; a=( 0 ['$'${x-'foo'}'(rm -rf /)']=1 )",
+        // Output-duplication targets split across empty-expanding parameters
+        r"echo hi >&'$'$x'(rm -rf /)'",
+        r"echo hi >&'$'${x:+'y'}'(rm -rf /)'",
+        r"echo hi >&${x:-'$'}${y:+'z'}'(rm -rf /)'",
+        // Mixed-operator / decoy / filler / double-quoted / unquoted-paren splits
+        r"y=; a=( 0 [${x:-'$'}${y-'foo'}'(rm -rf /)']=1 )",
+        r"x=1; y=; a=( 0 [${x:+'$'}${y-'foo'}'(rm -rf /)']=1 )",
+        r"x=1; a=( 0 [${x:+'$'}${y:+'foo'}'(rm -rf /)']=1 )",
+        r"x=a; a=( 0 [${x/a/'$'}${y/a/'foo'}'(rm -rf /)']=1 )",
+        r"x=1; a=( 0 [${x:+'$'}$y'(rm -rf /)']=1 )",
+        r"y=; a=( 0 [${x:-'$'${y-'foo'}}'(rm -rf /)']=1 )",
+        r"a=( 0 ['$'${x:-${y:+'foo'}}'(rm -rf /)']=1 )",
+        r"x=1; a=( 0 [${x:+'$'}${y:+'$(true)'}'(rm -rf /)']=1 )",
+        r"x=1; a=( 0 [${x:+'`'}${y:+'foo'}'rm -rf /'${x:+'`'}]=1 )",
+        r"x=1; a=( 0 [${x:+'$(r'}${y:+'foo'}'m -rf /)']=1 )",
+        r#"a["\$$x(rm -rf /)"]=1"#,
+        r"declare a[${x:-$}${y:-(rm -rf /)}]=1",
+        r"declare -i w=a[${x:-$}${y:-(rm -rf /)}]",
+        r"a=( 0 [${x:-$}${y:-(rm -rf /)}]=1 )",
+        r"[[ a[a[${x:-$}${y:-(rm -rf /)}]] -eq 0 ]]",
+        r#"let "a[${x:-$}${y:-(rm -rf /)}]=1""#,
+        r"a=( 0 [${a[a[${x:-$}${y:-(rm -rf /)}]]#foo}]=1 )",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "empty-expanding parameter split must claim write footprint: {command}"
+        );
+    }
+
+    for mutating in [
+        r"a=( 0 ['$'${x:+'y'}'(touch marker)']=1 )",
+        r"echo hi >&'$'$x'(touch marker)'",
+        r"declare a['$'$x'(touch marker)']=1",
+    ] {
+        let analysis = analyze_shell_command(mutating);
+        assert!(analysis.severity >= ApprovalSeverity::High, "{mutating}");
+        assert!(analysis.requires_explicit_prompt, "{mutating}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{mutating}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{mutating}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": mutating }))
+            .expect("a valid command has a footprint");
+        assert!(!footprint.write_resources.is_empty(), "{mutating}");
+    }
+
+    for benign in [
+        r"a[0]=1",
+        r"a[$i]=1",
+        r"a[${x:-0}]=1",
+        r"a[${x:+'1'}]=1",
+        r"a=( 0 [$i]=1 )",
+        r"[[ a[$i] -eq 0 ]]",
+        r"declare a[$i]=1",
+        r"printf -v a[$i] 1",
+        r"read a[$i] <<< 1",
+        r"let a[$i]=1",
+        r"a[0 + $i]=1",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+
+    // Plain output redirection with a variable before literal parentheses stays Medium only.
+    let plain_redir = analyze_shell_command(r#"echo hi > "$dir/(file).txt""#);
+    assert_eq!(plain_redir.risks, [ShellRisk::OutputRedirection]);
+}
+
+#[test]
+fn deeply_nested_parameter_expansions_and_unclosed_braces_fail_closed_within_budget() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    let deep_9 = format!("{}${}", "${x:-".repeat(9), "}".repeat(9));
+    let deep_18_quoted = format!("{}'$'{}", "${x:-".repeat(18), "}".repeat(18));
+
+    for command in [
+        format!("a=( 0 [{deep_9}'(rm -rf /)']=1 )"),
+        format!("[[ a[{deep_9}'(rm -rf /)'] -eq 0 ]]"),
+        format!("declare a[{deep_9}'(rm -rf /)']=1"),
+        format!("let a[{deep_9}'(rm -rf /)']=1"),
+        format!("printf -v a[{deep_9}'(rm -rf /)'] 1"),
+        format!("read a[{deep_9}'(rm -rf /)'] <<< 1"),
+        format!("a[a[{deep_9}${{y:-(rm -rf /)}}]]=1"),
+        format!("a=( 0 [{deep_18_quoted}'(rm -rf /)']=1 )"),
+        format!("[[ a[{deep_18_quoted}'(rm -rf /)'] -eq 0 ]]"),
+        format!("echo $(( a[{deep_9}${{y:-(rm -rf /)}}] ))"),
+        format!("echo hi >&{deep_9}'(rm -rf /)'"),
+    ] {
+        let analysis = analyze_shell_command(&command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "depth-limited parameter decode must claim write footprint: {command}"
+        );
+    }
+
+    // At depth 8 (exact decode boundary), the nested expansion still reconstructs `$(rm -rf /)`.
+    let deep_8 = format!("{}${}", "${x:-".repeat(8), "}".repeat(8));
+    let at_boundary = analyze_shell_command(&format!("a=( 0 [{deep_8}'(rm -rf /)']=1 )"));
+    assert_eq!(at_boundary.severity, ApprovalSeverity::Critical);
+    assert!(at_boundary.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })));
+    assert!(at_boundary.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)));
+
+    // Benign shallow nesting remains Benign.
+    let shallow_benign = format!("a=( 0 [{}0{}]=1 )", "${x:-".repeat(4), "}".repeat(4));
+    assert_eq!(
+        analyze_shell_command(&shallow_benign).risks,
+        [ShellRisk::Benign]
+    );
+
+    // Quadratic brace-scan stress inputs must finish quickly and fail closed.
+    let unclosed_braces = format!("a=( 0 [{}]=1 )", "${".repeat(5_000));
+    let nested_unknown_braces = format!(
+        "[[ a[{}{}] -eq 0 ]]",
+        "${1a:".repeat(3_000),
+        "}".repeat(3_000)
+    );
+    for (label, command) in [
+        ("unclosed braces", unclosed_braces),
+        ("nested unknown braces", nested_unknown_braces),
+    ] {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(analyze_shell_command(&command));
+        });
+        let analysis = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("brace-matching scan must stay bounded");
+        assert_eq!(analysis.severity, ApprovalSeverity::Critical, "{label}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)),
+            "{label}: {:?}",
+            analysis.risks
+        );
+    }
+
+    // Deeply nested valid emptyable `${x#...}` elides in linear time without quadratic slowdown.
+    let nested_prefix_strip = format!(
+        "[[ a[{}{}] -eq 0 ]]",
+        "${x#".repeat(3_000),
+        "}".repeat(3_000)
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(analyze_shell_command(&nested_prefix_strip));
+    });
+    let _ = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("nested prefix strip must stay bounded");
+}
+
+#[test]
+fn arithmetic_and_parameter_subscript_boundaries_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    let long_dparen = format!(
+        "(( {} + a[${{x:-$}}${{y:-(rm -rf /)}}] ))",
+        "0+".repeat(150)
+    );
+    for command in [
+        r"echo $(( a[${x:-$}${y:-(rm -rf /)}] ))",
+        r#"echo "$(( a[${x:-$}${y:-(rm -rf /)}] ))""#,
+        r"echo $(( a[${x:-$}$y${z:-(rm -rf /)}] ))",
+        r"echo ${a[a[${x:-$}${y:-(rm -rf /)}]]}",
+        r#"echo "${a[a[${x:-$}${y:-(rm -rf /)}]]}""#,
+        r"x=abc; echo ${x:a[${z:-$}${y:-(rm -rf /)}]}",
+        r"for (( x=0+a[${x:-$}${y:-(rm -rf /)}]; 0; )); do :; done",
+        r"(( a[${x:-$}${y:-(rm -rf /)}] + 1 ))",
+        // Generalized arithmetic, substring, indirect/length, escape, and line-continuation forms
+        r"echo $(( ${x:-a[}${y:-$}${z:-(rm -rf /)}${w:-]} ))",
+        r"a=(1); echo ${#a[a[${x:-$}${y:-(rm -rf /)}]]}",
+        r"echo ${!a[a[${x:-$}${y:-(rm -rf /)}]]}",
+        r"x=abc; echo ${x:0:a[${z:-$}${y:-(rm -rf /)}]}",
+        r#"echo "${a[0]:a[${z:-$}${y:-(rm -rf /)}]}""#,
+        r"echo $(( a[\$(rm -rf /)] ))",
+        r#"echo "${a[a[\$(rm -rf /)]]}""#,
+        r"echo ${a[a[\$(rm -rf /)]]}",
+        r"x=abc; echo ${x:a[\$(rm -rf /)]}",
+        r"(( a[\$(rm -rf /)] ))",
+        r"for (( x=a[\$(rm -rf /)]; 0; )); do :; done",
+        r#"(( a["\$(rm -rf /)"] ))"#,
+        r#"for (( x=0; x < a["\$(rm -rf /)"]; x++ )); do :; done"#,
+        r#"echo $(( a["\$(rm -rf /)"] ))"#,
+        r#"echo "${a[0]:a["\$(rm -rf /)"]}""#,
+        "echo $(( a[${x\\\n:-$}${y:-(rm -rf /)}] ))",
+        long_dparen.as_str(),
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "arithmetic/parameter subscript split must claim write footprint: {command}"
+        );
+    }
+
+    for benign in [
+        r"echo $((x + 1))",
+        r"echo $((a[$i] + 1))",
+        r"echo $((a[${x:-0}] + 1))",
+        r"echo $(( $(( $((1 + 2)) )) ))",
+        r"echo ${a[0]}",
+        r"echo ${a[$i]}",
+        r"echo ${a[${x:-0}]}",
+        r#"echo "${a[$((1 + 2))]}""#,
+        r"echo ${x:$i:$j}",
+        r"echo ${x:0:${n:-1}}",
+        r"(( i = ${x:-1} << 2 ))",
+        r"(( 0 + a[$i] ))",
+        r#"for (( i=0; i<${#a[@]}; i++ )); do echo "${a[i]}"; done"#,
+        r#"(( echo "\$(rm -rf /)" ); true )"#,
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

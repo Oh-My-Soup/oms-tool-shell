@@ -16,7 +16,7 @@ const MAX_ANALYSIS_BYTES: usize = 1024 * 1024;
 /// deeper is reported as [`ShellRisk::AnalysisLimitReached`].
 const MAX_NESTED_ANALYSIS_DEPTH: usize = 6;
 
-const TOO_LONG: &str = "command is too long or too deeply nested to analyze fully";
+pub(super) const TOO_LONG: &str = "command is too long or too deeply nested to analyze fully";
 
 pub(super) const UNCLEAR_END: &str = "command has a quote, substitution or here-document without a clear end, so it cannot be analyzed fully";
 
