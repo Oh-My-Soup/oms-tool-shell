@@ -4,6 +4,7 @@
 
 mod direnv;
 pub(crate) mod env_guard;
+mod names;
 pub(crate) mod replay;
 mod snapshot;
 
@@ -19,9 +20,15 @@ use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 
-pub use self::direnv::{
-    DirenvConfig, DirenvExportDiff, DirenvMode, DirenvPreflight, DirenvTrustPolicy,
-    apply_direnv_preflight, find_envrc, parse_declarative_envrc,
+pub(crate) use self::names::{
+    contains_line_continuation, is_reserved_oms_name, is_reserved_shell_name, is_safe_alias_name,
+};
+pub use self::{
+    direnv::{
+        DirenvConfig, DirenvExportDiff, DirenvMode, DirenvPreflight, DirenvTrustPolicy,
+        apply_direnv_preflight, find_envrc, parse_declarative_envrc,
+    },
+    names::is_safe_posix_ident,
 };
 use self::{
     env_guard::{is_code_loading_env_var, is_ephemeral_env_var, is_sandbox_protected_env_var},
@@ -388,6 +395,11 @@ impl ShellSessionState {
                 "invalid shell alias definition `{key}`"
             )));
         }
+        if contains_line_continuation(&val) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "shell alias `{key}` must not contain backslash-newline continuations"
+            )));
+        }
         if let Some(desc) = detect_blocked_control_chars(&val) {
             return Err(SdkError::CapabilityDenied(format!(
                 "shell alias `{key}` contains blocked control characters: {desc}"
@@ -495,6 +507,7 @@ impl ShellSessionState {
         for (name, body) in &self.aliases {
             if is_safe_alias_name(name)
                 && !body.contains('\0')
+                && !contains_line_continuation(body)
                 && detect_blocked_control_chars(body).is_none()
             {
                 if command_prefix {
@@ -513,7 +526,7 @@ impl ShellSessionState {
     /// Render the validated function and alias restoration preamble replayed before user commands.
     pub(crate) fn replay_preamble(&self) -> String {
         let mut preamble = self.replay_functions_preamble();
-        preamble.push_str(&self.replay_aliases_preamble(false));
+        preamble.push_str(&self.replay_aliases_preamble(true));
         preamble
     }
 
@@ -548,6 +561,12 @@ impl ShellSessionState {
         script.push('\n');
         script.push_str("__oms_capture_state() {\n");
         script.push_str("  __oms_ec=$?\n");
+        // Strip any user-defined functions shadowing wrapper builtins (including `command` itself)
+        // before capturing state so a function defined during the current command cannot hijack
+        // `__oms_capture_state` on exit.
+        script.push_str(
+            "  builtin unset -f command builtin printf pwd export alias declare typeset true exit shopt trap 2>/dev/null || unset -f command builtin printf pwd export alias declare typeset true exit shopt trap 2>/dev/null || true\n",
+        );
         script.push_str("  {\n");
         // Split the per-invocation nonce across two printf arguments so `declare -f` never emits
         // a literal marker line inside the `FUNCS` block. Prefix every builtin with `command` so
@@ -592,9 +611,11 @@ impl ShellSessionState {
         // cannot hijack the EXIT trap when `shopt -s expand_aliases` is active.
         script.push_str("trap '\\__oms_capture_state' EXIT\n");
         script.push_str(&self.replay_functions_preamble());
+        // Replay aliases BEFORE enabling `expand_aliases` so restored alias definitions can never
+        // trigger alias expansion during preamble replay.
+        script.push_str(&self.replay_aliases_preamble(true));
         // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
         script.push_str("command shopt -s expand_aliases 2>/dev/null || command true\n");
-        script.push_str(&self.replay_aliases_preamble(true));
         script.push_str(user_command);
         if !user_command.ends_with('\n') {
             script.push('\n');
@@ -713,6 +734,7 @@ impl ShellSessionState {
             if !is_reserved_oms_name(&name)
                 && is_safe_alias_name(&name)
                 && !body.contains('\0')
+                && !contains_line_continuation(&body)
                 && detect_blocked_control_chars(&body).is_none()
             {
                 self.aliases.insert(name, body);
@@ -724,7 +746,9 @@ impl ShellSessionState {
         if parsed.saw_function_dump {
             self.functions.clear();
             for (name, definition) in parsed.functions {
-                if is_reserved_oms_name(&name) || self.functions.len() >= self.limits.max_functions
+                if is_reserved_oms_name(&name)
+                    || is_reserved_shell_name(&name)
+                    || self.functions.len() >= self.limits.max_functions
                 {
                     continue;
                 }
@@ -736,7 +760,7 @@ impl ShellSessionState {
             }
         } else {
             for (name, definition) in extract_posix_function_definitions(executed_command) {
-                if is_reserved_oms_name(&name) {
+                if is_reserved_oms_name(&name) || is_reserved_shell_name(&name) {
                     continue;
                 }
                 if definition.len() <= self.limits.max_function_body_bytes
@@ -854,31 +878,6 @@ fn lock_sessions(
     mutex: &Mutex<BTreeMap<ShellSessionKey, ShellSessionState>>,
 ) -> MutexGuard<'_, BTreeMap<ShellSessionKey, ShellSessionState>> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Returns `true` if `name` is a valid POSIX shell variable/function identifier.
-pub fn is_safe_posix_ident(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-}
-
-/// Returns `true` if `name` uses the reserved internal `__oms_` prefix (case-insensitive).
-pub(crate) fn is_reserved_oms_name(name: &str) -> bool {
-    name.get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("__oms_"))
-}
-
-pub(crate) fn is_safe_alias_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !is_reserved_oms_name(name)
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 /// Convert a captured `pwd` line into a native [`PathBuf`], translating MSYS2 (`/c/...`) and

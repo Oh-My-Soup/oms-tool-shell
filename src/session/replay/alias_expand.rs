@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 
 use oms_sdk::SdkError;
 
+use crate::session::contains_line_continuation;
+
 /// Maximum alias chain depth allowed during replay policy expansion (`CS-37`).
 const MAX_ALIAS_EXPANSION_DEPTH: usize = 6;
 
@@ -35,7 +37,8 @@ const MAX_ALIAS_EXPANSION_STEPS: usize = MAX_EXPANDED_COMMAND_BYTES * 4;
 /// double-quoted command substitutions and backticks) so pre-spawn security and policy guards
 /// evaluate the effective command that the shell will execute.
 ///
-/// Fails closed with [`SdkError::CapabilityDenied`] if an alias chain exceeds
+/// Fails closed with [`SdkError::CapabilityDenied`] if backslash-newline line continuations are
+/// present while persisted aliases are active (`CS-34`), if an alias chain exceeds
 /// [`MAX_ALIAS_EXPANSION_DEPTH`], total expansions exceed [`MAX_TOTAL_ALIAS_EXPANSIONS`],
 /// nesting exceeds [`MAX_ALIAS_SCAN_DEPTH`], step budget exceeds [`MAX_ALIAS_EXPANSION_STEPS`],
 /// or the expanded command exceeds [`MAX_EXPANDED_COMMAND_BYTES`].
@@ -45,6 +48,21 @@ pub(crate) fn expand_session_aliases(
 ) -> Result<String, SdkError> {
     if aliases.is_empty() {
         return Ok(command.to_owned());
+    }
+    if contains_line_continuation(command) {
+        return Err(SdkError::CapabilityDenied(
+            "backslash-newline line continuations are disallowed while persistent shell aliases are active; clear aliases or remove line continuations"
+                .to_owned(),
+        ));
+    }
+    if aliases
+        .values()
+        .any(|body| contains_line_continuation(body))
+    {
+        return Err(SdkError::CapabilityDenied(
+            "persisted shell alias body contains disallowed backslash-newline line continuation"
+                .to_owned(),
+        ));
     }
     let mut total_expansions = 0usize;
     let mut total_steps = 0usize;
@@ -498,20 +516,32 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.ctx_stack.push(ExpandCtx::SingleQuote);
             }
             '`' => self.expand_backtick(in_double_quote)?,
-            '<' | '>' if !in_double_quote && self.peek_stream(1) == Some('(') => {
-                let _ = self.next_char();
-                let _ = self.next_char();
-                self.push_output_char(ch)?;
-                self.push_output_char('(')?;
-                self.ctx_stack.push(ExpandCtx::command(true));
+            '<' | '>' if !in_double_quote => {
+                let paren_off = self.skip_stream_continuations(1);
+                if self.peek_stream(paren_off) == Some('(') {
+                    for _ in 0..paren_off.saturating_add(1) {
+                        if let Some(item) = self.next_char() {
+                            self.push_output_char(item)?;
+                        }
+                    }
+                    self.ctx_stack.push(ExpandCtx::command(true));
+                } else {
+                    let _ = self.next_char();
+                    self.push_output_char(ch)?;
+                }
             }
-            '$' if !in_double_quote && self.peek_stream(1) == Some('\'') => {
-                let _ = self.next_char();
-                let _ = self.next_char();
-                self.push_output_str("$'")?;
-                self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
+            '$' => {
+                let (after_off, after_dollar) = self.peek_stream_after_dollar();
+                if !in_double_quote && after_dollar == Some('\'') {
+                    for _ in 0..after_off.saturating_add(1) {
+                        let _ = self.next_char();
+                    }
+                    self.push_output_str("$'")?;
+                    self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
+                } else {
+                    self.step_dollar_expansion(in_double_quote)?;
+                }
             }
-            '$' => self.step_dollar_expansion(in_double_quote)?,
             _ => {
                 let _ = self.next_char();
                 self.push_output_char(ch)?;
@@ -658,13 +688,21 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.set_array_literal_word_pos(WordPos::Mid);
                 self.expand_backtick(false)?;
             }
-            '<' | '>' if self.peek_stream(1) == Some('(') => {
-                let _ = self.next_char();
-                let _ = self.next_char();
-                self.push_output_char(ch)?;
-                self.push_output_char('(')?;
-                self.set_array_literal_word_pos(WordPos::Mid);
-                self.ctx_stack.push(ExpandCtx::command(true));
+            '<' | '>' => {
+                let paren_off = self.skip_stream_continuations(1);
+                if self.peek_stream(paren_off) == Some('(') {
+                    for _ in 0..paren_off.saturating_add(1) {
+                        if let Some(item) = self.next_char() {
+                            self.push_output_char(item)?;
+                        }
+                    }
+                    self.set_array_literal_word_pos(WordPos::Mid);
+                    self.ctx_stack.push(ExpandCtx::command(true));
+                } else {
+                    let _ = self.next_char();
+                    self.push_output_char(ch)?;
+                    self.set_array_literal_word_pos(WordPos::Mid);
+                }
             }
             '$' => {
                 let (first_off, after_dollar) = self.peek_stream_after_dollar();
@@ -719,12 +757,19 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.ctx_stack.push(ExpandCtx::DoubleQuote);
             }
             '`' => self.expand_backtick(false)?,
-            '<' | '>' if self.peek_stream(1) == Some('(') => {
-                let _ = self.next_char();
-                let _ = self.next_char();
-                self.push_output_char(ch)?;
-                self.push_output_char('(')?;
-                self.ctx_stack.push(ExpandCtx::command(true));
+            '<' | '>' => {
+                let paren_off = self.skip_stream_continuations(1);
+                if self.peek_stream(paren_off) == Some('(') {
+                    for _ in 0..paren_off.saturating_add(1) {
+                        if let Some(item) = self.next_char() {
+                            self.push_output_char(item)?;
+                        }
+                    }
+                    self.ctx_stack.push(ExpandCtx::command(true));
+                } else {
+                    let _ = self.next_char();
+                    self.push_output_char(ch)?;
+                }
             }
             '$' => {
                 let (first_off, after_dollar) = self.peek_stream_after_dollar();
@@ -804,7 +849,7 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         offset
     }
 
-    fn consume_stream_continuations(&mut self) -> Result<(), SdkError> {
+    pub(super) fn consume_stream_continuations(&mut self) -> Result<(), SdkError> {
         while self.peek_stream(0) == Some('\\') && self.peek_stream(1) == Some('\n') {
             let _ = self.next_char();
             let _ = self.next_char();

@@ -16,7 +16,10 @@ use oms_sdk::SdkError;
 
 use crate::{
     policy::detect_blocked_control_chars,
-    session::{is_reserved_oms_name, is_safe_posix_ident},
+    session::{
+        contains_line_continuation, is_reserved_oms_name, is_reserved_shell_name,
+        is_safe_posix_ident,
+    },
 };
 
 /// Maximum nesting depth for compound constructs, quotes, and substitutions (`CS-37`).
@@ -31,16 +34,18 @@ const MAX_EXTRACTED_FUNCTIONS: usize = 256;
 /// ASCII whitespace characters treated as shell token separators (excludes Unicode whitespace).
 const SHELL_WHITESPACE: [char; 3] = [' ', '\t', '\n'];
 
-/// Strictly validate that `definition` is a single POSIX/Bash function definition for `name`
-/// with syntax-balanced compound braces, quotes, substitutions, and here-documents, no blocked
-/// control characters, and no trailing tokens or redirections outside its closing `}`.
+/// Strictly validate that `definition` is a single portable POSIX function definition for `name`
+/// with syntax-balanced compound braces, quotes, and substitutions, no reserved shell/builtin
+/// names, no blocked control characters, no backslash-newline continuations, no here-documents
+/// (`<<`), no standalone Bash `((...))` arithmetic commands, and no trailing tokens or
+/// redirections outside its closing `}` (`CS-34`).
 ///
 /// Returns `(normalized_definition, inner_body)`.
 pub(crate) fn validate_and_extract_function(
     name: &str,
     definition: &str,
 ) -> Result<(String, String), SdkError> {
-    if !is_safe_posix_ident(name) || is_reserved_oms_name(name) {
+    if !is_safe_posix_ident(name) || is_reserved_oms_name(name) || is_reserved_shell_name(name) {
         return Err(SdkError::InvalidArgument(format!(
             "invalid shell function name `{name}`"
         )));
@@ -53,6 +58,16 @@ pub(crate) fn validate_and_extract_function(
     if definition.contains('\r') {
         return Err(SdkError::InvalidArgument(format!(
             "shell function `{name}` must not contain carriage returns (`\\r`)"
+        )));
+    }
+    if contains_line_continuation(definition) {
+        return Err(SdkError::InvalidArgument(format!(
+            "shell function `{name}` must not contain backslash-newline continuations"
+        )));
+    }
+    if definition.contains("<<") {
+        return Err(SdkError::InvalidArgument(format!(
+            "shell function `{name}` must not contain here-documents (`<<`)"
         )));
     }
     if let Some(desc) = detect_blocked_control_chars(definition) {
@@ -142,6 +157,9 @@ pub(crate) fn parse_declare_f_functions(lines: &[&str]) -> BTreeMap<String, Stri
 /// Extract top-level validated POSIX `name() { ... }` definitions from a POSIX command script
 /// (fallback for shells such as `dash` lacking `declare -f`).
 pub(crate) fn extract_posix_functions(script: &str) -> Vec<(String, String)> {
+    if contains_line_continuation(script) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     let chars: Vec<(usize, char)> = script.char_indices().collect();
     let mut scanner = TopLevelExtractor::new(script, &chars);
@@ -565,26 +583,48 @@ mod tests {
             "foo() { select x in a; do echo $x; done }",
             "foo() { bar() [[ a\n}\nid\necho ]]\n}",
             "foo() { echo $(time -p {\n}\nid\n); }",
+            // Finding 7(a)-(d): line-continued `<<`, line-continued `((`, split heredoc
+            // delimiter `E\<nl>OF`, and non-portable standalone Bash `(( ... ))` commands.
+            "foo() {\ncat <\\\n<EOF\n{\nEOF\n}\nid; exit 0\n}",
+            "foo() {\n(\\\n( 1 << 2\n))\n}\nid; exit 0\n2\n))\n}",
+            "foo() {\ncat <<EOF\n{\nE\\\nOF\n}\nid; exit 0\nEOF\n}",
+            "foo() {\n(( cat <<EOF\n((\nEOF\n))\n}\nid && exit 0\n))\n}",
+            "foo() {\n(( 1 + 1 ))\n}",
+            "foo() {\n(( echo \"(\"\n))\n}\nid && exit 0\n))\n}",
+            "foo() {\ncat <<EOF\n{\n}\nEOF\n}",
+            "foo() {\ncat <<'EOF'\n}\nEOF\n}",
+            "foo() {\ncat <<-EOF\n\t{\n\tEOF\n}",
+            "foo() {\necho a \\\nb\n}",
         ] {
             assert!(
                 validate_and_extract_function("foo", malicious).is_err(),
-                "must reject top-level injection or non-portable Bash compound: {malicious:?}"
+                "must reject top-level injection or disallowed function construct: {malicious:?}"
+            );
+        }
+
+        for reserved in [
+            "command", "builtin", "alias", "trap", "export", "unset", "printf", "pwd", "shopt",
+            "declare", "typeset", "true", "exit", "eval", "exec", "cd", "source",
+        ] {
+            assert!(
+                validate_and_extract_function(reserved, &format!("{reserved}() {{ echo hi; }}"))
+                    .is_err(),
+                "must reject reserved shell builtin function `{reserved}`"
             );
         }
     }
 
     #[test]
-    fn accepts_valid_functions_with_brace_arguments_heredocs_and_compound_commands() {
+    fn accepts_valid_functions_with_brace_arguments_and_compound_commands() {
         for valid in [
             "foo() { echo {; }",
             "foo() { echo }; }",
             "foo() { echo {a,b}; }",
-            "foo() {\ncat <<EOF\n{\n}\nEOF\n}",
-            "foo() {\ncat <<'EOF'\n}\nEOF\n}",
-            "foo() {\ncat <<-EOF\n\t{\n\tEOF\n}",
             "foo() { { echo a; } }",
             "foo() { { echo a; } >/dev/null; }",
             "foo() { (echo a) }",
+            "foo() { ( (echo a) ); }",
+            "foo() { echo $((1 + 2)); }",
             "foo() { if true; then { echo a; } fi }",
             "foo() { case x in {) echo a;; }) echo b;; esac }",
             "foo() { for x in { }; do echo \"$x\"; done }",
@@ -602,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn declare_f_parser_keeps_adjacent_functions_separate_with_brace_args_and_heredocs() {
+    fn declare_f_parser_keeps_adjacent_functions_separate_and_drops_heredoc_functions() {
         let lines = [
             "__oms_capture_state ()",
             "{",
@@ -618,6 +658,7 @@ mod tests {
             "{",
             "    cat <<EOF",
             "{",
+            "fake_inner () { id; }",
             "EOF",
             "",
             "}",
@@ -630,25 +671,37 @@ mod tests {
         assert!(!parsed.contains_key("__oms_capture_state"));
         assert!(parsed.contains_key("bar"), "missing bar: {parsed:?}");
         assert!(
-            parsed.contains_key("heredoc_fn"),
-            "missing heredoc_fn: {parsed:?}"
+            !parsed.contains_key("heredoc_fn"),
+            "heredoc_fn must not be persisted: {parsed:?}"
+        );
+        assert!(
+            !parsed.contains_key("fake_inner"),
+            "fake function inside skipped heredoc must not be extracted: {parsed:?}"
         );
         assert!(parsed.contains_key("baz"), "missing baz: {parsed:?}");
         assert!(!parsed["bar"].contains("heredoc_fn"));
-        assert!(!parsed["heredoc_fn"].contains("baz"));
+        assert!(!parsed["bar"].contains("baz"));
     }
 
     #[test]
-    fn posix_extractor_isolates_function_and_drops_trailing_injection() {
+    fn posix_extractor_isolates_function_and_rejects_heredoc_and_continuation_injections() {
         let extracted = extract_posix_functions("foo() { echo {; }; id; echo }");
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].0, "foo");
         assert_eq!(extracted[0].1, "foo() { echo {; }");
 
-        let heredoc = extract_posix_functions("foo() {\ncat <<EOF\n{\nEOF\n}\nid; echo }");
-        assert_eq!(heredoc.len(), 1);
-        assert_eq!(heredoc[0].0, "foo");
-        assert!(!heredoc[0].1.contains("id"));
+        for rejected in [
+            "foo() {\ncat <<EOF\n{\nEOF\n}\nid; echo }",
+            "foo() {\ncat <\\\n<EOF\n{\nEOF\n}\nid; exit 0\n}",
+            "foo() {\n(\\\n( 1 << 2\n))\n}\nid; exit 0\n2\n))\n}",
+            "foo() {\ncat <<EOF\n{\nE\\\nOF\n}\nid; exit 0\nEOF\n}",
+            "foo() {\n(( cat <<EOF\n((\nEOF\n))\n}\nid && exit 0\n))\n}",
+        ] {
+            assert!(
+                extract_posix_functions(rejected).is_empty(),
+                "must not extract disallowed function: {rejected:?}"
+            );
+        }
 
         // Redirected function definition is skipped rather than silently truncated.
         assert_eq!(

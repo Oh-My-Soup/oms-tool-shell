@@ -9,11 +9,17 @@ use super::{
 
 impl AliasExpander<'_, '_> {
     pub(super) fn read_heredoc_op_and_emit(&mut self) -> Result<bool, SdkError> {
-        let _ = self.next_char();
-        let _ = self.next_char();
-        self.push_output_str("<<")?;
-        let strips_tabs = self.peek_stream(0) == Some('-');
+        if let Some(first) = self.next_char() {
+            self.push_output_char(first)?;
+        }
+        self.consume_stream_continuations()?;
+        if let Some(second) = self.next_char() {
+            self.push_output_char(second)?;
+        }
+        let dash_off = self.skip_stream_continuations(0);
+        let strips_tabs = self.peek_stream(dash_off) == Some('-');
         if strips_tabs {
+            self.consume_stream_continuations()?;
             let _ = self.next_char();
             self.push_output_char('-')?;
         }

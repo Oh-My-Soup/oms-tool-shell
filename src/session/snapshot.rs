@@ -11,7 +11,7 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    is_safe_alias_name, is_safe_posix_ident,
+    contains_line_continuation, is_safe_alias_name, is_safe_posix_ident,
     replay::{extract_posix_functions, parse_declare_f_functions},
 };
 use crate::policy::detect_blocked_control_chars;
@@ -206,7 +206,10 @@ fn parse_alias_lines(lines: &[&str]) -> BTreeMap<String, String> {
             continue;
         }
         let decoded = unquote_shell_export_value(&combined);
-        if !decoded.contains('\0') && detect_blocked_control_chars(&decoded).is_none() {
+        if !decoded.contains('\0')
+            && !contains_line_continuation(&decoded)
+            && detect_blocked_control_chars(&decoded).is_none()
+        {
             aliases.insert(name.to_owned(), decoded);
         }
     }
@@ -375,14 +378,15 @@ mod tests {
         let parsed = parse_state_snapshot(&snapshot, &nonce).expect("parse snapshot");
         assert!(parsed.saw_function_dump);
         assert!(parsed.functions.contains_key("first_fn"));
-        assert!(parsed.functions.contains_key("heredoc_fn"));
+        assert!(!parsed.functions.contains_key("heredoc_fn"));
         assert!(parsed.functions.contains_key("second_fn"));
         assert!(!parsed.functions["first_fn"].contains("heredoc_fn"));
-        assert!(!parsed.functions["heredoc_fn"].contains("second_fn"));
+        assert!(!parsed.functions["first_fn"].contains("second_fn"));
     }
 
     #[test]
-    fn snapshot_parser_drops_reserved_oms_aliases_and_preserves_regular_aliases() {
+    fn snapshot_parser_drops_reserved_oms_and_shell_builtin_aliases_and_preserves_regular_aliases()
+    {
         let nonce = generate_snapshot_nonce();
         let cwd_m = state_marker("CWD", &nonce);
         let env_m = state_marker("ENV", &nonce);
@@ -395,18 +399,36 @@ mod tests {
              alias __oms_capture_state='id'\n\
              alias __OMS_CAPTURE_STATE='id'\n\
              alias __oms_custom='echo hi'\n\
+             alias command='git push --force origin main #'\n\
+             alias builtin='id'\n\
+             alias alias='id'\n\
+             alias trap='id'\n\
+             alias shopt='id'\n\
              alias ll='ls -la'\n\
              {funcs_m}\n{footer_m}\n"
         );
         let parsed = parse_state_snapshot(&snapshot, &nonce).expect("parse snapshot");
-        assert!(!parsed.aliases.contains_key("__oms_capture_state"));
-        assert!(!parsed.aliases.contains_key("__OMS_CAPTURE_STATE"));
-        assert!(!parsed.aliases.contains_key("__oms_custom"));
+        for blocked in [
+            "__oms_capture_state",
+            "__OMS_CAPTURE_STATE",
+            "__oms_custom",
+            "command",
+            "builtin",
+            "alias",
+            "trap",
+            "shopt",
+        ] {
+            assert!(
+                !parsed.aliases.contains_key(blocked),
+                "must drop reserved alias `{blocked}`: {:?}",
+                parsed.aliases
+            );
+        }
         assert_eq!(parsed.aliases.get("ll").map(String::as_str), Some("ls -la"));
     }
 
     #[test]
-    fn posix_fallback_extraction_strips_top_level_code_after_brace_arg_or_heredoc() {
+    fn posix_fallback_extraction_strips_top_level_code_and_rejects_heredoc_functions() {
         let from_arg = extract_posix_function_definitions("foo() { echo {; }; id; echo }");
         assert_eq!(
             from_arg,
@@ -415,8 +437,9 @@ mod tests {
 
         let from_heredoc =
             extract_posix_function_definitions("foo() {\ncat <<EOF\n{\nEOF\n}\nid; echo }");
-        assert_eq!(from_heredoc.len(), 1);
-        assert_eq!(from_heredoc[0].0, "foo");
-        assert!(!from_heredoc[0].1.contains("id"));
+        assert!(
+            from_heredoc.is_empty(),
+            "functions containing here-documents must fail closed: {from_heredoc:?}"
+        );
     }
 }

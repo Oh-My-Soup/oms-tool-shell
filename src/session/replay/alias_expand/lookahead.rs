@@ -248,8 +248,12 @@ impl AliasExpander<'_, '_> {
     }
 
     /// Return `true` when the balanced expression beginning at `start_offset` (immediately after
-    /// `$((` or `((`) closes with `))` without unquoted `'`, `#`, or disallowed `;`, including
-    /// across newlines and nested quotes/substitutions.
+    /// `$((` or `((`) closes with `))`, including across newlines, base-radix literals (e.g.
+    /// `2#1`, `16#f`), and nested quotes/substitutions.
+    ///
+    /// Fails closed with [`SdkError::CapabilityDenied`] if an ambiguous unquoted `'`, non-radix
+    /// `#`, or disallowed `;` appears directly inside `((` / `$((` (where Bash arithmetic parsing
+    /// and subshell fallback diverge).
     pub(super) fn is_unambiguous_arithmetic(
         &mut self,
         start_offset: usize,
@@ -258,6 +262,7 @@ impl AliasExpander<'_, '_> {
         let mut depth = 0usize;
         let mut offset = start_offset;
         let mut frames: Vec<LookaheadFrame> = Vec::new();
+        let mut prev_was_ascii_digit = false;
         while let Some(ch) = self.peek_stream(offset) {
             self.charge_lookahead_step()?;
             let next = self.peek_stream(offset.saturating_add(1));
@@ -274,19 +279,26 @@ impl AliasExpander<'_, '_> {
                 continue;
             }
             if self.step_lookahead_frame(&mut frames, &mut offset, ch, next)? {
+                prev_was_ascii_digit = false;
                 continue;
             }
             match (ch, next) {
-                ('\\', Some(_)) => offset = offset.saturating_add(2),
+                ('\\', Some(_)) => {
+                    prev_was_ascii_digit = false;
+                    offset = offset.saturating_add(2);
+                }
                 ('"', _) => {
+                    prev_was_ascii_digit = false;
                     push_frame(&mut frames, LookaheadFrame::DoubleQuote)?;
                     offset = offset.saturating_add(1);
                 }
                 ('`', _) => {
+                    prev_was_ascii_digit = false;
                     push_frame(&mut frames, LookaheadFrame::Backtick)?;
                     offset = offset.saturating_add(1);
                 }
                 ('$', Some('(')) => {
+                    prev_was_ascii_digit = false;
                     push_frame(
                         &mut frames,
                         LookaheadFrame::CmdSub {
@@ -297,6 +309,7 @@ impl AliasExpander<'_, '_> {
                     offset = offset.saturating_add(2);
                 }
                 ('$', Some('{')) => {
+                    prev_was_ascii_digit = false;
                     push_frame(
                         &mut frames,
                         LookaheadFrame::Parameter {
@@ -306,10 +319,12 @@ impl AliasExpander<'_, '_> {
                     offset = offset.saturating_add(2);
                 }
                 ('(', _) => {
+                    prev_was_ascii_digit = false;
                     depth = depth.saturating_add(1);
                     offset = offset.saturating_add(1);
                 }
                 (')', _) if depth > 0 => {
+                    prev_was_ascii_digit = false;
                     depth = depth.saturating_sub(1);
                     offset = offset.saturating_add(1);
                 }
@@ -317,9 +332,33 @@ impl AliasExpander<'_, '_> {
                     let after_close = self.skip_stream_continuations(offset.saturating_add(1));
                     return Ok(self.peek_stream(after_close) == Some(')'));
                 }
-                ('\'' | '#', _) => return Ok(false),
-                (';', _) if !allow_semicolon => return Ok(false),
-                _ => offset = offset.saturating_add(1),
+                ('#', _) if prev_was_ascii_digit => {
+                    // Valid Bash arithmetic base-radix literal (e.g. `2#1`, `16#f`, `10#$x`).
+                    prev_was_ascii_digit = false;
+                    offset = offset.saturating_add(1);
+                }
+                ('\'', _) => {
+                    return Err(SdkError::CapabilityDenied(
+                        "ambiguous single quote inside `((...))` while persistent shell aliases are active; separate nested subshells as `( (`"
+                            .to_owned(),
+                    ));
+                }
+                ('#', _) => {
+                    return Err(SdkError::CapabilityDenied(
+                        "ambiguous `#` inside `((...))` while persistent shell aliases are active; separate nested subshells as `( (`"
+                            .to_owned(),
+                    ));
+                }
+                (';', _) if !allow_semicolon => {
+                    return Err(SdkError::CapabilityDenied(
+                        "ambiguous `;` inside `((...))` while persistent shell aliases are active; separate nested subshells as `( (`"
+                            .to_owned(),
+                    ));
+                }
+                (other, _) => {
+                    prev_was_ascii_digit = other.is_ascii_digit();
+                    offset = offset.saturating_add(1);
+                }
             }
         }
         Ok(false)

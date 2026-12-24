@@ -24,7 +24,8 @@ use crate::{
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
-        DirenvMode, DirenvTrustPolicy, ShellSessionState, is_safe_alias_name, posix_single_quote,
+        DirenvMode, DirenvTrustPolicy, ShellSessionState, contains_line_continuation,
+        is_safe_alias_name, posix_single_quote,
         replay::{expand_session_aliases, validate_and_extract_function},
     },
     shell_program,
@@ -444,6 +445,11 @@ pub(super) fn check_session_replay(
                 "refused replaying invalid persisted shell alias `{name}`"
             )));
         }
+        if contains_line_continuation(body) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused replaying persisted shell alias `{name}` with backslash-newline continuation"
+            )));
+        }
         if let Some(desc) = detect_blocked_control_chars(body) {
             return Err(SdkError::CapabilityDenied(format!(
                 "refused replaying persisted shell alias `{name}` with blocked control characters: {desc}"
@@ -468,6 +474,18 @@ pub(super) fn check_session_replay(
     // 2. Expand persisted aliases at command-head positions so split alias+arg attacks
     //    (e.g. `alias gp='git push'` followed by `gp --force`) are caught!
     let expanded_command = expand_session_aliases(&checked.effective_command, session.aliases())?;
+    let mut expanded_function_bodies: Vec<String> = Vec::new();
+    if !session.aliases().is_empty() {
+        for (_, fn_body) in &function_bodies {
+            if !fn_body.is_empty() {
+                let expanded_body = expand_session_aliases(fn_body, session.aliases())?;
+                if expanded_body != *fn_body {
+                    snippets.push(expanded_body.clone());
+                    expanded_function_bodies.push(expanded_body);
+                }
+            }
+        }
+    }
     let preamble = session.replay_preamble();
     let combined_replay = format!("{preamble}\n{}", checked.effective_command);
     snippets.push(expanded_command.clone());
@@ -585,32 +603,49 @@ pub(super) fn check_session_replay(
         }
     }
 
-    // 5. Re-run tool-redirection interceptor if alias expansion changed the command.
+    // 5. Re-run tool-redirection interceptor when alias expansion changed the command AND across
+    //    every persisted function body (including alias-expanded bodies) so persisted functions
+    //    cannot bypass `ToolRedirectPolicy::Block`.
     if expanded_command != checked.effective_command {
-        match config
-            .interceptor
-            .evaluate(&expanded_command, checked.service_name.is_some())
-        {
-            ToolRedirectDecision::Pass => {}
-            ToolRedirectDecision::Advise(matched) => {
-                let note = format!(
-                    "[advisory: {} (prefer `{}`)]",
-                    matched.message, matched.suggested_tool
-                );
-                if !checked.extra.advisories.contains(&note) {
-                    checked.extra.advisories.push(note);
-                }
-            }
-            ToolRedirectDecision::Block(matched) => {
-                return Err(SdkError::InvalidArgument(format!(
-                    "Blocked: {} (use `{}` instead)",
-                    matched.message, matched.suggested_tool
-                )));
-            }
+        apply_tool_redirect(config, checked, &expanded_command)?;
+    }
+    for (_, fn_body) in &function_bodies {
+        if !fn_body.is_empty() {
+            apply_tool_redirect(config, checked, fn_body)?;
         }
+    }
+    for expanded_body in &expanded_function_bodies {
+        apply_tool_redirect(config, checked, expanded_body)?;
     }
 
     Ok(())
+}
+
+fn apply_tool_redirect(
+    config: &ShellToolConfig,
+    checked: &mut CheckedCommand,
+    command: &str,
+) -> Result<(), SdkError> {
+    match config
+        .interceptor
+        .evaluate(command, checked.service_name.is_some())
+    {
+        ToolRedirectDecision::Pass => Ok(()),
+        ToolRedirectDecision::Advise(matched) => {
+            let note = format!(
+                "[advisory: {} (prefer `{}`)]",
+                matched.message, matched.suggested_tool
+            );
+            if !checked.extra.advisories.contains(&note) {
+                checked.extra.advisories.push(note);
+            }
+            Ok(())
+        }
+        ToolRedirectDecision::Block(matched) => Err(SdkError::InvalidArgument(format!(
+            "Blocked: {} (use `{}` instead)",
+            matched.message, matched.suggested_tool
+        ))),
+    }
 }
 
 /// Monotonically merge `incoming` analysis into `target` so elevated severities, risks,

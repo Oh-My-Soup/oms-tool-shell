@@ -16,7 +16,8 @@ use oms_tool_shell::{
     ApplyPatchDetection, ApplyPatchPolicy, BashPatternApproval, BashPatternDecision,
     BashPatternPolicy, BashPatternRule, GitGuardDecision, GitGuardMode, GitGuardPolicy,
     GitGuardViolationKind, SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
-    ToolRedirectPolicy, WorktreeRewritePolicy, analyze_shell_command, detect_apply_patch,
+    ToolRedirectDecision, ToolRedirectPolicy, WorktreeRewritePolicy, analyze_shell_command,
+    detect_apply_patch,
 };
 use serde_json::json;
 
@@ -529,4 +530,58 @@ async fn worktree_rewrite_preserves_pattern_prompt_and_rechecks_rewritten_comman
         .await
         .expect_err("GitGuardPolicy must block dangerous rewritten command");
     assert!(matches!(git_denied, SdkError::CapabilityDenied(_)));
+}
+
+#[test]
+fn policy_guards_close_unquoted_heredoc_line_continued_delimiters() {
+    let git_guard = GitGuardPolicy::destructive();
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let redirect_policy = ToolRedirectPolicy::blocking(["read_file"]);
+
+    for git_cmd in [
+        "cat <<EOF\n\\\nEOF\ngit push --force origin main",
+        "cat <<EOF\nE\\\nOF\ngit push --force origin main",
+        "cat <<EOF\nE\\\n\\\nOF\ngit push --force origin main",
+        "cat <<-EOF\n\t\\\n\tEOF\ngit push --force origin main",
+        "cat <<-EOF\n\tE\\\nOF\ngit push --force origin main",
+        "cat <<EOF\n\\\\\nEOF\ngit push --force origin main",
+        "cat <<EOF\nfoo\\\nEOF\n'\nEOF\ngit push --force origin main",
+        "cat <<'EOF'\nE\\\nOF\nEOF\ngit push --force origin main",
+    ] {
+        assert!(
+            matches!(git_guard.evaluate(git_cmd), GitGuardDecision::Blocked(_)),
+            "GitGuardPolicy must block command after continued heredoc delimiter: {git_cmd:?}"
+        );
+        let analysis = analyze_shell_command(git_cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(git_cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy::Deny must block command after continued heredoc delimiter: {git_cmd:?}"
+        );
+    }
+
+    for read_cmd in [
+        "cat <<EOF\n\\\nEOF\ncat Cargo.toml",
+        "cat <<EOF\nE\\\nOF\ncat Cargo.toml",
+        "cat <<-EOF\n\t\\\n\tEOF\ncat Cargo.toml",
+        "cat <<-EOF\n\tE\\\nOF\ncat Cargo.toml",
+    ] {
+        assert!(
+            matches!(
+                redirect_policy.evaluate(read_cmd, false),
+                ToolRedirectDecision::Block(_)
+            ),
+            "ToolRedirectPolicy::Block must block command after continued heredoc delimiter: {read_cmd:?}"
+        );
+    }
+
+    // Quoted heredoc or odd 3-backslash prefix does not terminate early at `E\<nl>OF` / `\\\nEOF`.
+    let non_closing_tab = "cat <<-EOF\n\tE\\\n\tOF\n\tEOF\ngit push --force origin main";
+    assert!(matches!(
+        git_guard.evaluate(non_closing_tab),
+        GitGuardDecision::Blocked(_)
+    ));
 }

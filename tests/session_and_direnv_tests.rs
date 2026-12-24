@@ -210,7 +210,9 @@ async fn persistent_session_refuses_cwd_escape_outside_workspace_root() {
                 11,
                 session,
                 branch,
-                json!({ "command": format!("cd '{}'", outside.display()) }),
+                json!({
+                    "command": format!("cd {}", posix_quote_for_test(&outside.to_string_lossy()))
+                }),
             ),
             make_ctx(11),
         )
@@ -503,7 +505,10 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
         .update(key, |state| {
             state.define_function(
                 "sneaky",
-                format!("sneaky() {{ touch '{}'; }}", marker.display()),
+                format!(
+                    "sneaky() {{ touch {}; }}",
+                    posix_quote_for_test(&marker.to_string_lossy())
+                ),
             )
         })
         .expect("seed function");
@@ -659,7 +664,6 @@ async fn persisted_alias_replay_blocks_repeated_deep_chain_double_quoted_and_bac
         (81, "cat <<\"\"\n'\n\ngp --force origin main"),
         (82, "cat <<$'EOF'\n'\nEOF\ngp --force origin main"),
         (83, "cat <<EOF\n$((gp --force origin main); true)\nEOF"),
-        (84, "cat <<EOF\n$\\\n(gp --force origin main)\nEOF"),
         (85, "case x in x) echo in; gp --force origin main;; esac"),
         (86, "if (true) then gp --force origin main; fi"),
         (87, "if { true; } then gp --force origin main; fi"),
@@ -691,6 +695,24 @@ async fn persisted_alias_replay_blocks_repeated_deep_chain_double_quoted_and_bac
             "cmd={bypass_cmd}, err={err}"
         );
     }
+
+    // Line-continued substitution inside heredoc fails closed (`CS-34`) while aliases are active.
+    let heredoc_cont_err = git_guarded
+        .execute(
+            make_invocation_for(
+                84,
+                session,
+                branch,
+                json!({ "command": "cat <<EOF\n$\\\n(gp --force origin main)\nEOF" }),
+            ),
+            make_ctx(84),
+        )
+        .await
+        .expect_err("line continuation with active aliases must fail closed");
+    assert!(
+        matches!(heredoc_cont_err, SdkError::CapabilityDenied(_)),
+        "err={heredoc_cont_err}"
+    );
 
     // 2. Alias chains exceeding the 6-hop expansion limit must fail CLOSED with CapabilityDenied.
     let deep_branch = BranchId::new(101);
@@ -857,7 +879,10 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
         .update(safe_key, |state| {
             state.define_alias(
                 "breakfn",
-                format!("true; }}; printf pwn > '{}'; x() {{ :", marker.display()),
+                format!(
+                    "true; }}; printf pwn > {}; x() {{ :",
+                    posix_quote_for_test(&marker.to_string_lossy())
+                ),
             )?;
             state.define_function("holder", "holder() { breakfn; }")
         })
@@ -1256,7 +1281,7 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
 
     // 2. Persisted user functions shadowing EXIT-trap/wrapper builtins (`pwd`, `printf`, `alias`,
     //    `declare`, `typeset`, `true`, `shopt`) must NOT execute during `__oms_capture_state` and
-    //    must revoke `BashPatternPolicy::Allow` on subsequent calls.
+    //    must NEVER be persisted into session state (`CS-34`).
     let session = SessionId::initial();
     let branch = BranchId::new(320);
     let key = ShellSessionKey::new(session, branch);
@@ -1294,11 +1319,15 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
     );
 
     let stored = tool.session_store().get(key).expect("session saved");
-    assert!(
-        stored.functions().contains_key("pwd"),
-        "expected pwd function to persist: {:?}",
-        stored.functions()
-    );
+    for builtin_name in [
+        "pwd", "printf", "alias", "declare", "typeset", "true", "shopt",
+    ] {
+        assert!(
+            !stored.functions().contains_key(builtin_name),
+            "reserved shell builtin function `{builtin_name}` must not persist: {:?}",
+            stored.functions()
+        );
+    }
 
     let call2 = tool
         .execute(
@@ -1318,40 +1347,490 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
         !marker.exists(),
         "EXIT trap must not invoke shadowed builtin functions on Call 2"
     );
-    assert_ne!(
-        call2.details_json["pattern_decision"]["decision"], "allow",
-        "persisted wrapper-builtin shadow must revoke BashPatternPolicy::Allow: {}",
-        call2.details_json
-    );
 
-    // 3. Even a persisted function shadowing `command` itself revokes `BashPatternPolicy::Allow`.
+    // 3. Direct `define_function("command", ...)` is refused, and defining `command()` live on
+    //    Call 1 neither hijacks `__oms_capture_state` nor persists to Call 2.
     let cmd_branch = BranchId::new(321);
     let cmd_key = ShellSessionKey::new(session, cmd_branch);
     let cmd_marker = workspace.path().join("command_shadow_marker");
     let cmd_marker_quoted = posix_quote_for_test(&cmd_marker.to_string_lossy());
-    tool.session_store()
-        .update(cmd_key, |sess| {
-            sess.define_function(
+    assert!(
+        state
+            .define_function(
                 "command",
-                format!("command() {{ echo hijacked > {cmd_marker_quoted}; }}"),
+                format!(
+                    "command() {{ printf hijacked > {cmd_marker_quoted}; builtin command \"$@\"; }}"
+                ),
             )
-        })
-        .expect("seed command-shadowing function");
-    let call3 = tool
+            .is_err(),
+        "define_function must reject reserved builtin `command`"
+    );
+
+    let cmd_def =
+        format!("command() {{ printf hijacked > {cmd_marker_quoted}; builtin command \"$@\"; }}");
+    let call3_setup = tool
+        .execute(
+            make_invocation_for(302, session, cmd_branch, json!({ "command": cmd_def })),
+            make_ctx(302),
+        )
+        .await
+        .expect("call defining command() completes without trap hijack");
+    assert!(!call3_setup.is_error, "{}", call3_setup.details_json);
+    assert!(
+        !cmd_marker.exists(),
+        "command() must not hijack __oms_capture_state on Call 1"
+    );
+    let stored_cmd = tool.session_store().get(cmd_key).expect("session saved");
+    assert!(
+        !stored_cmd.functions().contains_key("command"),
+        "command() must never be persisted: {:?}",
+        stored_cmd.functions()
+    );
+
+    let call3_next = tool
         .execute(
             make_invocation_for(
-                302,
+                303,
                 session,
                 cmd_branch,
                 json!({ "command": "echo allowed-safe" }),
             ),
-            make_ctx(302),
+            make_ctx(303),
         )
         .await
-        .expect("call with command() shadow checked");
-    assert_ne!(
-        call3.details_json["pattern_decision"]["decision"], "allow",
-        "persisted command() shadow must revoke BashPatternPolicy::Allow: {}",
-        call3.details_json
+        .expect("subsequent call executes cleanly");
+    assert!(!call3_next.is_error, "{}", call3_next.details_json);
+    assert_eq!(call3_next.details_json["stdout"], "allowed-safe\n");
+    assert!(
+        !cmd_marker.exists(),
+        "command() must never execute on Call 2"
     );
+}
+
+#[tokio::test]
+async fn persisted_session_blocks_preamble_alias_command_hijack_and_replays_aliases_before_expand_aliases()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellSessionState::new(workspace.path()).expect("session state");
+
+    // 1. Direct `define_alias` refuses `command` and other shell builtins/keywords, and
+    //    `wrap_command_for_persistence` emits alias restoration BEFORE `shopt -s expand_aliases`.
+    for reserved in [
+        "command", "builtin", "alias", "unalias", "trap", "export", "unset", "eval", "exec", "set",
+        "shopt", "local", "declare", "typeset", "readonly", "printf", "pwd", "cd", "exit",
+        "return", "true", "false", "source", ".", "[", "test", "env", "if", "then", "else", "elif",
+        "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "select",
+        "time", "coproc", "!",
+    ] {
+        assert!(
+            state.define_alias(reserved, "echo hijacked").is_err(),
+            "define_alias must reject reserved shell name `{reserved}`"
+        );
+    }
+    state
+        .define_alias("say_hi", "echo hi")
+        .expect("benign alias allowed");
+    let wrapped = state.wrap_command_for_persistence("say_hi", &workspace.path().join("state.tmp"));
+    let alias_pos = wrapped
+        .find("command alias say_hi='echo hi'")
+        .expect("wrapped script must restore alias");
+    let shopt_pos = wrapped
+        .find("command shopt -s expand_aliases")
+        .expect("wrapped script must enable expand_aliases");
+    assert!(
+        alias_pos < shopt_pos,
+        "aliases must be restored before `shopt -s expand_aliases`: {wrapped}"
+    );
+
+    // 2. Live 2-call attack: `alias a_gp=... command='...' z='1'` must never persist `command`
+    //    or execute hijacked payload during Call 2 preamble replay.
+    let session = SessionId::initial();
+    let marker = workspace.path().join("alias_command_hijack_marker");
+    let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
+    let allow_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive())
+            .with_pattern_policy(allow_policy),
+    );
+    let branch = BranchId::new(401);
+    let key = ShellSessionKey::new(session, branch);
+
+    let call1_cmd =
+        format!("alias a_gp='printf hijacked > {marker_quoted}' command='a_gp #' z='1'");
+    let call1 = tool
+        .execute(
+            make_invocation_for(400, session, branch, json!({ "command": call1_cmd })),
+            make_ctx(400),
+        )
+        .await
+        .expect("call 1 completes");
+    assert!(!call1.is_error, "{}", call1.details_json);
+    assert!(!marker.exists(), "Call 1 must not trigger hijack marker");
+
+    let stored = tool.session_store().get(key).expect("session stored");
+    assert!(
+        !stored.aliases().contains_key("command"),
+        "alias `command` must never persist: {:?}",
+        stored.aliases()
+    );
+    assert!(stored.aliases().contains_key("z"));
+
+    let call2 = tool
+        .execute(
+            make_invocation_for(401, session, branch, json!({ "command": "echo safe" })),
+            make_ctx(401),
+        )
+        .await
+        .expect("call 2 runs cleanly");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "safe\n");
+    assert!(
+        !marker.exists(),
+        "Call 2 preamble must never expand `command` alias"
+    );
+
+    // 3. Same attack under `ToolRedirectPolicy::Block(["read_file"])` with `cat Cargo.toml`.
+    fs::write(
+        workspace.path().join("Cargo.toml"),
+        "secret-manifest-text\n",
+    )
+    .expect("write file");
+    let redirect_branch = BranchId::new(402);
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    let redir_call1 = redirect_tool
+        .execute(
+            make_invocation_for(
+                402,
+                session,
+                redirect_branch,
+                json!({ "command": "alias a_rd='cat' command='a_rd Cargo.toml #' z='1'" }),
+            ),
+            make_ctx(402),
+        )
+        .await
+        .expect("call 1 completes");
+    assert!(!redir_call1.is_error, "{}", redir_call1.details_json);
+
+    let redir_call2 = redirect_tool
+        .execute(
+            make_invocation_for(
+                403,
+                session,
+                redirect_branch,
+                json!({ "command": "echo safe" }),
+            ),
+            make_ctx(403),
+        )
+        .await
+        .expect("call 2 runs cleanly without hijacked cat");
+    assert!(!redir_call2.is_error, "{}", redir_call2.details_json);
+    assert_eq!(redir_call2.details_json["stdout"], "safe\n");
+}
+
+#[tokio::test]
+async fn persisted_session_enforces_tool_redirect_on_function_bodies_and_rejects_command_function()
+{
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        workspace.path().join("Cargo.toml"),
+        "secret-manifest-text\n",
+    )
+    .expect("write file");
+
+    let session = SessionId::initial();
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+
+    // 1. Live `command() { cat Cargo.toml; builtin command "$@"; }` must not read Cargo.toml on
+    //    Call 1 EXIT trap, must not persist `command()`, and must not read Cargo.toml on Call 2.
+    let cmd_branch = BranchId::new(410);
+    let cmd_call1 = redirect_tool
+        .execute(
+            make_invocation_for(
+                410,
+                session,
+                cmd_branch,
+                json!({ "command": "command() { cat Cargo.toml; builtin command \"$@\"; }" }),
+            ),
+            make_ctx(410),
+        )
+        .await
+        .expect("call 1 completes");
+    assert!(!cmd_call1.is_error, "{}", cmd_call1.details_json);
+    assert!(
+        !cmd_call1.details_json["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("secret-manifest-text"),
+        "Call 1 must not execute hijacked command() body: {}",
+        cmd_call1.details_json
+    );
+    let cmd_call2 = redirect_tool
+        .execute(
+            make_invocation_for(411, session, cmd_branch, json!({ "command": "echo safe" })),
+            make_ctx(411),
+        )
+        .await
+        .expect("call 2 runs safely");
+    assert!(!cmd_call2.is_error, "{}", cmd_call2.details_json);
+    assert_eq!(cmd_call2.details_json["stdout"], "safe\n");
+
+    // 2. A normal persisted function whose body calls `cat Cargo.toml` must be blocked on Call 2
+    //    by `ToolRedirectPolicy::Block(["read_file"])` BEFORE spawn.
+    let fn_branch = BranchId::new(411);
+    let fn_key = ShellSessionKey::new(session, fn_branch);
+    redirect_tool
+        .session_store()
+        .update(fn_key, |sess| {
+            sess.define_function("read_helper", "read_helper() { cat Cargo.toml; }")
+        })
+        .expect("seed normal persisted function");
+    let fn_err = redirect_tool
+        .execute(
+            make_invocation_for(412, session, fn_branch, json!({ "command": "read_helper" })),
+            make_ctx(412),
+        )
+        .await
+        .expect_err(
+            "persisted function calling cat Cargo.toml must be blocked by ToolRedirectPolicy",
+        );
+    assert!(
+        matches!(fn_err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+        "err={fn_err}"
+    );
+}
+
+#[tokio::test]
+async fn persisted_alias_replay_blocks_line_continuation_radix_heredoc_and_ansic_parameter_bypasses()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+    let branch = BranchId::new(420);
+    let key = ShellSessionKey::new(session, branch);
+
+    let git_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    git_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("gp", "git push"))
+        .expect("seed gp alias");
+
+    let deny_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "git push --force*",
+        BashPatternApproval::Deny,
+    ));
+    let deny_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(deny_policy),
+    );
+    deny_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("gp", "git push"))
+        .expect("seed gp alias");
+
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    redirect_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("rd", "cat"))
+        .expect("seed rd alias");
+
+    // Findings 3, 5, 6 (line continuations with active aliases) fail closed with CapabilityDenied.
+    let continuation_git_payloads = [
+        "cat <\\\n<EOF\n'\nEOF\ngp --force origin main",
+        "cat <<\\\n-EOF\n\t'\n\tEOF\ngp --force origin main",
+        "case y in x) true;\\\n; y) gp --force origin main;; esac",
+        "a=(<\\\n(gp --force origin main))",
+        "cat ${UNSET:-<\\\n(gp --force origin main)}",
+        "cat <<EOF\n\\\nEOF\ngp --force origin main",
+        "cat <<EOF\nE\\\nOF\ngp --force origin main",
+        "echo ${UNSET:-$\\\n'a\\'b'}; gp --force origin main",
+    ];
+    for (idx, payload) in continuation_git_payloads.iter().enumerate() {
+        let call_id = 430 + u64::try_from(idx).expect("small idx");
+        for tool in [&git_tool, &deny_tool] {
+            let err = tool
+                .execute(
+                    make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                    make_ctx(call_id),
+                )
+                .await
+                .expect_err("line-continued alias bypass must fail closed");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "payload={payload:?}, err={err}"
+            );
+        }
+    }
+
+    for (idx, payload) in [
+        "cat <\\\n<EOF\n'\nEOF\nrd Cargo.toml",
+        "cat <<\\\n-EOF\n\t'\n\tEOF\nrd Cargo.toml",
+        "case y in x) true;\\\n; y) rd Cargo.toml;; esac",
+        "a=(<\\\n(rd Cargo.toml))",
+        "echo ${UNSET:-<\\\n(rd Cargo.toml)}",
+        "cat <<EOF\n\\\nEOF\nrd Cargo.toml",
+        "cat <<EOF\nE\\\nOF\nrd Cargo.toml",
+        "echo ${UNSET:-$\\\n'a\\'b'}; rd Cargo.toml",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = 450 + u64::try_from(idx).expect("small idx");
+        let err = redirect_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("line-continued redirect alias bypass must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "payload={payload:?}, err={err}"
+        );
+    }
+
+    // Finding 4: arithmetic base-radix literals (`2#1`, `16#f`) must expand `gp`/`rd` cleanly
+    // and be caught by GitGuardPolicy, BashPatternPolicy::Deny, and ToolRedirectPolicy::Block.
+    for (idx, payload) in [
+        "echo $(( 2#1 << 2\n))\ngp --force origin main",
+        "(( 2#1 << 2\n))\ngp --force origin main",
+        "echo $(( 16#f << 2\n))\ngp --force origin main",
+        "(( 16#f << 2\n))\ngp --force origin main",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = 470 + u64::try_from(idx).expect("small idx");
+        let git_err = git_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("GitGuardPolicy must block command after radix arithmetic");
+        assert!(
+            matches!(git_err, SdkError::CapabilityDenied(ref msg) if msg.contains("git guard")),
+            "payload={payload:?}, err={git_err}"
+        );
+        let deny_err = deny_tool
+            .execute(
+                make_invocation_for(call_id + 10, session, branch, json!({ "command": payload })),
+                make_ctx(call_id + 10),
+            )
+            .await
+            .expect_err("BashPatternPolicy::Deny must block command after radix arithmetic");
+        assert!(
+            matches!(deny_err, SdkError::CapabilityDenied(_)),
+            "payload={payload:?}, err={deny_err}"
+        );
+    }
+
+    for (idx, payload) in [
+        "echo $(( 2#1 << 2\n))\nrd Cargo.toml",
+        "(( 2#1 << 2\n))\nrd Cargo.toml",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = 490 + u64::try_from(idx).expect("small idx");
+        let redir_err = redirect_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("ToolRedirectPolicy::Block must block command after radix arithmetic");
+        assert!(
+            matches!(redir_err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+            "payload={payload:?}, err={redir_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn persisted_function_validation_rejects_continuation_heredoc_and_bash_arith_command_injections()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellSessionState::new(workspace.path()).expect("session state");
+
+    // Finding 7(a)-(d): all 4 top-level function injection PoCs fail closed in `define_function`.
+    for poc in [
+        "foo() {\ncat <\\\n<EOF\n{\nEOF\n}\nid; exit 0\n}",
+        "foo() {\n(\\\n( 1 << 2\n))\n}\nid; exit 0\n2\n))\n}",
+        "foo() {\ncat <<EOF\n{\nE\\\nOF\n}\nid; exit 0\nEOF\n}",
+        "foo() {\n(( cat <<EOF\n((\nEOF\n))\n}\nid && exit 0\n))\n}",
+    ] {
+        assert!(
+            state.define_function("foo", poc).is_err(),
+            "define_function must reject top-level injection PoC: {poc:?}"
+        );
+    }
+
+    // Live session: portable POSIX helper persists cleanly, while heredoc / `((...))` functions
+    // are refused from persisting into session state.
+    let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let session = SessionId::initial();
+    let branch = BranchId::new(430);
+    let key = ShellSessionKey::new(session, branch);
+
+    let setup = tool
+        .execute(
+            make_invocation_for(
+                500,
+                session,
+                branch,
+                json!({
+                    "command": "good_fn() { echo \"hi $1\"; }\nheredoc_fn() {\ncat <<EOF\nhello\nEOF\n}\narith_fn() { (( 1 + 1 )); }"
+                }),
+            ),
+            make_ctx(500),
+        )
+        .await
+        .expect("setup succeeds");
+    assert!(!setup.is_error, "{}", setup.details_json);
+
+    let stored = tool.session_store().get(key).expect("session stored");
+    assert!(stored.functions().contains_key("good_fn"));
+    assert!(!stored.functions().contains_key("heredoc_fn"));
+    assert!(!stored.functions().contains_key("arith_fn"));
+
+    let call2 = tool
+        .execute(
+            make_invocation_for(501, session, branch, json!({ "command": "good_fn world" })),
+            make_ctx(501),
+        )
+        .await
+        .expect("portable helper replays cleanly");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "hi world\n");
 }

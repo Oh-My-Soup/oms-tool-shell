@@ -133,26 +133,77 @@ impl<'a> Scanner<'a> {
     fn skip_body(&mut self, document: &PendingHereDocument) -> &'a [char] {
         let chars = self.chars;
         let start = self.pos;
+        let delim_char_len = document.delimiter.chars().count();
+        let max_tracked = delim_char_len.saturating_add(2);
+        let mut logical_start = self.pos;
+        let mut logical: Vec<char> = Vec::new();
+        let mut logical_overflowed = false;
         let mut continues_line = false;
+
         while self.pos < chars.len() {
             let line_start = self.pos;
+            if !continues_line {
+                logical_start = line_start;
+                logical.clear();
+                logical_overflowed = false;
+            }
             let rest = chars.get(line_start..).unwrap_or_default();
             let length = rest.iter().position(|ch| *ch == '\n');
             let line = rest.get(..length.unwrap_or(rest.len())).unwrap_or_default();
             self.pos = length.map_or(chars.len(), |length| line_start + length + 1);
 
-            let tabs = if document.strips_tabs {
-                line.iter().take_while(|ch| **ch == '\t').count()
+            let backslashes = line.iter().rev().take_while(|ch| **ch == '\\').count();
+            let line_continues = document.is_expanded && backslashes % 2 == 1;
+            let content = if line_continues {
+                line.get(..line.len().saturating_sub(1)).unwrap_or_default()
             } else {
-                0
+                line
             };
-            if !continues_line {
-                let mut rest = line.iter().skip(tabs).copied();
+
+            if continues_line {
+                // On POSIX sh (`dash`), a physical line matching the delimiter closes the
+                // here-document even when the preceding line ended in `\`.
+                let physical_tabs = if document.strips_tabs {
+                    line.iter().take_while(|ch| **ch == '\t').count()
+                } else {
+                    0
+                };
+                let physical_rest = line.get(physical_tabs..).unwrap_or_default();
+                if matches_delimiter_exact(physical_rest, &document.delimiter) {
+                    self.scan.has_unclear_end = true;
+                }
+            }
+
+            if !logical_overflowed {
+                let mut slice = content;
+                if document.strips_tabs && logical.is_empty() {
+                    let tabs = slice.iter().take_while(|ch| **ch == '\t').count();
+                    slice = slice.get(tabs..).unwrap_or_default();
+                }
+                if logical.len().saturating_add(slice.len()) > max_tracked {
+                    logical_overflowed = true;
+                } else {
+                    logical.extend_from_slice(slice);
+                }
+            }
+
+            if line_continues {
+                continues_line = true;
+                continue;
+            }
+
+            if !logical_overflowed {
+                let mut iter = logical.iter().copied();
                 let begins_with_delimiter =
-                    document.delimiter.chars().all(|ch| rest.next() == Some(ch));
-                match rest.next() {
+                    document.delimiter.chars().all(|ch| iter.next() == Some(ch));
+                match iter.next() {
                     None if begins_with_delimiter => {
-                        return chars.get(start..line_start).unwrap_or_default();
+                        if continues_line {
+                            // Bash collapses `\<nl>` before delimiter matching, whereas POSIX sh
+                            // (`dash`) does not.
+                            self.scan.has_unclear_end = true;
+                        }
+                        return chars.get(start..logical_start).unwrap_or_default();
                     }
                     // Some versions of bash accept this at the end of a substitution.
                     Some(')') if begins_with_delimiter => {
@@ -161,10 +212,14 @@ impl<'a> Scanner<'a> {
                     _ => {}
                 }
             }
-            let backslashes = line.iter().rev().take_while(|ch| **ch == '\\').count();
-            continues_line = document.is_expanded && backslashes % 2 == 1;
+            continues_line = false;
         }
         self.scan.has_unclear_end = true;
         chars.get(start..).unwrap_or_default()
     }
+}
+
+fn matches_delimiter_exact(line: &[char], delimiter: &str) -> bool {
+    let mut iter = line.iter().copied();
+    delimiter.chars().all(|ch| iter.next() == Some(ch)) && iter.next().is_none()
 }

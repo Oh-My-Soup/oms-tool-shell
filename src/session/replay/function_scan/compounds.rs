@@ -453,12 +453,9 @@ impl BraceScanner<'_> {
                 }
                 if cmd_pos.can_start_command() {
                     if self.peek(1) == Some('(') {
-                        self.idx = self.idx.saturating_add(2);
-                        self.scan_arithmetic(false)?;
-                        if let Some(frame) = stack.last_mut() {
-                            frame.set_cmd_pos(CmdPos::InArgs);
-                        }
-                        return Ok(OperatorOutcome::WordBoundary);
+                        return Err(
+                            "contains non-portable Bash `((...))` arithmetic command in persisted function",
+                        );
                     }
                     self.idx = self.idx.saturating_add(1);
                     stack.push(Construct::Subshell {

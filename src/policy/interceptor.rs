@@ -11,8 +11,11 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    host_system::HostSystem, launcher::split_assignment, risk::AnalysisAccumulator,
-    structure_scan::scan_shell_structure, tokenizer::tokenize_stage,
+    host_system::HostSystem,
+    launcher::split_assignment,
+    risk::AnalysisAccumulator,
+    structure_scan::{PayloadSource, scan_shell_structure},
+    tokenizer::tokenize_stage,
 };
 
 /// Maximum compiled regex NFA size for interceptor patterns (explicit `DoS` bound).
@@ -273,8 +276,23 @@ pub enum ToolRedirectDecision {
 
 fn non_piped_candidates(command: &str, bypass_commands: &BTreeSet<String>) -> Vec<String> {
     let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
-    let scan = scan_shell_structure(command, &mut acc);
     let mut candidates = Vec::new();
+    collect_non_piped_candidates(command, bypass_commands, 0, &mut acc, &mut candidates);
+    candidates
+}
+
+fn collect_non_piped_candidates(
+    command: &str,
+    bypass_commands: &BTreeSet<String>,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+    candidates: &mut Vec<String>,
+) {
+    const MAX_INTERCEPTOR_NESTING: usize = 4;
+    if depth > MAX_INTERCEPTOR_NESTING {
+        return;
+    }
+    let scan = scan_shell_structure(command, acc);
 
     for pipeline in &scan.pipelines {
         // Only stage 0 does not receive piped stdin; stages 1.. consume stdin from a pipe
@@ -301,15 +319,33 @@ fn non_piped_candidates(command: &str, bypass_commands: &BTreeSet<String>) -> Ve
                 continue;
             }
         }
-        candidates.push(trimmed.to_owned());
+        if !candidates.iter().any(|existing| existing == trimmed) {
+            candidates.push(trimmed.to_owned());
+        }
         if first_cmd_idx > 0 {
             let stripped = words.get(first_cmd_idx..).unwrap_or_default().join(" ");
-            if !stripped.is_empty() && stripped != trimmed {
+            if !stripped.is_empty()
+                && stripped != trimmed
+                && !candidates.iter().any(|existing| existing == &stripped)
+            {
                 candidates.push(stripped);
             }
         }
     }
-    candidates
+
+    for payload in &scan.nested_payloads {
+        if (payload.source == PayloadSource::Commands || scan.has_unclear_end)
+            && !payload.text.trim().is_empty()
+        {
+            collect_non_piped_candidates(
+                &payload.text,
+                bypass_commands,
+                depth.saturating_add(1),
+                acc,
+                candidates,
+            );
+        }
+    }
 }
 
 fn is_cat_write_form(candidate: &str) -> bool {

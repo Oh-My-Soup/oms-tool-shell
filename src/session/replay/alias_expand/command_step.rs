@@ -227,12 +227,16 @@ impl AliasExpander<'_, '_> {
             ';' => {
                 let _ = self.next_char();
                 self.push_output_char(';')?;
+                let second_off = self.skip_stream_continuations(0);
                 let is_case_term = matches!(self.current_case_state(), Some(CaseState::Body))
-                    && matches!(self.peek_stream(0), Some(';' | '&'));
+                    && matches!(self.peek_stream(second_off), Some(';' | '&'));
                 if is_case_term {
+                    self.consume_stream_continuations()?;
                     if let Some(second) = self.next_char() {
                         self.push_output_char(second)?;
-                        if second == ';' && self.peek_stream(0) == Some('&') {
+                        let third_off = self.skip_stream_continuations(0);
+                        if second == ';' && self.peek_stream(third_off) == Some('&') {
+                            self.consume_stream_continuations()?;
                             if let Some(third) = self.next_char() {
                                 self.push_output_char(third)?;
                             }
@@ -399,16 +403,21 @@ impl AliasExpander<'_, '_> {
                 Ok(true)
             }
             '<' | '>' => {
-                if self.peek_stream(1) == Some('(') {
-                    let _ = self.next_char();
-                    let _ = self.next_char();
-                    self.push_output_char(ch)?;
-                    self.push_output_char('(')?;
+                let next_off = self.skip_stream_continuations(1);
+                if self.peek_stream(next_off) == Some('(') {
+                    for _ in 0..next_off.saturating_add(1) {
+                        if let Some(item) = self.next_char() {
+                            self.push_output_char(item)?;
+                        }
+                    }
                     self.note_word_fragment_consumed();
                     self.ctx_stack.push(ExpandCtx::command(true));
                     return Ok(true);
                 }
-                if ch == '<' && self.peek_stream(1) == Some('<') && self.peek_stream(2) != Some('<')
+                let third_off = self.skip_stream_continuations(next_off.saturating_add(1));
+                if ch == '<'
+                    && self.peek_stream(next_off) == Some('<')
+                    && self.peek_stream(third_off) != Some('<')
                 {
                     let saw_delim = self.read_heredoc_op_and_emit()?;
                     if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
@@ -427,15 +436,22 @@ impl AliasExpander<'_, '_> {
                 }
                 let _ = self.next_char();
                 self.push_output_char(ch)?;
-                if ch == '<' && self.peek_stream(0) == Some('<') && self.peek_stream(1) == Some('<')
+                let after_first = self.skip_stream_continuations(0);
+                let after_second = self.skip_stream_continuations(after_first.saturating_add(1));
+                if ch == '<'
+                    && self.peek_stream(after_first) == Some('<')
+                    && self.peek_stream(after_second) == Some('<')
                 {
+                    self.consume_stream_continuations()?;
                     if let Some(second) = self.next_char() {
                         self.push_output_char(second)?;
                     }
+                    self.consume_stream_continuations()?;
                     if let Some(third) = self.next_char() {
                         self.push_output_char(third)?;
                     }
-                } else if matches!(self.peek_stream(0), Some('<' | '>' | '&' | '|')) {
+                } else if matches!(self.peek_stream(after_first), Some('<' | '>' | '&' | '|')) {
+                    self.consume_stream_continuations()?;
                     if let Some(second) = self.next_char() {
                         self.push_output_char(second)?;
                     }

@@ -97,10 +97,10 @@ fn expands_aliases_inside_double_quoted_substitutions_backticks_and_edge_context
             .expect("case branch"),
         "case x in x) git push --force origin main;; esac"
     );
-    assert_eq!(
-        expand_session_aliases("g\\\np --force origin main", &aliases).expect("line continuation"),
-        "git push --force origin main"
-    );
+    assert!(matches!(
+        expand_session_aliases("g\\\np --force origin main", &aliases),
+        Err(SdkError::CapabilityDenied(_))
+    ));
     assert_eq!(
         expand_session_aliases("q '; gp --force origin main", &aliases)
             .expect("unbalanced quote alias"),
@@ -120,11 +120,10 @@ fn expands_aliases_inside_double_quoted_substitutions_backticks_and_edge_context
             .expect("arithmetic fallback to subshell"),
         "echo \"$((git push --force origin main); true)\""
     );
-    assert_eq!(
-        expand_session_aliases("echo \"$\\\n(gp --force origin main)\"", &aliases)
-            .expect("line-continued dollar paren in double quotes"),
-        "echo \"$(git push --force origin main)\""
-    );
+    assert!(matches!(
+        expand_session_aliases("echo \"$\\\n(gp --force origin main)\"", &aliases),
+        Err(SdkError::CapabilityDenied(_))
+    ));
     assert_eq!(
         expand_session_aliases(
             "cat <<'OUTER'; echo \"$(echo ok\ngp --force origin main)\"\nbody\nOUTER",
@@ -293,7 +292,8 @@ fn expands_aliases_across_heredoc_empty_ansic_and_substitution_edge_cases() {
         "cat <<$\"EOF\"\n$(gp --force)\n'\nEOF\ngit push --force origin main"
     );
 
-    // Unquoted heredoc substitutions: arithmetic fallback and line-continued `$`.
+    // Unquoted heredoc substitutions: arithmetic fallback expands cleanly while line
+    // continuations fail closed (`CS-34`).
     assert_eq!(
         expand_session_aliases(
             "cat <<EOF\n$((gp --force origin main); true)\nEOF",
@@ -302,19 +302,17 @@ fn expands_aliases_across_heredoc_empty_ansic_and_substitution_edge_cases() {
         .expect("heredoc arithmetic fallback"),
         "cat <<EOF\n$((git push --force origin main); true)\nEOF"
     );
-    assert_eq!(
-        expand_session_aliases("cat <<EOF\n$\\\n(gp --force origin main)\nEOF", &aliases)
-            .expect("heredoc line-continued dollar paren"),
-        "cat <<EOF\n$(git push --force origin main)\nEOF"
-    );
-    assert_eq!(
+    assert!(matches!(
+        expand_session_aliases("cat <<EOF\n$\\\n(gp --force origin main)\nEOF", &aliases),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
         expand_session_aliases(
             "cat <<EOF\n$\\\n((gp --force origin main); true)\nEOF",
             &aliases
-        )
-        .expect("heredoc line-continued arithmetic fallback"),
-        "cat <<EOF\n$((git push --force origin main); true)\nEOF"
-    );
+        ),
+        Err(SdkError::CapabilityDenied(_))
+    ));
 }
 
 #[test]
@@ -527,10 +525,6 @@ fn expands_aliases_after_inline_comments_and_cross_frame_comment_aliases() {
         (
             "lead c '\ngp --force origin main",
             "echo  # '\ngit push --force origin main",
-        ),
-        (
-            "echo a \\\n# '\ngp --force origin main",
-            "echo a \\\n# '\ngit push --force origin main",
         ),
         (
             "echo \"$(echo hi # )\ngp --force origin main)\"",
@@ -788,6 +782,108 @@ fn expands_aliases_after_array_subscript_assignments_and_non_posix_function_name
                 .expect("expand array/subscript/non-posix function"),
             expected,
             "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn fails_closed_on_line_continuations_with_active_aliases() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+    for payload in [
+        "cat <\\\n<EOF\n'\nEOF\ngp --force origin main",
+        "cat <<\\\n-EOF\n\t'\n\tEOF\ngp --force origin main",
+        "case y in x) true;\\\n; y) gp --force origin main;; esac",
+        "a=(<\\\n(gp --force origin main))",
+        "cat ${UNSET:-<\\\n(gp --force origin main)}",
+        "cat <<EOF\n\\\nEOF\ngp --force origin main",
+        "cat <<EOF\nE\\\nOF\ngp --force origin main",
+        "echo ${UNSET:-$\\\n'a\\'b'}; gp --force origin main",
+        "echo a \\\n# '\ngp --force origin main",
+        "echo a \\\r\nb",
+    ] {
+        let err = expand_session_aliases(payload, &aliases)
+            .expect_err("line continuation with active aliases must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "payload={payload:?}, err={err}"
+        );
+    }
+
+    // Alias bodies containing line continuations also fail closed.
+    let bad_aliases = make_aliases(&[("sneak", "cat <\\\n<EOF\n'\nEOF\ngp --force")]);
+    assert!(matches!(
+        expand_session_aliases("echo safe", &bad_aliases),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // When no aliases are active, line continuations pass through untouched.
+    let empty = BTreeMap::new();
+    assert_eq!(
+        expand_session_aliases("echo a \\\nb", &empty).expect("no active aliases"),
+        "echo a \\\nb"
+    );
+}
+
+#[test]
+fn expands_arithmetic_base_radix_literals_and_cross_frame_param_continuations() {
+    let aliases = make_aliases(&[
+        ("gp", "git push"),
+        ("p_proc", "cat ${UNSET:-<\\"),
+        ("p_ansic", "echo ${UNSET:-$\\"),
+    ]);
+
+    for (input, expected) in [
+        (
+            "echo $(( 2#1 << 2\n))\ngp --force origin main",
+            "echo $(( 2#1 << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( 2#1 << 2\n))\ngp --force origin main",
+            "(( 2#1 << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "echo $(( 16#f << 2\n))\ngp --force origin main",
+            "echo $(( 16#f << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( 10#$x << 2\n))\ngp --force origin main",
+            "(( 10#$x << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "for (( i = 2#1 << 2; i < 10;\ni++ )) do gp --force origin main; done",
+            "for (( i = 2#1 << 2; i < 10;\ni++ )) do git push --force origin main; done",
+        ),
+        (
+            "p_proc\n(gp --force origin main)}",
+            "cat ${UNSET:-<\\\n(git push --force origin main)}",
+        ),
+        (
+            "p_ansic\n'a\\'b'}; gp --force origin main",
+            "echo ${UNSET:-$'a\\'b'}; git push --force origin main",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases)
+                .expect("expand radix arithmetic / cross-frame param"),
+            expected,
+            "input={input:?}"
+        );
+    }
+
+    // Ambiguous quotes, non-radix `#`, or `;` directly inside `((...))` fail closed (`CS-34`).
+    for ambiguous in [
+        "echo $(( 'a' << 2\n))\ngp --force origin main",
+        "(( 'a' << 2\n))\ngp --force origin main",
+        "(( # << 2\n))\ngp --force origin main",
+        "echo $(( # << 2\n))\ngp --force origin main",
+        "(( 1; 2 << 3\n))\ngp --force origin main",
+        "echo $(( 1; 2 << 3\n))\ngp --force origin main",
+    ] {
+        let err = expand_session_aliases(ambiguous, &aliases)
+            .expect_err("ambiguous arithmetic/subshell must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "ambiguous={ambiguous:?}, err={err}"
         );
     }
 }

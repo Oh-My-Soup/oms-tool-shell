@@ -20,7 +20,7 @@ use super::{
     host_system::HostSystem,
     launcher::{is_grouping_or_shell_prefix_keyword, is_posix_shell, split_assignment},
     risk::{AnalysisAccumulator, ShellCommandAnalysis, ShellRisk},
-    structure_scan::scan_shell_structure,
+    structure_scan::{PayloadSource, ShellScan, scan_shell_structure},
     tokenizer::{ShellToken, tokenize_stage},
 };
 
@@ -440,15 +440,11 @@ struct ExtractedSegments {
     is_literal_and_chain: bool,
 }
 
-fn extract_segments(command: &str) -> ExtractedSegments {
-    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
-    let scan = scan_shell_structure(command, &mut acc);
-
-    let mut restriction_segments = Vec::new();
+fn push_pipeline_restriction_segments(scan: &ShellScan, restriction_segments: &mut Vec<String>) {
     for pipeline in &scan.pipelines {
         for stage in pipeline {
             let trimmed = normalize_whitespace(&stage.text);
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !restriction_segments.contains(&trimmed) {
                 restriction_segments.push(trimmed);
             }
             let tokenized = tokenize_stage(stage);
@@ -475,13 +471,43 @@ fn extract_segments(command: &str) -> ExtractedSegments {
             }
         }
     }
+}
 
+fn collect_nested_restriction_segments(
+    scan: &ShellScan,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+    restriction_segments: &mut Vec<String>,
+) {
+    const MAX_PATTERN_NESTING: usize = 4;
     for payload in &scan.nested_payloads {
         let normalized = normalize_whitespace(&payload.text);
         if !normalized.is_empty() && !restriction_segments.contains(&normalized) {
             restriction_segments.push(normalized);
         }
+        if depth < MAX_PATTERN_NESTING
+            && (payload.source == PayloadSource::Commands || scan.has_unclear_end)
+            && !payload.text.trim().is_empty()
+        {
+            let nested = scan_shell_structure(&payload.text, acc);
+            push_pipeline_restriction_segments(&nested, restriction_segments);
+            collect_nested_restriction_segments(
+                &nested,
+                depth.saturating_add(1),
+                acc,
+                restriction_segments,
+            );
+        }
     }
+}
+
+fn extract_segments(command: &str) -> ExtractedSegments {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let scan = scan_shell_structure(command, &mut acc);
+
+    let mut restriction_segments = Vec::new();
+    push_pipeline_restriction_segments(&scan, &mut restriction_segments);
+    collect_nested_restriction_segments(&scan, 0, &mut acc, &mut restriction_segments);
 
     let has_forbidden_syntax = scan.has_command_substitution
         || scan.has_output_redirection
