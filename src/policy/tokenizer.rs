@@ -5,8 +5,8 @@ mod parameter_decode;
 use std::{iter::Peekable, mem, slice};
 
 pub(super) use self::parameter_decode::{
-    DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, decode_parameter_with_mode,
-    decode_raw_word, expand_unquoted_parameter_words,
+    BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
+    decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words,
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},
@@ -62,6 +62,16 @@ pub(super) struct TokenizedStage {
     pub(super) has_ambiguous_ansi_escape: bool,
 }
 
+/// Whether `raw` (starting at `${`) names `$IFS` (`${IFS…}`), excluding unrelated identifiers such
+/// as `${IFS_EXTRA}`.
+fn is_ifs_parameter_body(raw: &str) -> bool {
+    raw.strip_prefix("${IFS").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    })
+}
+
 fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
     let is_name_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     match chars.get(idx..) {
@@ -87,17 +97,35 @@ fn starts_var_expansion(chars: &[char], idx: usize) -> bool {
         || matches!(next, '@' | '*' | '?' | '#' | '!' | '-')
 }
 
-/// Replace unquoted `$IFS` / `${IFS}` with ASCII spaces so obfuscated commands like
-/// `rm${IFS}-rf${IFS}/` can be recursively re-classified as `rm -rf /`.
-pub(super) fn expand_unquoted_ifs(stage: &str) -> String {
-    let chars: Vec<char> = stage.chars().collect();
+/// Replace unquoted `$IFS` / `${IFS}` (including collapsed `${IFS…}` parameter expansions) with
+/// ASCII spaces so obfuscated commands like `rm${IFS}-rf${IFS}/` and `rm${IFS:- }-rf${IFS:- }/`
+/// can be recursively re-classified as `rm -rf /`.
+pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
+    let chars: Vec<char> = stage.text.chars().collect();
     let len = chars.len();
+    let mut byte_offsets = Vec::with_capacity(len.saturating_add(1));
+    let mut byte_pos = 0usize;
+    for &ch in &chars {
+        byte_offsets.push(byte_pos);
+        byte_pos = byte_pos.saturating_add(ch.len_utf8());
+    }
+    byte_offsets.push(byte_pos);
+
     let mut i = 0usize;
-    let mut out = String::with_capacity(stage.len());
+    let mut hidden_idx = 0usize;
+    let mut out = String::with_capacity(stage.text.len());
     let mut in_single = false;
     let mut in_double = false;
 
     while let Some(&ch) = chars.get(i) {
+        let cur_byte = byte_offsets.get(i).copied().unwrap_or(byte_pos);
+        while stage
+            .hidden_parameters
+            .get(hidden_idx)
+            .is_some_and(|hidden| hidden.offset < cur_byte)
+        {
+            hidden_idx = hidden_idx.saturating_add(1);
+        }
         if in_single {
             out.push(ch);
             if ch == '\'' {
@@ -136,6 +164,19 @@ pub(super) fn expand_unquoted_ifs(stage: &str) -> String {
             in_double = true;
             out.push(ch);
             i += 1;
+            continue;
+        }
+        if chars.get(i..i.saturating_add(3)) == Some(&['$', '{', '}'])
+            && stage
+                .hidden_parameters
+                .get(hidden_idx)
+                .is_some_and(|hidden| {
+                    hidden.offset == cur_byte && is_ifs_parameter_body(&hidden.raw)
+                })
+        {
+            out.push(' ');
+            hidden_idx = hidden_idx.saturating_add(1);
+            i += 3;
             continue;
         }
         if starts_ifs_expansion(&chars, i) {
@@ -253,6 +294,11 @@ impl Tokenizer<'_> {
         while let Some(hidden) = self.hidden_parameters.get(self.hidden_idx) {
             if hidden.offset > byte_pos {
                 break;
+            }
+            if self.quote.is_none() && is_ifs_parameter_body(&hidden.raw) {
+                self.word.has_unquoted_ifs = true;
+                self.word.has_var_expansion = true;
+                self.word.has_unquoted_expansion = true;
             }
             self.word.hidden_parameters.push(HiddenParameter {
                 offset: self.word.text.len(),

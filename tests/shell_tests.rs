@@ -3114,6 +3114,207 @@ fn arithmetic_and_parameter_subscript_boundaries_do_not_hide_commands() {
     }
 }
 
+#[test]
+fn emptyable_brackets_and_decoy_closers_do_not_hide_subscript_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        // Nested emptyable expansions emitting `[` / `]` across pending `$`
+        r"a=( 0 [${OPTIND:+'$'}${y:-${z:+'['}'(rm -rf /)'}]=1 )",
+        r"[[ a[${OPTIND:+'$'}${y:-${z:+'['}'(rm -rf /)'}] -eq 0 ]]",
+        r"declare a[${OPTIND:+'$'}${y:-${z:+'['}'(rm -rf /)'}]=1",
+        r"echo $(( a[${OPTIND:+$}${y:-${z:+[}(rm -rf /)}] ))",
+        r"echo ${a[a[${OPTIND:+$}${y:-${z:+[}(rm -rf /)}]]}",
+        r#"echo "${a[a[${OPTIND:+$}${y:-${z:+[}(rm -rf /)}]]}""#,
+        r"echo ${OPTIND:a[${OPTIND:+$}${y:-${z:+[}(rm -rf /)}]}",
+        r"z=; a=( 0 [${x:-'$'}${y:-${z-'['}'(rm -rf /)'}]=1 )",
+        r"z=; echo $(( a[${x:-$}${y:-${z-[}(rm -rf /)}] ))",
+        r#"z=; for (( x=0+a[${x:-$}${y:-${z-[}"(rm -rf /)"}]; 0; )); do :; done"#,
+        r"z=; echo hi >&${x:-'$'}${y:-${z-'['}'(rm -rf /)'}",
+        // Premature emptyable `)` / backtick / comment / bracket closers
+        r"a=( 0 [${OPTIND:+'$('}${y:+')'}'rm -rf /)']=1 )",
+        r"a=( 0 [${OPTIND:+'`'}${y:+'`'}'rm -rf /'${OPTIND:+'`'}]=1 )",
+        r"x=; a=( 0 [${w:-'$('}${x-')'}'rm -rf /)']=1 )",
+        r"[[ a[${OPTIND:+'$'}${z:+']'}'(rm -rf /)'] -eq 0 ]]",
+        r"[[ a[${OPTIND:+'$'}${z:+']$(true)'}'(rm -rf /)'] -eq 0 ]]",
+        r"[[ a${OPTIND:+'['}${OPTIND:+'$'}${z:+'foo'}'(rm -rf /)'${OPTIND:+']'} -eq 0 ]]",
+        r"a=( 0 [${OPTIND:+'$(r'}${y:+')'}'m -rf /)']=1 )",
+        r"a=( 0 [${OPTIND:+'`r'}${y:+'`'}'m -rf /'${OPTIND:+'`'}]=1 )",
+        r"a=( 0 [${OPTIND:+'$('}${y:+'#('}'rm -rf /)']=1 )",
+        r"a=( 0 [${OPTIND:+'$('}${y:+'echo [] '}'rm -rf /)']=1 )",
+        r"a=( 0 [${OPTIND:+'`'}${y:+'`'}'rm -rf /'${OPTIND:+'`'}+1${z:+'`'}]=1 )",
+        r"a=( 0 [${OPTIND:+'$('}${y:+')'}'rm -rf /'${OPTIND:+')'}'+1)']=1 )",
+        r"a=( 0 [${OPTIND:+'`'}${y:+'`'}'echo 1'${OPTIND:+'`'}+${OPTIND:+'`'}${z:+'`'}'rm -rf /'${OPTIND:+'`'}]=1 )",
+        r"a=( 0 [${OPTIND:+'`'}${y:+'`'}${OPTIND:+'rm -rf /'}${OPTIND:+'`'}]=1 )",
+        r"a=( 0 [${y:+'$(#'}${OPTIND:+'$'}${z:+'foo'}'(rm -rf /)']=1 )",
+        r"a=( 0 [${y:+'$(echo '}${OPTIND:+'$('}'rm -rf /)']=1 )",
+        r"a=( 0 [${OPTIND:+'$'}${y:+'(#'}'(rm -rf /)']=1 )",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "emptyable bracket/closer split must claim write footprint: {command}"
+        );
+    }
+
+    for benign in [
+        r"a=( 0 [${OPTIND:+'0'}${y:-${z:+'1'}}]=1 )",
+        r"echo $(( a[${OPTIND:+0}${y:-${z:+1}}] ))",
+        r#"echo "${a[$((1 + ${x:+'0'}))]}" "#,
+        r"[[ a[${OPTIND:+'0'}${z:+'1'}] -eq 0 ]]",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
+#[test]
+fn double_quoted_single_quotes_do_not_break_arithmetic_continuation_stripping() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        "echo $(( 0 + \"${z:+\"'\"}\" + a[${x\\\n:-$}${y:-(rm -rf /)}] ))",
+        "echo ${a[0 + \"${z:+\"'\"}\" + a[${x\\\n:-$}${y:-(rm -rf /)}]]}",
+        "x=abc; echo ${x:0 + ${z:+\"'\"} + a[${w\\\n:-$}${y:-(rm -rf /)}]}",
+        "for (( x=0 + \"${z:+\"'\"}\" + a[${x\\\n:-$}\"(rm -rf /)\"]; 0; )); do :; done",
+        "echo $(( 0 + a[\"${x\\\n:-$}${y:-(rm -rf /)}\"] ))",
+        "echo $(( 0 + \"$(echo \"'\")\" + a[${x\\\n:-$}${y:-(rm -rf /)}] ))",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "continued arithmetic subscript must claim write footprint: {command}"
+        );
+    }
+
+    let benign = "echo $(( 0 + \"${z:+\"'\"}\" + a[${x\\\n:-0}] ))";
+    assert_eq!(analyze_shell_command(benign).risks, [ShellRisk::Benign]);
+}
+
+#[test]
+fn unquoted_ifs_parameter_expansions_with_separators_do_not_split_subscripts() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"a=( 0 ['$'${IFS:+(rm -rf /)}]=1 )",
+        r"[[ a['$'${IFS:+(rm -rf /)}] -eq 0 ]]",
+        r"declare a['$'${IFS:+(rm -rf /)}]=1",
+        r"IFS=,; echo hi >&'$'${IFS:+(rm -rf /)}",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::CommandSubstitution)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "collapsed IFS parameter subscript must claim write footprint: {command}"
+        );
+    }
+
+    // Collapsed unquoted `${IFS:- }` and `${IFS:+' '}` still flag `$IFS` and expand to `rm -rf /`.
+    for ifs_split in [r"rm${IFS:- }-rf${IFS:- }/", r"rm${IFS:+' '}-rf${IFS:+' '}/"] {
+        let analysis = analyze_shell_command(ifs_split);
+        assert_eq!(analysis.severity, ApprovalSeverity::Critical, "{ifs_split}");
+        assert!(
+            analysis.has_risk(
+                |risk| matches!(risk, ShellRisk::LauncherWrapper { wrapper } if wrapper == "$IFS")
+            ),
+            "{ifs_split}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{ifs_split}: {:?}",
+            analysis.risks
+        );
+    }
+
+    // Quoted `"${IFS:+' '}"` and unrelated `${IFS_EXTRA:+' '}` stay benign.
+    for benign in [
+        r#"echo "${IFS:+' '}""#,
+        r#"echo "${IFS:- }""#,
+        r"echo ${IFS_EXTRA:+' '}",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

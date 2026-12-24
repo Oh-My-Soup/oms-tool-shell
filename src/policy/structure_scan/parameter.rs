@@ -20,7 +20,6 @@ pub(super) struct ParameterFrame {
     /// Character offset in `Scanner.chars` where a substring arithmetic expression (`${name:…}` or
     /// `${name[…]:…}`) begins.
     arithmetic_start: Option<usize>,
-    has_quotes: bool,
     /// Whether collapsing `${…}` to `${}` in `Scanner.stage` is required so tokenization does not
     /// split on inner quotes, blanks, parentheses, or redirection operators.
     needs_collapse: bool,
@@ -35,18 +34,8 @@ impl ParameterFrame {
     }
 }
 
-/// Whether `body` (starting at `${`) names `$IFS` (`${IFS…}`) so unquoted `$IFS` detection in the
-/// tokenizer continues to see it when there are no quotes inside.
-fn is_ifs_parameter_body(body: &str) -> bool {
-    body.strip_prefix("${IFS").is_some_and(|rest| {
-        rest.chars()
-            .next()
-            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'))
-    })
-}
-
-/// A parameter expansion (`${…}`) whose quoted content was collapsed to `${}` in the stage text so
-/// tokenization does not split on quotes inside it.
+/// A parameter expansion (`${…}`) whose content was collapsed to `${}` in the stage text so
+/// tokenization does not split on quotes or separators inside it.
 #[derive(Debug, Clone)]
 pub(in crate::policy) struct HiddenParameter {
     /// Byte offset of the collapsed `${}` within the enclosing stage or token text.
@@ -147,7 +136,7 @@ impl Scanner<'_> {
                 if let Some(start) = frame.arithmetic_start {
                     self.push_arithmetic_expression(start, self.pos);
                 }
-                self.close_parameter(frame.stage_length, frame.has_quotes, frame.needs_collapse);
+                self.close_parameter(frame.stage_length, frame.needs_collapse);
             }
             '[' if frame.subscript_depth.is_some() => {
                 if let Some(depth) = frame.subscript_depth {
@@ -318,7 +307,6 @@ impl Scanner<'_> {
             subscript_depth: has_subscript.then_some(0),
             subscript_start: None,
             arithmetic_start: is_substring.then_some(self.pos),
-            has_quotes: false,
             needs_collapse: false,
         }));
     }
@@ -358,41 +346,33 @@ impl Scanner<'_> {
         }
     }
 
-    fn close_parameter(&mut self, stage_length: usize, has_quotes: bool, needs_collapse: bool) {
+    fn close_parameter(&mut self, stage_length: usize, needs_collapse: bool) {
         self.stack.pop();
         if needs_collapse && self.hiding_frames == 0 {
             if let Some(ScanFrame::Parameter(parent)) = self.stack.last_mut() {
                 parent.needs_collapse = true;
-                parent.has_quotes |= has_quotes;
             } else {
-                let skip_collapse = !has_quotes
-                    && self
-                        .stage
-                        .get(stage_length..)
-                        .is_some_and(is_ifs_parameter_body);
-                if !skip_collapse {
-                    let first_inner = self
-                        .hidden_parameters
-                        .partition_point(|hidden| hidden.offset < stage_length);
-                    let inner_hidden = self.hidden_parameters.split_off(first_inner);
-                    if let Some(body) = self.stage.get(stage_length..) {
-                        if let Some(raw) = rebuild_with_hidden_parameters(
-                            body,
-                            stage_length,
-                            &inner_hidden,
-                            '}',
-                            self.acc,
-                        ) {
-                            self.hidden_parameters.push(HiddenParameter {
-                                offset: stage_length,
-                                raw,
-                            });
-                        }
+                let first_inner = self
+                    .hidden_parameters
+                    .partition_point(|hidden| hidden.offset < stage_length);
+                let inner_hidden = self.hidden_parameters.split_off(first_inner);
+                if let Some(body) = self.stage.get(stage_length..) {
+                    if let Some(raw) = rebuild_with_hidden_parameters(
+                        body,
+                        stage_length,
+                        &inner_hidden,
+                        '}',
+                        self.acc,
+                    ) {
+                        self.hidden_parameters.push(HiddenParameter {
+                            offset: stage_length,
+                            raw,
+                        });
                     }
-                    // The words of the stage must not depend on quotes or word separators in here.
-                    self.stage.truncate(stage_length);
-                    self.stage.push_str("${");
                 }
+                // The words of the stage must not depend on quotes or word separators in here.
+                self.stage.truncate(stage_length);
+                self.stage.push_str("${");
             }
         }
         self.take(1);
@@ -400,7 +380,6 @@ impl Scanner<'_> {
 
     fn note_quotes_in_parameter(&mut self) {
         if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
-            frame.has_quotes = true;
             frame.needs_collapse = true;
         }
     }
@@ -484,49 +463,88 @@ pub(super) fn rebuild_with_hidden_parameters(
     Some(rebuilt)
 }
 
-/// Remove `\\\n` line continuations outside single quotes and `$'…'` ANSI-C quotes so captured
-/// raw arithmetic/subscript slices match how bash joins continued parameter syntax.
+/// Lexical frame stack for stripping `\\\n` line continuations in captured arithmetic/subscript
+/// slices while preserving continuations inside single quotes, ANSI-C quotes, and backticks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContinuationFrame {
+    Single,
+    Ansi,
+    Double,
+    Param,
+    Backtick,
+    Subst(usize),
+}
+
+/// Remove `\\\n` line continuations outside single quotes, `$'…'` ANSI-C quotes, and backticks
+/// (including inside double quotes, `${…}` parameter expansions, and `$(…)` substitutions) so
+/// captured raw arithmetic/subscript slices match how bash and `Scanner::step` join continued
+/// syntax.
 pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
     let mut out = String::with_capacity(slice.len());
-    let mut in_single = false;
-    let mut in_ansi = false;
+    let mut stack: Vec<ContinuationFrame> = Vec::new();
     let mut idx = 0usize;
     while let Some(&ch) = slice.get(idx) {
         let next = slice.get(idx.saturating_add(1)).copied();
-        if in_single {
-            out.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            idx = idx.saturating_add(1);
-        } else if in_ansi {
-            if let ('\\', Some(escaped)) = (ch, next) {
-                out.push(ch);
-                out.push(escaped);
-                idx = idx.saturating_add(2);
-            } else {
+        match stack.last_mut() {
+            Some(ContinuationFrame::Single) => {
                 out.push(ch);
                 if ch == '\'' {
-                    in_ansi = false;
+                    stack.pop();
                 }
                 idx = idx.saturating_add(1);
             }
-        } else {
-            match (ch, next) {
+            Some(ContinuationFrame::Ansi) => {
+                if let ('\\', Some(escaped)) = (ch, next) {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                } else {
+                    out.push(ch);
+                    if ch == '\'' {
+                        stack.pop();
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+            Some(ContinuationFrame::Backtick) => {
+                if let ('\\', Some(escaped)) = (ch, next) {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                } else {
+                    out.push(ch);
+                    if ch == '`' {
+                        stack.pop();
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+            Some(ContinuationFrame::Double) => match (ch, next) {
                 ('\\', Some('\n')) => idx = idx.saturating_add(2),
                 ('\\', Some(escaped)) => {
                     out.push(ch);
                     out.push(escaped);
                     idx = idx.saturating_add(2);
                 }
-                ('$', Some('\'')) => {
-                    in_ansi = true;
+                ('"', _) => {
+                    stack.pop();
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('{')) => {
+                    stack.push(ContinuationFrame::Param);
                     out.push('$');
-                    out.push('\'');
+                    out.push('{');
                     idx = idx.saturating_add(2);
                 }
-                ('\'', _) => {
-                    in_single = true;
+                ('$', Some('(')) => {
+                    stack.push(ContinuationFrame::Subst(0));
+                    out.push('$');
+                    out.push('(');
+                    idx = idx.saturating_add(2);
+                }
+                ('`', _) => {
+                    stack.push(ContinuationFrame::Backtick);
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }
@@ -534,8 +552,196 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }
-            }
+            },
+            Some(ContinuationFrame::Param) => match (ch, next) {
+                ('\\', Some('\n')) => idx = idx.saturating_add(2),
+                ('\\', Some(escaped)) => {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                }
+                ('}', _) => {
+                    stack.pop();
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    stack.push(ContinuationFrame::Ansi);
+                    out.push('$');
+                    out.push('\'');
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    stack.push(ContinuationFrame::Param);
+                    out.push('$');
+                    out.push('{');
+                    idx = idx.saturating_add(2);
+                }
+                ('$' | '<' | '>', Some('(')) => {
+                    stack.push(ContinuationFrame::Subst(0));
+                    out.push(ch);
+                    out.push('(');
+                    idx = idx.saturating_add(2);
+                }
+                ('"', _) => {
+                    stack.push(ContinuationFrame::Double);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('\'', _) => {
+                    stack.push(ContinuationFrame::Single);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('`', _) => {
+                    stack.push(ContinuationFrame::Backtick);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            },
+            Some(ContinuationFrame::Subst(depth)) => match (ch, next) {
+                ('\\', Some('\n')) => idx = idx.saturating_add(2),
+                ('\\', Some(escaped)) => {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                }
+                ('(', _) => {
+                    *depth = depth.saturating_add(1);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                (')', _) => {
+                    if *depth > 0 {
+                        *depth = depth.saturating_sub(1);
+                    } else {
+                        stack.pop();
+                    }
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    stack.push(ContinuationFrame::Ansi);
+                    out.push('$');
+                    out.push('\'');
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    stack.push(ContinuationFrame::Param);
+                    out.push('$');
+                    out.push('{');
+                    idx = idx.saturating_add(2);
+                }
+                ('$' | '<' | '>', Some('(')) => {
+                    stack.push(ContinuationFrame::Subst(0));
+                    out.push(ch);
+                    out.push('(');
+                    idx = idx.saturating_add(2);
+                }
+                ('"', _) => {
+                    stack.push(ContinuationFrame::Double);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('\'', _) => {
+                    stack.push(ContinuationFrame::Single);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('`', _) => {
+                    stack.push(ContinuationFrame::Backtick);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            },
+            None => match (ch, next) {
+                ('\\', Some('\n')) => idx = idx.saturating_add(2),
+                ('\\', Some(escaped)) => {
+                    out.push(ch);
+                    out.push(escaped);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('\'')) => {
+                    stack.push(ContinuationFrame::Ansi);
+                    out.push('$');
+                    out.push('\'');
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    stack.push(ContinuationFrame::Param);
+                    out.push('$');
+                    out.push('{');
+                    idx = idx.saturating_add(2);
+                }
+                ('$' | '<' | '>', Some('(')) => {
+                    stack.push(ContinuationFrame::Subst(0));
+                    out.push(ch);
+                    out.push('(');
+                    idx = idx.saturating_add(2);
+                }
+                ('"', _) => {
+                    stack.push(ContinuationFrame::Double);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('\'', _) => {
+                    stack.push(ContinuationFrame::Single);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                ('`', _) => {
+                    stack.push(ContinuationFrame::Backtick);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            },
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_unquoted_continuations;
+
+    #[test]
+    fn strip_unquoted_continuations_tracks_double_quotes_parameters_and_substitutions() {
+        for (input, expected) in [
+            (
+                "0 + \"${z:+\"'\"}\" + a[${x\\\n:-$}${y:-(rm -rf /)}]",
+                "0 + \"${z:+\"'\"}\" + a[${x:-$}${y:-(rm -rf /)}]",
+            ),
+            (
+                "0 + ${z:+\"'\"} + a[${w\\\n:-$}${y:-(rm -rf /)}]",
+                "0 + ${z:+\"'\"} + a[${w:-$}${y:-(rm -rf /)}]",
+            ),
+            (
+                "0 + a[\"${x\\\n:-$}${y:-(rm -rf /)}\"]",
+                "0 + a[\"${x:-$}${y:-(rm -rf /)}\"]",
+            ),
+            (
+                "0 + \"$(echo \"'\")\" + a[${x\\\n:-$}${y:-(rm -rf /)}]",
+                "0 + \"$(echo \"'\")\" + a[${x:-$}${y:-(rm -rf /)}]",
+            ),
+            (
+                "0 + ${z:+'keep\\\nthis'} + a[${x\\\n:-$}]",
+                "0 + ${z:+'keep\\\nthis'} + a[${x:-$}]",
+            ),
+        ] {
+            let chars: Vec<char> = input.chars().collect();
+            assert_eq!(strip_unquoted_continuations(&chars), expected, "{input}");
+        }
+    }
 }

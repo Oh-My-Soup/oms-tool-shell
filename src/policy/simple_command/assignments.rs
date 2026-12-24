@@ -8,7 +8,7 @@ use crate::policy::{
     risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk, TOO_LONG},
     structure_scan::{HiddenParameter, PayloadSource},
     tokenizer::{
-        DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, ShellToken,
+        BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, ShellToken,
         decode_parameter_expansion, decode_parameter_with_mode, decode_raw_word,
         expand_unquoted_parameter_words,
     },
@@ -48,25 +48,30 @@ fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisA
 }
 
 /// Reconstructed candidate forms of a token slice across literal, RHS-word, unset-variable,
-/// empty-elided, and emptyable-bridged parameter resolution modes.
+/// emptyable-elided, fully-elided, and emptyable-bridged parameter resolution modes.
 struct ReconstructedCandidates {
     full: String,
     rhs: String,
     unset: String,
+    elide_emptyable: String,
     elided: String,
     bridged: String,
+    extra_bridged: Vec<String>,
     diagnostics: DecodeDiagnostics,
 }
 
 impl ReconstructedCandidates {
-    fn as_slice(&self) -> [&str; 5] {
+    fn iter(&self) -> impl Iterator<Item = &str> {
         [
-            &self.full,
-            &self.rhs,
-            &self.unset,
-            &self.elided,
-            &self.bridged,
+            self.full.as_str(),
+            self.rhs.as_str(),
+            self.unset.as_str(),
+            self.elide_emptyable.as_str(),
+            self.elided.as_str(),
+            self.bridged.as_str(),
         ]
+        .into_iter()
+        .chain(self.extra_bridged.iter().map(String::as_str))
     }
 }
 
@@ -78,7 +83,7 @@ fn splice_slice_in_mode(
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
     if in_range.is_empty() {
-        return expand_unquoted_parameter_words(slice, mode, false, acc);
+        return expand_unquoted_parameter_words(slice, mode, acc);
     }
     if mode == ParameterDecodeMode::BridgeEmptyable {
         return splice_slice_bridged(slice, in_range, start, acc);
@@ -108,63 +113,28 @@ fn splice_slice_in_mode(
         spliced.push_str(tail);
     }
     if mode == ParameterDecodeMode::Literal {
-        return ParameterDecodeResult {
-            text: spliced,
-            diagnostics,
-            ..ParameterDecodeResult::default()
-        };
+        return ParameterDecodeResult::literal(spliced, diagnostics);
     }
-    let mut expanded = expand_unquoted_parameter_words(&spliced, mode, false, acc);
+    let mut expanded = expand_unquoted_parameter_words(&spliced, mode, acc);
     expanded.diagnostics.merge(diagnostics);
     expanded
 }
 
-/// Reconstruct `slice` in [`ParameterDecodeMode::BridgeEmptyable`] mode while carrying
-/// `pending_dollar` across interleaved uncollapsed prefixes and collapsed [`HiddenParameter`]s.
+/// Reconstruct `slice` in [`ParameterDecodeMode::BridgeEmptyable`] mode while carrying bridged
+/// substitution state across interleaved uncollapsed prefixes and collapsed [`HiddenParameter`]s.
 fn splice_slice_bridged(
     slice: &str,
     in_range: &[&HiddenParameter],
     start: usize,
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
-    let mut out = String::with_capacity(slice.len());
-    let mut diagnostics = DecodeDiagnostics::default();
-    let mut pending_dollar = false;
+    let mut builder = BridgedBuilder::with_capacity(slice.len());
     let mut cursor = 0usize;
-
-    let append_unquoted_chunk = |out: &mut String,
-                                 chunk: &str,
-                                 pending_dollar: &mut bool,
-                                 diagnostics: &mut DecodeDiagnostics,
-                                 acc: &mut AnalysisAccumulator| {
-        if chunk.is_empty() {
-            return;
-        }
-        let expanded = expand_unquoted_parameter_words(
-            chunk,
-            ParameterDecodeMode::BridgeEmptyable,
-            *pending_dollar,
-            acc,
-        );
-        diagnostics.merge(expanded.diagnostics);
-        let text = if *pending_dollar
-            && out.ends_with('$')
-            && !chunk.starts_with('$')
-            && expanded.text.starts_with("$(")
-        {
-            expanded.text.strip_prefix('$').unwrap_or(&expanded.text)
-        } else {
-            expanded.text.as_str()
-        };
-        out.push_str(text);
-        *pending_dollar = expanded.ends_with_dollar;
-    };
-
     for hidden in in_range {
         let rel = hidden.offset.saturating_sub(start).min(slice.len());
         if rel >= cursor {
             if let Some(prefix) = slice.get(cursor..rel) {
-                append_unquoted_chunk(&mut out, prefix, &mut pending_dollar, &mut diagnostics, acc);
+                builder.push_unquoted_chunk(prefix, acc);
             }
             cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
                 rel.saturating_add(3)
@@ -172,34 +142,16 @@ fn splice_slice_bridged(
                 rel
             };
         }
-        let decoded =
-            decode_parameter_with_mode(&hidden.raw, ParameterDecodeMode::BridgeEmptyable, acc);
-        diagnostics.merge(decoded.diagnostics);
-        let was_pending = pending_dollar;
-        let is_filler_emptyable =
-            decoded.all_emptyable && !decoded.text.contains(['$', '(', ')', '`', '[', ']']);
-        if !is_filler_emptyable && !decoded.text.is_empty() {
-            if was_pending && decoded.text.starts_with('(') && !out.ends_with('$') {
-                out.push('$');
-            }
-            out.push_str(&decoded.text);
-            pending_dollar = decoded.text.ends_with('$');
-        }
-        pending_dollar |= decoded.ends_with_dollar || (decoded.all_emptyable && was_pending);
+        builder.push_hidden_parameter(&hidden.raw, acc);
     }
     if let Some(tail) = slice.get(cursor..) {
-        append_unquoted_chunk(&mut out, tail, &mut pending_dollar, &mut diagnostics, acc);
+        builder.push_unquoted_chunk(tail, acc);
     }
-    ParameterDecodeResult {
-        text: out,
-        diagnostics,
-        ends_with_dollar: pending_dollar,
-        all_emptyable: false,
-    }
+    builder.finish(acc)
 }
 
 /// Reconstruct byte range `start..end` of `shell_token.text` across literal, RHS-word,
-/// unset-variable, empty-elided, and emptyable-bridged parameter modes.
+/// unset-variable, emptyable-elided, fully-elided, and emptyable-bridged parameter modes.
 fn reconstruct_token_slice(
     shell_token: &ShellToken,
     start: usize,
@@ -221,6 +173,13 @@ fn reconstruct_token_slice(
         ParameterDecodeMode::UnsetVariables,
         acc,
     );
+    let elide_emptyable = splice_slice_in_mode(
+        slice,
+        &in_range,
+        start,
+        ParameterDecodeMode::ElideEmptyable,
+        acc,
+    );
     let elided = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::ElideAll, acc);
     let bridged = splice_slice_in_mode(
         slice,
@@ -232,14 +191,17 @@ fn reconstruct_token_slice(
     let mut diagnostics = full.diagnostics;
     diagnostics.merge(rhs.diagnostics);
     diagnostics.merge(unset.diagnostics);
+    diagnostics.merge(elide_emptyable.diagnostics);
     diagnostics.merge(elided.diagnostics);
     diagnostics.merge(bridged.diagnostics);
     ReconstructedCandidates {
         full: full.text,
         rhs: rhs.text,
         unset: unset.text,
+        elide_emptyable: elide_emptyable.text,
         elided: elided.text,
         bridged: bridged.text,
+        extra_bridged: bridged.extra_candidates,
         diagnostics,
     }
 }
@@ -256,8 +218,8 @@ fn analyze_subscript_candidates(
     } else {
         has_quoted_command
     };
-    let mut seen: Vec<&str> = Vec::with_capacity(6);
-    for candidate in std::iter::once(base).chain(candidates.as_slice()) {
+    let mut seen: Vec<&str> = Vec::with_capacity(8);
+    for candidate in std::iter::once(base).chain(candidates.iter()) {
         if seen.contains(&candidate) {
             continue;
         }
@@ -270,8 +232,8 @@ fn analyze_subscript_candidates(
 
 /// Inspect a raw array-assignment subscript (`[…]` from `name[…]=…` or `name[…]+=…`) or arithmetic
 /// expression body (`$((…))`, `((…))`, `${a[…]}`, `${x:…}`) captured by `structure_scan`, decoding
-/// quotes and resolving nested parameter boundaries across literal, RHS, unset, empty-elided, and
-/// emptyable-bridged candidates.
+/// quotes and resolving nested parameter boundaries across literal, RHS, unset, emptyable-elided,
+/// fully-elided, and emptyable-bridged candidates.
 pub(in crate::policy) fn inspect_raw_array_subscript(
     raw_subscript: &str,
     depth: usize,
@@ -280,11 +242,14 @@ pub(in crate::policy) fn inspect_raw_array_subscript(
     let full = decode_raw_word(raw_subscript, ParameterDecodeMode::Literal, 0, acc);
     let rhs = decode_raw_word(raw_subscript, ParameterDecodeMode::RhsWords, 0, acc);
     let unset = decode_raw_word(raw_subscript, ParameterDecodeMode::UnsetVariables, 0, acc);
+    let elide_emptyable =
+        decode_raw_word(raw_subscript, ParameterDecodeMode::ElideEmptyable, 0, acc);
     let elided = decode_raw_word(raw_subscript, ParameterDecodeMode::ElideAll, 0, acc);
     let bridged = decode_raw_word(raw_subscript, ParameterDecodeMode::BridgeEmptyable, 0, acc);
     let mut diagnostics = full.diagnostics;
     diagnostics.merge(rhs.diagnostics);
     diagnostics.merge(unset.diagnostics);
+    diagnostics.merge(elide_emptyable.diagnostics);
     diagnostics.merge(elided.diagnostics);
     diagnostics.merge(bridged.diagnostics);
     if diagnostics.has_ambiguous_ansi {
@@ -293,14 +258,18 @@ pub(in crate::policy) fn inspect_raw_array_subscript(
     if diagnostics.hit_depth_limit {
         acc.reach_limit(TOO_LONG);
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(5);
+    let mut seen: Vec<&str> = Vec::with_capacity(8);
     for candidate in [
         full.text.as_str(),
         rhs.text.as_str(),
         unset.text.as_str(),
+        elide_emptyable.text.as_str(),
         elided.text.as_str(),
         bridged.text.as_str(),
-    ] {
+    ]
+    .into_iter()
+    .chain(bridged.extra_candidates.iter().map(String::as_str))
+    {
         if seen.contains(&candidate) {
             continue;
         }
@@ -355,8 +324,8 @@ pub(super) fn inspect_value_slice(
     if candidates.diagnostics.hit_depth_limit {
         acc.reach_limit(TOO_LONG);
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(6);
-    for candidate in std::iter::once(slice).chain(candidates.as_slice()) {
+    let mut seen: Vec<&str> = Vec::with_capacity(8);
+    for candidate in std::iter::once(slice).chain(candidates.iter()) {
         if seen.contains(&candidate) {
             continue;
         }
@@ -439,7 +408,7 @@ pub(super) fn inspect_subscript_token(
     }
     if candidates.diagnostics.has_ambiguous_ansi
         && !flagged_ambiguous
-        && candidates.as_slice().iter().any(|text| text.contains('['))
+        && candidates.iter().any(|text| text.contains('['))
     {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }

@@ -19,7 +19,7 @@ use super::{
         is_privilege_wrapper, skip_launcher_prefix, split_assignment,
     },
     risk::{AnalysisAccumulator, ShellRisk},
-    structure_scan::PayloadSource,
+    structure_scan::{PayloadSource, PipelineStage},
     tokenizer::{ParenOperator, ShellToken, TokenizedStage, expand_unquoted_ifs, tokenize_command},
 };
 
@@ -41,7 +41,7 @@ fn is_network_command(bin: &str, args: &[String]) -> bool {
 /// Analyze one stage of a pipeline: its redirections and the commands in it. `is_piped` tells
 /// whether another stage follows.
 pub(super) fn analyze_simple_command(
-    raw_stage: &str,
+    raw_stage: &PipelineStage,
     tokenized: &TokenizedStage,
     is_piped: bool,
     depth: usize,
@@ -57,7 +57,7 @@ pub(super) fn analyze_simple_command(
             "detected unquoted `$IFS`/`${IFS}` word-splitting obfuscation",
         );
         let expanded = expand_unquoted_ifs(raw_stage);
-        if expanded != raw_stage {
+        if expanded != raw_stage.text {
             analyze_recursive(&expanded, PayloadSource::Input, depth + 1, acc);
         }
     }

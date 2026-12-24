@@ -191,7 +191,7 @@ pub(super) fn analyze_recursive(
                 acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
             }
             let is_piped = position + 1 < pipeline.len();
-            analyze_simple_command(&stage.text, &tokenized, is_piped, depth, acc);
+            analyze_simple_command(stage, &tokenized, is_piped, depth, acc);
 
             // Detect pipe-to-shell / pipe-to-interpreter.
             let is_fed = position > 0;

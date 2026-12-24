@@ -139,6 +139,155 @@ pub(super) fn find_matching_brace(
     BraceMatch::Unclosed
 }
 
+/// Frame stack for finding the closing `)` of a `$(…)` command substitution without recursion.
+#[derive(Clone, Copy)]
+enum SubstParenFrame {
+    Paren,
+    Single,
+    Ansi,
+    Double,
+    Param,
+    Backtick,
+}
+
+/// Find the index in `chars` of the `)` matching the `$(` that ends just before `start`, charging
+/// each scanned character against `acc`.
+pub(super) fn find_matching_subst_paren(
+    chars: &[char],
+    start: usize,
+    acc: &mut AnalysisAccumulator,
+) -> BraceMatch {
+    let mut stack = vec![SubstParenFrame::Paren];
+    let mut idx = start;
+    while let Some(&ch) = chars.get(idx) {
+        if !acc.charge(1) {
+            return BraceMatch::LimitReached;
+        }
+        let next = chars.get(idx.saturating_add(1)).copied();
+        match stack.last().copied() {
+            Some(SubstParenFrame::Single) => {
+                if ch == '\'' {
+                    stack.pop();
+                }
+                idx = idx.saturating_add(1);
+            }
+            Some(SubstParenFrame::Ansi) => {
+                if ch == '\\' && next.is_some() {
+                    idx = idx.saturating_add(2);
+                } else {
+                    if ch == '\'' {
+                        stack.pop();
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+            Some(SubstParenFrame::Backtick) => {
+                if ch == '\\' && next.is_some() {
+                    idx = idx.saturating_add(2);
+                } else {
+                    if ch == '`' {
+                        stack.pop();
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            }
+            Some(SubstParenFrame::Double) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('"', _) => {
+                    stack.pop();
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('{')) => {
+                    stack.push(SubstParenFrame::Param);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('(')) => {
+                    stack.push(SubstParenFrame::Paren);
+                    idx = idx.saturating_add(2);
+                }
+                ('`', _) => {
+                    stack.push(SubstParenFrame::Backtick);
+                    idx = idx.saturating_add(1);
+                }
+                _ => idx = idx.saturating_add(1),
+            },
+            Some(SubstParenFrame::Param) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('}', _) => {
+                    stack.pop();
+                    idx = idx.saturating_add(1);
+                }
+                ('\'', _) => {
+                    stack.push(SubstParenFrame::Single);
+                    idx = idx.saturating_add(1);
+                }
+                ('"', _) => {
+                    stack.push(SubstParenFrame::Double);
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    stack.push(SubstParenFrame::Ansi);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    stack.push(SubstParenFrame::Param);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('(')) => {
+                    stack.push(SubstParenFrame::Paren);
+                    idx = idx.saturating_add(2);
+                }
+                ('`', _) => {
+                    stack.push(SubstParenFrame::Backtick);
+                    idx = idx.saturating_add(1);
+                }
+                _ => idx = idx.saturating_add(1),
+            },
+            Some(SubstParenFrame::Paren) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('(', _) => {
+                    stack.push(SubstParenFrame::Paren);
+                    idx = idx.saturating_add(1);
+                }
+                (')', _) => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return BraceMatch::Found(idx);
+                    }
+                    idx = idx.saturating_add(1);
+                }
+                ('\'', _) => {
+                    stack.push(SubstParenFrame::Single);
+                    idx = idx.saturating_add(1);
+                }
+                ('"', _) => {
+                    stack.push(SubstParenFrame::Double);
+                    idx = idx.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    stack.push(SubstParenFrame::Ansi);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    stack.push(SubstParenFrame::Param);
+                    idx = idx.saturating_add(2);
+                }
+                ('$' | '<' | '>', Some('(')) => {
+                    stack.push(SubstParenFrame::Paren);
+                    idx = idx.saturating_add(2);
+                }
+                ('`', _) => {
+                    stack.push(SubstParenFrame::Backtick);
+                    idx = idx.saturating_add(1);
+                }
+                _ => idx = idx.saturating_add(1),
+            },
+            None => break,
+        }
+    }
+    BraceMatch::Unclosed
+}
+
 /// Advance past a quote, escape, or nested `${…}` starting at `chars[idx]`, returning the next
 /// character index (always strictly greater than `idx`), or `None` when `acc` runs out of budget.
 fn advance_raw_atom(chars: &[char], idx: usize, acc: &mut AnalysisAccumulator) -> Option<usize> {
