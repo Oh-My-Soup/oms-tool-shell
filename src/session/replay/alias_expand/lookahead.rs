@@ -14,6 +14,7 @@ enum LookaheadFrame {
     Backtick,
     Parameter {
         in_double_quote: bool,
+        in_arithmetic: bool,
     },
     CmdSub {
         paren_depth: usize,
@@ -94,19 +95,30 @@ impl AliasExpander<'_, '_> {
                         frames,
                         LookaheadFrame::Parameter {
                             in_double_quote: true,
+                            in_arithmetic: false,
                         },
                     )?;
                     *offset = offset.saturating_add(2);
                 }
                 _ => *offset = offset.saturating_add(1),
             },
-            LookaheadFrame::Parameter { in_double_quote } => {
+            LookaheadFrame::Parameter {
+                in_double_quote,
+                in_arithmetic,
+            } => {
                 let in_dq = *in_double_quote;
+                let in_arith = *in_arithmetic;
                 match (ch, next) {
                     ('\\', Some(_)) => *offset = offset.saturating_add(2),
                     ('}', _) => {
                         frames.pop();
                         *offset = offset.saturating_add(1);
+                    }
+                    ('(' | ')', _) if in_arith => {
+                        return Err(SdkError::CapabilityDenied(
+                            "unquoted parentheses inside `${...}` within arithmetic `((...))` are disallowed while persistent shell aliases are active"
+                                .to_owned(),
+                        ));
                     }
                     ('"', _) => {
                         push_frame(frames, LookaheadFrame::DoubleQuote)?;
@@ -151,6 +163,7 @@ impl AliasExpander<'_, '_> {
                             frames,
                             LookaheadFrame::Parameter {
                                 in_double_quote: in_dq,
+                                in_arithmetic: in_arith,
                             },
                         )?;
                         *offset = offset.saturating_add(2);
@@ -236,6 +249,7 @@ impl AliasExpander<'_, '_> {
                             frames,
                             LookaheadFrame::Parameter {
                                 in_double_quote: false,
+                                in_arithmetic: false,
                             },
                         )?;
                         *offset = offset.saturating_add(2);
@@ -338,6 +352,7 @@ impl AliasExpander<'_, '_> {
                         &mut frames,
                         LookaheadFrame::Parameter {
                             in_double_quote: true,
+                            in_arithmetic: true,
                         },
                     )?;
                     offset = offset.saturating_add(2);
@@ -471,6 +486,7 @@ impl AliasExpander<'_, '_> {
                         &mut frames,
                         LookaheadFrame::Parameter {
                             in_double_quote: false,
+                            in_arithmetic: false,
                         },
                     )?;
                     offset = offset.saturating_add(2);
@@ -512,6 +528,143 @@ impl AliasExpander<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Reject Bash `{name[...]}>` / `{name[...]}<` named-fd redirection prefixes at offset 0 when
+    /// the subscript contains quotes, escapes, or expansions (`{a["0"]}>`, `{a['0']}>`,
+    /// `{a[$x]}>`, `{a[$(echo 0)]}>`, `{a[${x:-0}]}>`) while persistent shell aliases are active.
+    pub(super) fn reject_quoted_or_expanded_named_fd_prefix(&mut self) -> Result<(), SdkError> {
+        let mut offset = self.skip_stream_continuations(0);
+        if self.peek_stream(offset) != Some('{') {
+            return Ok(());
+        }
+        offset = self.skip_stream_continuations(offset.saturating_add(1));
+        let Some(first) = self.peek_stream(offset) else {
+            return Ok(());
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return Ok(());
+        }
+        offset = offset.saturating_add(1);
+        loop {
+            offset = self.skip_stream_continuations(offset);
+            let Some(ch) = self.peek_stream(offset) else {
+                return Ok(());
+            };
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            if ch != '[' {
+                return Ok(());
+            }
+            break;
+        }
+        offset = offset.saturating_add(1);
+        let mut bracket_depth = 1usize;
+        let mut saw_quote_or_expansion = false;
+        let mut frames: Vec<LookaheadFrame> = Vec::new();
+        while let Some(ch) = self.peek_stream(offset) {
+            self.charge_lookahead_step()?;
+            let next = self.peek_stream(offset.saturating_add(1));
+            let keeps_continuation = matches!(
+                frames.last(),
+                Some(
+                    LookaheadFrame::SingleQuote
+                        | LookaheadFrame::AnsiSingleQuote
+                        | LookaheadFrame::Backtick
+                )
+            );
+            if !keeps_continuation && ch == '\\' && next == Some('\n') {
+                offset = offset.saturating_add(2);
+                continue;
+            }
+            if self.step_lookahead_frame(&mut frames, &mut offset, ch, next)? {
+                continue;
+            }
+            match (ch, next) {
+                ('\\', Some(_)) => {
+                    saw_quote_or_expansion = true;
+                    offset = offset.saturating_add(2);
+                }
+                ('\'', _) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(&mut frames, LookaheadFrame::SingleQuote)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('"', _) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(&mut frames, LookaheadFrame::DoubleQuote)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('`', _) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(&mut frames, LookaheadFrame::Backtick)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(&mut frames, LookaheadFrame::AnsiSingleQuote)?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$', Some('(')) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::CmdSub {
+                            paren_depth: 0,
+                            word_pos: WordPos::Start,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    saw_quote_or_expansion = true;
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::Parameter {
+                            in_double_quote: false,
+                            in_arithmetic: false,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$', _) => {
+                    saw_quote_or_expansion = true;
+                    offset = offset.saturating_add(1);
+                }
+                ('[', _) => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    offset = offset.saturating_add(1);
+                }
+                (']', _) => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    offset = offset.saturating_add(1);
+                    if bracket_depth == 0 {
+                        let brace_off = self.skip_stream_continuations(offset);
+                        if self.peek_stream(brace_off) != Some('}') {
+                            return Ok(());
+                        }
+                        let op_off = self.skip_stream_continuations(brace_off.saturating_add(1));
+                        let op_next_off = self.skip_stream_continuations(op_off.saturating_add(1));
+                        let is_named_fd_redir = matches!(self.peek_stream(op_off), Some('<' | '>'))
+                            && self.peek_stream(op_next_off) != Some('(');
+                        if is_named_fd_redir && saw_quote_or_expansion {
+                            return Err(SdkError::CapabilityDenied(
+                                "quoted or dynamically expanded `{name[...]}` named-fd redirections are disallowed while persistent shell aliases are active"
+                                    .to_owned(),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+                (' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')', _) => {
+                    return Ok(());
+                }
+                _ => offset = offset.saturating_add(1),
+            }
+        }
+        Ok(())
     }
 
     fn stream_matches_keyword(&self, offset: usize, keyword: &str) -> bool {

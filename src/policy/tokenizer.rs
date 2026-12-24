@@ -263,6 +263,27 @@ enum RedirectTarget {
     Other,
 }
 
+/// Tracks whether the current word matches Bash's unquoted `{name[…]}` named-fd syntax where
+/// quotes and expansions are permitted inside `[…]` (`{a["0"]}>`, `{a['0']}>`, `{a[$x]}>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BraceFdState {
+    #[default]
+    Start,
+    /// Saw unquoted `{` at byte 0 of the word; reading `name`.
+    Name,
+    /// Inside unquoted `[…]` subscript after `{name`; `bracket_depth >= 1`.
+    Subscript {
+        bracket_depth: usize,
+        param_depth: usize,
+    },
+    /// Saw matching unquoted `]` closing the subscript; expecting unquoted `}`.
+    AfterSubscript,
+    /// Saw unquoted `}` closing `{name[…]}` at the end of the word.
+    Complete,
+    /// Word cannot be a `{name[…]}` array named-fd descriptor.
+    Invalid,
+}
+
 #[derive(Default)]
 struct Tokenizer<'a> {
     stage: TokenizedStage,
@@ -275,6 +296,7 @@ struct Tokenizer<'a> {
     is_quoted: bool,
     /// Whether an unquoted `{` is open in the word.
     in_braces: bool,
+    brace_fd: BraceFdState,
     quote: Option<Quote>,
     substitution_depth: usize,
     redirect: Option<RedirectTarget>,
@@ -370,6 +392,9 @@ impl Tokenizer<'_> {
             ('$', Some('"')) => {}
             // A substitution is part of the word around it.
             ('$' | '<' | '>', Some('(')) => {
+                if !matches!(self.brace_fd, BraceFdState::Subscript { .. }) {
+                    self.brace_fd = BraceFdState::Invalid;
+                }
                 self.word.has_var_expansion = true;
                 self.word.has_unquoted_expansion = true;
                 self.substitution_depth += 1;
@@ -384,6 +409,9 @@ impl Tokenizer<'_> {
     }
 
     fn read_plain(&mut self, chars: &[char], i: usize, ch: char, next: Option<char>) {
+        if self.substitution_depth == 0 {
+            self.advance_brace_fd_plain(ch);
+        }
         if starts_ifs_expansion(chars, i) {
             self.word.has_unquoted_ifs = true;
             self.word.has_var_expansion = true;
@@ -400,6 +428,65 @@ impl Tokenizer<'_> {
             _ => {}
         }
         self.push(ch);
+    }
+
+    fn advance_brace_fd_plain(&mut self, ch: char) {
+        self.brace_fd = match (self.brace_fd, ch) {
+            (BraceFdState::Start, '{') => BraceFdState::Name,
+            (BraceFdState::Name, '[')
+                if self
+                    .word
+                    .text
+                    .strip_prefix('{')
+                    .is_some_and(is_variable_name) =>
+            {
+                BraceFdState::Subscript {
+                    bracket_depth: 1,
+                    param_depth: 0,
+                }
+            }
+            (BraceFdState::Name, ch) if ch.is_ascii_alphanumeric() || ch == '_' => {
+                BraceFdState::Name
+            }
+            (
+                BraceFdState::Subscript {
+                    bracket_depth,
+                    param_depth,
+                },
+                '{',
+            ) if self.word.text.ends_with('$') => BraceFdState::Subscript {
+                bracket_depth,
+                param_depth: param_depth.saturating_add(1),
+            },
+            (
+                BraceFdState::Subscript {
+                    bracket_depth,
+                    param_depth,
+                },
+                ch,
+            ) if param_depth > 0 => BraceFdState::Subscript {
+                bracket_depth,
+                param_depth: if ch == '}' {
+                    param_depth.saturating_sub(1)
+                } else {
+                    param_depth
+                },
+            },
+            (BraceFdState::Subscript { bracket_depth, .. }, '[') => BraceFdState::Subscript {
+                bracket_depth: bracket_depth.saturating_add(1),
+                param_depth: 0,
+            },
+            (BraceFdState::Subscript { bracket_depth, .. }, ']') if bracket_depth > 1 => {
+                BraceFdState::Subscript {
+                    bracket_depth: bracket_depth.saturating_sub(1),
+                    param_depth: 0,
+                }
+            }
+            (BraceFdState::Subscript { .. }, ']') => BraceFdState::AfterSubscript,
+            (state @ BraceFdState::Subscript { .. }, _) => state,
+            (BraceFdState::AfterSubscript, '}') => BraceFdState::Complete,
+            _ => BraceFdState::Invalid,
+        };
     }
 
     fn read_paren(&mut self, ch: char) {
@@ -436,10 +523,12 @@ impl Tokenizer<'_> {
 
     /// Read the operator that `rest` begins with. The next word is its target.
     fn read_redirect(&mut self, rest: &[char]) -> usize {
-        // `2>`, `{fd}>`, and `{a[0]}>` name the descriptor of the redirection.
+        // `2>`, `{fd}>`, and `{a[0]}>` (including quoted/expanded subscripts like `{a["0"]}>`)
+        // name the descriptor of the redirection.
         let text = self.word.text.as_str();
-        let is_descriptor =
-            !self.is_quoted && self.array != Some(ArrayPart::End) && is_redirect_fd_word(text);
+        let is_descriptor = self.array != Some(ArrayPart::End)
+            && ((!self.is_quoted && is_redirect_fd_word(text))
+                || self.brace_fd == BraceFdState::Complete);
         if is_descriptor {
             self.drop_word();
         } else {
@@ -481,6 +570,9 @@ impl Tokenizer<'_> {
     }
 
     fn push_quoted_text(&mut self) {
+        if !matches!(self.brace_fd, BraceFdState::Subscript { .. }) {
+            self.brace_fd = BraceFdState::Invalid;
+        }
         self.in_word = true;
         self.is_quoted = true;
     }
@@ -490,6 +582,7 @@ impl Tokenizer<'_> {
         self.in_word = false;
         self.is_quoted = false;
         self.in_braces = false;
+        self.brace_fd = BraceFdState::Start;
     }
 
     fn end_word(&mut self) {
@@ -845,6 +938,44 @@ mod tests {
             let (decoded, ambiguous) = decode_parameter_expansion(raw, &mut acc);
             assert_eq!(decoded, expected_decoded, "{raw}");
             assert_eq!(ambiguous, expected_ambiguous, "{raw}");
+        }
+    }
+
+    #[test]
+    fn named_fd_redirection_with_quoted_or_expanded_subscript_emits_real_command() {
+        for input in [
+            r#"{a["0"]}>/dev/null git push --force origin main"#,
+            r"{a['0']}>/dev/null git push --force origin main",
+            r"{a[$'0']}>/dev/null git push --force origin main",
+            r#"{a["a b"]}>/dev/null git push --force origin main"#,
+            r"{a[$x]}>/dev/null git push --force origin main",
+            r"{a[$(echo 0)]}>/dev/null git push --force origin main",
+            r"{a[${x:-0}]}>/dev/null git push --force origin main",
+            r"{a[${x:-]}]}>/dev/null git push --force origin main",
+            r#"{a["0"]}</dev/null git push --force origin main"#,
+        ] {
+            let stage = tokenize_command(input);
+            let words: Vec<&str> = stage.tokens.iter().map(|tok| tok.text.as_str()).collect();
+            assert_eq!(
+                words,
+                vec!["git", "push", "--force", "origin", "main"],
+                "input={input:?}"
+            );
+        }
+
+        // Quoting outside `[...]` invalidates the named-fd prefix, matching Bash.
+        for non_fd in [
+            r#""{a[0]}">/dev/null echo ok"#,
+            r#"{"a"[0]}>/dev/null echo ok"#,
+            r#"{a[0]""}>/dev/null echo ok"#,
+            r#""2">/dev/null echo ok"#,
+        ] {
+            let stage = tokenize_command(non_fd);
+            assert_ne!(
+                stage.tokens.first().map(|tok| tok.text.as_str()),
+                Some("echo"),
+                "quoted outer fd must remain a word token: {non_fd:?}"
+            );
         }
     }
 }

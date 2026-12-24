@@ -521,6 +521,16 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         Ok(())
     }
 
+    fn in_direct_arithmetic_parameter(&self) -> bool {
+        let base_idx = self
+            .ctx_stack
+            .iter()
+            .rposition(|ctx| !matches!(ctx, ExpandCtx::Parameter { .. }));
+        base_idx.is_some_and(|idx| {
+            matches!(self.ctx_stack.get(idx), Some(ExpandCtx::Arithmetic { .. }))
+        })
+    }
+
     fn step_parameter(&mut self, ch: char, in_double_quote: bool) -> Result<(), SdkError> {
         match ch {
             '\\' => {
@@ -534,6 +544,12 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 let _ = self.next_char();
                 self.push_output_char('}')?;
                 self.ctx_stack.pop();
+            }
+            '(' | ')' if self.in_direct_arithmetic_parameter() => {
+                return Err(SdkError::CapabilityDenied(
+                    "unquoted parentheses inside `${...}` within arithmetic `((...))` are disallowed while persistent shell aliases are active"
+                        .to_owned(),
+                ));
             }
             '"' => {
                 let _ = self.next_char();

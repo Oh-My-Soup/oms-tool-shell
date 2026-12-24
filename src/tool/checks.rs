@@ -21,7 +21,7 @@ use crate::{
         ApplyPatchPolicy, BashPatternDecision, GitGuardDecision, POSIX_SHELL_PROGRAM_HANDLE,
         ShellCommandAnalysis, ShellRisk, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE,
         analyze_shell_command, detect_apply_patch, detect_blocked_control_chars,
-        detect_persistent_session_hijack,
+        detect_persistent_session_hijack, extract_inline_aliases,
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
@@ -291,6 +291,77 @@ pub(super) fn check_command(
         }
     }
 
+    // 5b. In persistent session mode, `shopt -s expand_aliases` is enabled before Call 1 runs,
+    //     so aliases defined inline on Call 1 expand on subsequent lines of the same call.
+    //     Expand any Call-1 inline aliases and re-check all policy guards fail-closed.
+    if config.persistent_session {
+        let inline_aliases = extract_inline_aliases(&input.command);
+        if !inline_aliases.is_empty() {
+            let inline_expanded = expand_session_aliases(&input.command, &inline_aliases)?;
+            if inline_expanded != input.command {
+                let expanded_analysis = analyze_shell_command(&inline_expanded);
+                if expanded_analysis.is_blocked() {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "refused inline-alias-expanded shell command due to blocked control characters: {}",
+                        expanded_analysis.reasons.join("; ")
+                    )));
+                }
+                merge_shell_analysis(&mut analysis, &expanded_analysis, None);
+                if let Some(policy) = &config.pattern_policy {
+                    let expanded_decision = policy.evaluate(&inline_expanded, &expanded_analysis);
+                    apply_stricter_pattern_decision(&mut analysis, &mut extra, expanded_decision)?;
+                }
+                if let GitGuardDecision::Blocked(violation) =
+                    config.git_guard.evaluate(&inline_expanded)
+                {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "git guard blocked inline-alias-expanded command: {} ({})",
+                        violation.reason, violation.suggestion
+                    )));
+                }
+                let expanded_patch = detect_apply_patch(&inline_expanded);
+                if expanded_patch.is_apply_patch() {
+                    match config.apply_patch_policy {
+                        ApplyPatchPolicy::Allow => {}
+                        ApplyPatchPolicy::InterceptAdvisory => {
+                            return Err(SdkError::InvalidArgument(
+                                "detected Codex-style `apply_patch` inside inline-alias-expanded command; use the dedicated structured file edit/patch tool instead"
+                                    .to_owned(),
+                            ));
+                        }
+                        ApplyPatchPolicy::Reject => {
+                            return Err(SdkError::CapabilityDenied(
+                                "refused `apply_patch` inside inline-alias-expanded command under configured apply_patch policy"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                }
+                match config
+                    .interceptor
+                    .evaluate(&inline_expanded, service_name.is_some())
+                {
+                    ToolRedirectDecision::Pass => {}
+                    ToolRedirectDecision::Advise(matched) => {
+                        let note = format!(
+                            "[advisory: {} (prefer `{}`)]",
+                            matched.message, matched.suggested_tool
+                        );
+                        if !extra.advisories.contains(&note) {
+                            extra.advisories.push(note);
+                        }
+                    }
+                    ToolRedirectDecision::Block(matched) => {
+                        return Err(SdkError::InvalidArgument(format!(
+                            "Blocked: {} (use `{}` instead)",
+                            matched.message, matched.suggested_tool
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     // 6. `git worktree add` clone-first rewrite / suggestion hook.
     let rewrite = config.worktree_rewrite.apply(&input.command);
     let effective_command = if rewrite.changed {
@@ -492,6 +563,15 @@ pub(super) fn check_session_replay(
     // 2. Expand persisted aliases at command-head positions so split alias+arg attacks
     //    (e.g. `alias gp='git push'` followed by `gp --force`) are caught!
     let expanded_command = expand_session_aliases(&checked.effective_command, session.aliases())?;
+    let inline_aliases = extract_inline_aliases(&checked.effective_command);
+    let combined_inline_expanded = if !inline_aliases.is_empty() && !session.aliases().is_empty() {
+        let mut merged_aliases = session.aliases().clone();
+        merged_aliases.extend(inline_aliases);
+        let merged = expand_session_aliases(&checked.effective_command, &merged_aliases)?;
+        (merged != expanded_command).then_some(merged)
+    } else {
+        None
+    };
     let mut expanded_function_bodies: Vec<String> = Vec::new();
     if !session.aliases().is_empty() {
         for (_, fn_body) in &function_bodies {
@@ -507,12 +587,16 @@ pub(super) fn check_session_replay(
     let preamble = session.replay_preamble();
     let combined_replay = format!("{preamble}\n{}", checked.effective_command);
     snippets.push(expanded_command.clone());
+    if let Some(merged) = &combined_inline_expanded {
+        snippets.push(merged.clone());
+    }
     snippets.push(combined_replay);
 
     // 3. Re-run persistent-session integrity guard, built-in security analysis, GitGuardPolicy,
     //    ApplyPatchPolicy, and BashPatternPolicy across every snippet.
     for snippet in [&expanded_command]
         .into_iter()
+        .chain(combined_inline_expanded.iter())
         .chain(expanded_function_bodies.iter())
     {
         if let Some(reason) = detect_persistent_session_hijack(snippet) {
@@ -636,6 +720,9 @@ pub(super) fn check_session_replay(
     //    cannot bypass `ToolRedirectPolicy::Block`.
     if expanded_command != checked.effective_command {
         apply_tool_redirect(config, checked, &expanded_command)?;
+    }
+    if let Some(merged) = &combined_inline_expanded {
+        apply_tool_redirect(config, checked, merged)?;
     }
     for (_, fn_body) in &function_bodies {
         if !fn_body.is_empty() {

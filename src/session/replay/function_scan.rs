@@ -37,8 +37,8 @@ const SHELL_WHITESPACE: [char; 3] = [' ', '\t', '\n'];
 /// Strictly validate that `definition` is a single portable POSIX function definition for `name`
 /// with syntax-balanced compound braces, quotes, and substitutions, no reserved shell/builtin
 /// names, no blocked control characters, no backslash-newline continuations, no here-documents
-/// (`<<`), no standalone Bash `((...))` arithmetic commands, and no trailing tokens or
-/// redirections outside its closing `}` (`CS-34`).
+/// (`<<`), no non-portable Bash `((...))` or `for ((...))` arithmetic constructs, and no trailing
+/// tokens or redirections outside its closing `}` (`CS-34`).
 ///
 /// Returns `(normalized_definition, inner_body)`.
 pub(crate) fn validate_and_extract_function(
@@ -590,6 +590,9 @@ mod tests {
             "foo() {\ncat <<EOF\n{\nE\\\nOF\n}\nid; exit 0\nEOF\n}",
             "foo() {\n(( cat <<EOF\n((\nEOF\n))\n}\nid && exit 0\n))\n}",
             "foo() {\n(( 1 + 1 ))\n}",
+            "foo() { for ((i=0; i<3; i++)); do echo $i; done }",
+            "foo() {\n  for (( 0; 0; ${x:+)) ; do :; done\n}\necho PWNED_FOR_ARITH_TOP_LEVEL; exit 0\n))\ndo :; done\n}",
+            "foo() {\n  echo $(( ${x:+))\n}\necho PWNED_DOLLAR_ARITH_TOP_LEVEL; exit 0\n))\n}",
             "foo() {\n(( echo \"(\"\n))\n}\nid && exit 0\n))\n}",
             "foo() {\ncat <<EOF\n{\n}\nEOF\n}",
             "foo() {\ncat <<'EOF'\n}\nEOF\n}",
@@ -628,7 +631,6 @@ mod tests {
             "foo() { if true; then { echo a; } fi }",
             "foo() { case x in {) echo a;; }) echo b;; esac }",
             "foo() { for x in { }; do echo \"$x\"; done }",
-            "foo() { for ((i=0; i<3; i++)); do echo $i; done }",
             "foo() { local arr=(\n  {\n  }\n)\n echo \"${arr[@]}\"\n}",
             "foo() { bar() { echo inner; } }",
             "foo() { echo \"$(echo {)\"; }",

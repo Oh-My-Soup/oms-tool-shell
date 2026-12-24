@@ -561,51 +561,56 @@ impl ShellSessionState {
         script.push('\n');
         script.push_str("__oms_capture_state() {\n");
         script.push_str("  __oms_ec=$?\n");
-        // Strip any user-defined functions shadowing wrapper builtins (including `command` itself)
-        // before capturing state so a function defined during the current command cannot hijack
-        // `__oms_capture_state` on exit.
-        script.push_str(
-            "  { builtin unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit shopt trap || true; unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit shopt trap || true; } >/dev/null 2>&1 || true\n",
-        );
+        // Keep every wrapper invocation strictly redirected away from user stdout/stderr and strip
+        // any user-defined functions shadowing wrapper builtins before capturing state so a
+        // hijacked builtin can never leak output to stdout on exit.
         script.push_str("  {\n");
+        script.push_str(
+            "    builtin unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit return shopt trap || true\n",
+        );
+        script.push_str(
+            "    unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit return shopt trap || true\n",
+        );
+        script.push_str("    {\n");
         // Split the per-invocation nonce across two printf arguments so `declare -f` never emits
         // a literal marker line inside the `FUNCS` block. Prefix every builtin with `command` so
         // persisted user functions shadowing shell builtins cannot hijack the EXIT trap.
-        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'CWD' '");
+        script.push_str("      command printf '===OMS_STATE_%s_%s%s===\\n' 'CWD' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    ");
+        script.push_str("      ");
         script.push_str(pwd_cmd);
         script.push('\n');
-        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'ENV' '");
+        script.push_str("      command printf '===OMS_STATE_%s_%s%s===\\n' 'ENV' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    command export -p\n");
-        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'ALIAS' '");
+        script.push_str("      command export -p\n");
+        script.push_str("      command printf '===OMS_STATE_%s_%s%s===\\n' 'ALIAS' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    command alias 2>/dev/null || command true\n");
-        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'FUNCS' '");
+        script.push_str("      command alias 2>/dev/null || command true\n");
+        script.push_str("      command printf '===OMS_STATE_%s_%s%s===\\n' 'FUNCS' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
         script.push_str(
-            "    (command declare -f 2>/dev/null || command typeset -f 2>/dev/null || command true)\n",
+            "      (command declare -f 2>/dev/null || command typeset -f 2>/dev/null || command true)\n",
         );
-        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'END' '");
+        script.push_str("      command printf '===OMS_STATE_%s_%s%s===\\n' 'END' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("  } > \"$__oms_state_file\" 2>/dev/null || command true\n");
-        script.push_str("  command exit \"$__oms_ec\"\n");
+        script.push_str("    } > \"$__oms_state_file\" || true\n");
+        script.push_str("    return \"$__oms_ec\"\n");
+        script.push_str("  } >/dev/null 2>&1\n");
         script.push_str("}\n");
         // Backslash-escape the trap target so a user-defined alias named `__oms_capture_state`
         // cannot hijack the EXIT trap when `shopt -s expand_aliases` is active.

@@ -444,12 +444,9 @@ impl BraceScanner<'_> {
             }
             '(' => {
                 if cmd_pos == CmdPos::AfterFor && self.peek(1) == Some('(') {
-                    self.idx = self.idx.saturating_add(2);
-                    self.scan_arithmetic(true)?;
-                    if let Some(frame) = stack.last_mut() {
-                        frame.set_cmd_pos(CmdPos::InForWordList);
-                    }
-                    return Ok(OperatorOutcome::WordBoundary);
+                    return Err(
+                        "contains non-portable Bash `for ((...))` arithmetic loop in persisted function",
+                    );
                 }
                 if cmd_pos.can_start_command() {
                     if self.peek(1) == Some('(') {

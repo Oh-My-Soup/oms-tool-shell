@@ -23,6 +23,9 @@ pub(super) struct ParameterFrame {
     /// Whether collapsing `${…}` to `${}` in `Scanner.stage` is required so tokenization does not
     /// split on inner quotes, blanks, parentheses, or redirection operators.
     needs_collapse: bool,
+    /// Whether an unquoted `))` inside `${…}` has already closed an enclosing `((` / `for ((` /
+    /// `$((` arithmetic context and pushed the trailing shell text as a nested command payload.
+    saw_dparen_break: bool,
 }
 
 impl ParameterFrame {
@@ -195,16 +198,42 @@ impl Scanner<'_> {
                 self.open_substitution();
             }
             '(' | ')' => {
-                // Inside `(( … ))` / `for (( … ))`, bash's `parse_dparen` counts unquoted parens
-                // inside `${…}` (including nested subscripts/substrings), so `${x:+(}` shifts
-                // which `)` closes the outer `((`. Flag ambiguity and keep `unclear_parens` depth
-                // synchronized so subsequent expansions still run under `UnclearParens`.
+                // Inside `(( … ))`, `for (( … ))`, or `$(( … ))`, bash's `parse_dparen` counts
+                // unquoted parens inside `${…}` (including nested subscripts/substrings) and
+                // closes the enclosing arithmetic at unquoted `))` even before `}`. Flag ambiguity,
+                // keep depth synchronized, and expose text following `))` as a command payload so
+                // every downstream policy guard inspects it fail-closed.
+                let followed_by_paren = ch == ')' && self.peek_after_continuations(1) == Some(')');
+                let mut closed_dparen = false;
                 if let Some(paren) = self.unclear_parens_for_parameter() {
                     if ch == '(' {
                         paren.depth = paren.depth.saturating_add(1);
+                    } else if paren.depth > 0 {
+                        paren.depth = paren.depth.saturating_sub(1);
+                    } else if followed_by_paren {
+                        closed_dparen = true;
                     }
                     paren.saw_param_paren = true;
                     self.scan.has_unclear_end = true;
+                } else if let Some(arith_depth) = self.enclosing_arithmetic_depth_for_parameter() {
+                    if ch == '(' {
+                        *arith_depth = arith_depth.saturating_add(1);
+                    } else if *arith_depth > 0 {
+                        *arith_depth = arith_depth.saturating_sub(1);
+                    } else if followed_by_paren {
+                        closed_dparen = true;
+                    }
+                    self.scan.has_unclear_end = true;
+                }
+                if closed_dparen && !frame.saw_dparen_break {
+                    self.mark_dparen_break();
+                    let after_dparen = self
+                        .pos
+                        .saturating_add(self.skip_continuations_from(1))
+                        .saturating_add(1);
+                    if after_dparen < self.chars.len() {
+                        self.push_slice(after_dparen, self.chars.len());
+                    }
                 }
                 self.note_separator_in_parameter();
                 self.take(1);
@@ -309,6 +338,7 @@ impl Scanner<'_> {
             subscript_start: None,
             arithmetic_start: is_substring.then_some(self.pos),
             needs_collapse: false,
+            saw_dparen_break: false,
         }));
     }
 
@@ -404,6 +434,12 @@ impl Scanner<'_> {
         }
     }
 
+    fn mark_dparen_break(&mut self) {
+        if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
+            frame.saw_dparen_break = true;
+        }
+    }
+
     /// Return the active `unclear_parens` entry if the current chain of `Parameter` frames sits
     /// directly inside it (with no intervening quote, arithmetic, or command substitution frame).
     fn unclear_parens_for_parameter(&mut self) -> Option<&mut UnclearParen> {
@@ -415,6 +451,19 @@ impl Scanner<'_> {
         self.unclear_parens
             .last_mut()
             .filter(|paren| paren.frames == base_frames)
+    }
+
+    /// Return the paren depth of the enclosing `ScanFrame::Arithmetic` (`$((…))`) when the
+    /// current chain of `Parameter` frames sits directly inside it.
+    fn enclosing_arithmetic_depth_for_parameter(&mut self) -> Option<&mut usize> {
+        let base_idx = self
+            .stack
+            .iter()
+            .rposition(|frame| !matches!(frame, ScanFrame::Parameter(_)))?;
+        match self.stack.get_mut(base_idx) {
+            Some(ScanFrame::Arithmetic { paren_depth, .. }) => Some(paren_depth),
+            _ => None,
+        }
     }
 }
 

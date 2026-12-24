@@ -333,6 +333,8 @@ fn collect_non_piped_candidates(
                     (stage_idx == 0 && part_idx == 0).then_some(trimmed),
                     redirects_stdout,
                     bypass_commands,
+                    depth,
+                    acc,
                     candidates,
                 );
             }
@@ -347,6 +349,8 @@ fn collect_non_piped_candidates(
                         None,
                         redirects_stdout,
                         bypass_commands,
+                        depth,
+                        acc,
                         candidates,
                     );
                 }
@@ -374,6 +378,8 @@ fn push_candidate_from_tokens(
     raw_trimmed: Option<&str>,
     redirects_stdout: bool,
     bypass_commands: &BTreeSet<String>,
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
     candidates: &mut Vec<RedirectCandidate>,
 ) {
     let words: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
@@ -427,6 +433,29 @@ fn push_candidate_from_tokens(
     if let Some(first_cmd) = words.get(idx) {
         if bypass_commands.contains(first_cmd.as_str()) {
             return;
+        }
+        if HostSystem::CURRENT.program_name(first_cmd).as_ref() == "alias" {
+            let mut after_double_dash = false;
+            for arg in words.get(idx.saturating_add(1)..).unwrap_or_default() {
+                if !after_double_dash && arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && arg.starts_with('-') {
+                    continue;
+                }
+                if let Some((_, body)) = arg.split_once('=') {
+                    if !body.trim().is_empty() {
+                        collect_non_piped_candidates(
+                            body,
+                            bypass_commands,
+                            depth.saturating_add(1),
+                            acc,
+                            candidates,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -619,6 +648,15 @@ mod tests {
             "case x in a|b) cat Cargo.toml;; esac",
             "function foo { cat Cargo.toml; }",
             "{fd}>/dev/null cat Cargo.toml",
+            r#"{a["0"]}>/dev/null cat Cargo.toml"#,
+            "{a['0']}>/dev/null cat Cargo.toml",
+            "{a[$x]}>/dev/null cat Cargo.toml",
+            "{a[$(echo 0)]}>/dev/null cat Cargo.toml",
+            "{a[${x:-0}]}>/dev/null cat Cargo.toml",
+            "alias r='cat Cargo.toml'",
+            "for (( 0; 0; ${x:+)) ; do :; done\ncat Cargo.toml\n} ))",
+            "(( ${x:+))\ncat Cargo.toml\n} ))",
+            "echo $(( ${x:+))\ncat Cargo.toml\n} ))",
             "2>/dev/null cat Cargo.toml",
             "</dev/null cat Cargo.toml",
             "command cat Cargo.toml",

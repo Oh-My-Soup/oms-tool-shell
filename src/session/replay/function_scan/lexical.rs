@@ -57,12 +57,12 @@ impl BraceScanner<'_> {
                     Some('{') => {
                         has_quoting = true;
                         self.idx = self.idx.saturating_add(2);
-                        self.scan_parameter(false)?;
+                        self.scan_parameter(false, false)?;
                     }
                     Some('(') if self.peek(2) == Some('(') => {
                         has_quoting = true;
                         self.idx = self.idx.saturating_add(3);
-                        self.scan_arithmetic(false)?;
+                        self.scan_arithmetic()?;
                     }
                     Some('(') => {
                         has_quoting = true;
@@ -168,13 +168,13 @@ impl BraceScanner<'_> {
                     }
                     Some('{') => {
                         self.idx = self.idx.saturating_add(2);
-                        if let Err(err) = self.scan_parameter(true) {
+                        if let Err(err) = self.scan_parameter(true, false) {
                             break Err(err);
                         }
                     }
                     Some('(') if self.peek(2) == Some('(') => {
                         self.idx = self.idx.saturating_add(3);
-                        if let Err(err) = self.scan_arithmetic(false) {
+                        if let Err(err) = self.scan_arithmetic() {
                             break Err(err);
                         }
                     }
@@ -214,7 +214,11 @@ impl BraceScanner<'_> {
         Err("has an unclosed backtick substitution")
     }
 
-    fn scan_parameter(&mut self, in_double_quote: bool) -> Result<(), &'static str> {
+    fn scan_parameter(
+        &mut self,
+        in_double_quote: bool,
+        in_arithmetic: bool,
+    ) -> Result<(), &'static str> {
         if self.depth >= MAX_FUNCTION_SCAN_DEPTH {
             return Err("exceeded maximum parameter expansion nesting depth");
         }
@@ -249,6 +253,11 @@ impl BraceScanner<'_> {
                 '}' => {
                     self.idx = self.idx.saturating_add(1);
                     break Ok(());
+                }
+                '(' | ')' if in_arithmetic => {
+                    break Err(
+                        "contains unquoted parenthesis inside `${...}` within arithmetic `$((...))`",
+                    );
                 }
                 '\'' => {
                     if in_double_quote {
@@ -290,13 +299,13 @@ impl BraceScanner<'_> {
                     }
                     Some('{') => {
                         self.idx = self.idx.saturating_add(2);
-                        if let Err(err) = self.scan_parameter(in_double_quote) {
+                        if let Err(err) = self.scan_parameter(in_double_quote, in_arithmetic) {
                             break Err(err);
                         }
                     }
                     Some('(') if self.peek(2) == Some('(') => {
                         self.idx = self.idx.saturating_add(3);
-                        if let Err(err) = self.scan_arithmetic(false) {
+                        if let Err(err) = self.scan_arithmetic() {
                             break Err(err);
                         }
                     }
@@ -318,7 +327,7 @@ impl BraceScanner<'_> {
         res
     }
 
-    pub(super) fn scan_arithmetic(&mut self, allow_semicolon: bool) -> Result<(), &'static str> {
+    fn scan_arithmetic(&mut self) -> Result<(), &'static str> {
         if self.depth >= MAX_FUNCTION_SCAN_DEPTH {
             return Err("exceeded maximum arithmetic nesting depth");
         }
@@ -347,7 +356,7 @@ impl BraceScanner<'_> {
                 '#' if word_start => {
                     break Err("contains cross-shell ambiguous `#` inside `((...))`");
                 }
-                ';' if !allow_semicolon => {
+                ';' => {
                     break Err("contains ambiguous `;` inside `((...))`");
                 }
                 '"' => {
@@ -371,14 +380,14 @@ impl BraceScanner<'_> {
                     }
                     Some('{') => {
                         self.idx = self.idx.saturating_add(2);
-                        if let Err(err) = self.scan_parameter(true) {
+                        if let Err(err) = self.scan_parameter(true, true) {
                             break Err(err);
                         }
                         word_start = false;
                     }
                     Some('(') if self.peek(2) == Some('(') => {
                         self.idx = self.idx.saturating_add(3);
-                        if let Err(err) = self.scan_arithmetic(false) {
+                        if let Err(err) = self.scan_arithmetic() {
                             break Err(err);
                         }
                         word_start = false;

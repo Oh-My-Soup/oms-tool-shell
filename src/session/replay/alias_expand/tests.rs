@@ -947,3 +947,44 @@ fn handles_named_fd_redirections_and_fails_closed_on_zero_continuation_grammar_d
         );
     }
 }
+
+#[test]
+fn fails_closed_on_quoted_named_fd_alias_array_and_dparen_param_bypasses() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+    assert_eq!(
+        expand_session_aliases("alias a=( foo bar ); gp --force origin main", &aliases)
+            .expect("alias array literal expands following alias"),
+        "alias a=( foo bar ); git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases(
+            "for (( i=0; i<${#a[@]}; i++ )); do gp --force origin main; done",
+            &aliases
+        )
+        .expect("for arithmetic with plain param expands alias"),
+        "for (( i=0; i<${#a[@]}; i++ )); do git push --force origin main; done"
+    );
+
+    for fail_closed in [
+        "{a[$x]}>/dev/null gp --force origin main",
+        r#"{a["0"]}>/dev/null gp --force origin main"#,
+        "{a['0']}>/dev/null gp --force origin main",
+        "{a[$'0']}>/dev/null gp --force origin main",
+        "{a[$(echo 0)]}>/dev/null gp --force origin main",
+        "{a[${x:-0}]}>/dev/null gp --force origin main",
+        r#"{a["a b"]}>/dev/null gp --force origin main"#,
+        r#"{a["0"]}</dev/null gp --force origin main"#,
+        "alias a=( [1<<1]=2 )\ngp --force origin main\n1]=2",
+        "for (( 0; 0; ${x:+)) ; do :; done\ngp --force origin main\n} ))",
+        "(( ${x:+))\ngp --force origin main\n} ))",
+        "echo $(( ${x:+))\ngp --force origin main\n} ))",
+        "for (( 0; 0; (1 + ${x:+))) ; do :; done\ngp --force origin main\n} ))",
+    ] {
+        let err = expand_session_aliases(fail_closed, &aliases)
+            .expect_err("named-fd / alias-array / dparen-param bypass must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "payload={fail_closed:?}, err={err}"
+        );
+    }
+}

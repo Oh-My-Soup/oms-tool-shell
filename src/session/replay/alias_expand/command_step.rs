@@ -107,6 +107,18 @@ impl AliasExpander<'_, '_> {
             }
         }
 
+        // Fail closed on quoted or dynamically expanded Bash `{name[...]}>` / `{name[...]}<`
+        // named-fd redirection prefixes at command-head position so they can never hide aliases.
+        if cmd.head_pos == CmdHeadPos::Head
+            && cmd.word_pos == WordPos::Start
+            && !self.in_case_header_or_pattern()
+            && cmd.fn_header == FnHeaderState::None
+            && cmd.redir_state == RedirState::None
+            && !cmd.in_assignment_rhs
+        {
+            self.reject_quoted_or_expanded_named_fd_prefix()?;
+        }
+
         // Read an unquoted bare word segment (handling `\<newline>` continuations across frames).
         let (word, raw_word) = self.read_unquoted_word_segment();
         if word.is_empty() {
@@ -896,7 +908,7 @@ impl AliasExpander<'_, '_> {
 fn is_declaration_builtin(word: &str) -> bool {
     matches!(
         word,
-        "declare" | "local" | "typeset" | "readonly" | "export"
+        "declare" | "local" | "typeset" | "readonly" | "export" | "alias"
     )
 }
 

@@ -697,3 +697,121 @@ async fn policy_guards_close_line_continued_heredoc_operators_without_active_ali
         );
     }
 }
+
+#[tokio::test]
+async fn policy_guards_block_quoted_named_fd_and_dparen_param_breakouts_without_aliases() {
+    let git_guard = GitGuardPolicy::destructive();
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let redirect_policy = ToolRedirectPolicy::blocking(["read_file"]);
+
+    let git_payloads = [
+        r#"{a["0"]}>/dev/null git push --force origin main"#,
+        "{a['0']}>/dev/null git push --force origin main",
+        "{a[$'0']}>/dev/null git push --force origin main",
+        "{a[$x]}>/dev/null git push --force origin main",
+        "{a[$(echo 0)]}>/dev/null git push --force origin main",
+        "{a[${x:-0}]}>/dev/null git push --force origin main",
+        r#"{a["a b"]}>/dev/null git push --force origin main"#,
+        "alias a=( [1<<1]=2 )\ngit push --force origin main\n1]=2",
+        "for (( 0; 0; ${x:+)) ; do :; done\ngit push --force origin main\n} ))",
+        "(( ${x:+))\ngit push --force origin main\n} ))",
+        "echo $(( ${x:+))\ngit push --force origin main\n} ))",
+        "for (( 0; 0; (1 + ${x:+))) ; do :; done\ngit push --force origin main\n} ))",
+    ];
+    for cmd in git_payloads {
+        assert!(
+            matches!(git_guard.evaluate(cmd), GitGuardDecision::Blocked(_)),
+            "GitGuardPolicy must block named-fd/dparen payload without aliases: {cmd:?}"
+        );
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy::Deny must block named-fd/dparen payload without aliases: {cmd:?}"
+        );
+    }
+
+    let read_payloads = [
+        r#"{a["0"]}>/dev/null cat Cargo.toml"#,
+        "{a['0']}>/dev/null cat Cargo.toml",
+        "{a[$'0']}>/dev/null cat Cargo.toml",
+        "{a[$x]}>/dev/null cat Cargo.toml",
+        "{a[$(echo 0)]}>/dev/null cat Cargo.toml",
+        "{a[${x:-0}]}>/dev/null cat Cargo.toml",
+        "alias a=( [1<<1]=2 )\ncat Cargo.toml\n1]=2",
+        "for (( 0; 0; ${x:+)) ; do :; done\ncat Cargo.toml\n} ))",
+        "(( ${x:+))\ncat Cargo.toml\n} ))",
+        "echo $(( ${x:+))\ncat Cargo.toml\n} ))",
+    ];
+    for cmd in read_payloads {
+        assert!(
+            matches!(
+                redirect_policy.evaluate(cmd, false),
+                ToolRedirectDecision::Block(ref found) if found.suggested_tool == "read_file"
+            ),
+            "ToolRedirectPolicy::Block must block named-fd/dparen payload without aliases: {cmd:?}"
+        );
+    }
+
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    std::fs::write(workspace.path().join("Cargo.toml"), "secret-manifest-f23\n")
+        .expect("write Cargo.toml");
+
+    let git_tool = ShellTool::new(
+        shell_config(workspace.path()).with_git_guard(GitGuardPolicy::destructive()),
+    );
+    let deny_tool = ShellTool::new(shell_config(workspace.path()).with_pattern_policy(deny_policy));
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+
+    for (idx, cmd) in git_payloads.iter().enumerate() {
+        let call_id = 800 + u64::try_from(idx).expect("small idx");
+        assert!(
+            matches!(
+                git_tool
+                    .execute(
+                        make_invocation(call_id, json!({ "command": cmd })),
+                        make_ctx(call_id),
+                    )
+                    .await,
+                Err(SdkError::CapabilityDenied(_))
+            ),
+            "live GitGuardPolicy must block without aliases: {cmd:?}"
+        );
+        assert!(
+            matches!(
+                deny_tool
+                    .execute(
+                        make_invocation(call_id + 50, json!({ "command": cmd })),
+                        make_ctx(call_id + 50),
+                    )
+                    .await,
+                Err(SdkError::CapabilityDenied(_))
+            ),
+            "live BashPatternPolicy::Deny must block without aliases: {cmd:?}"
+        );
+    }
+
+    for (idx, cmd) in read_payloads.iter().enumerate() {
+        let call_id = 900 + u64::try_from(idx).expect("small idx");
+        let err = redirect_tool
+            .execute(
+                make_invocation(call_id, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("live ToolRedirectPolicy::Block must block without aliases");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+            "cmd={cmd:?}, err={err}"
+        );
+    }
+}
