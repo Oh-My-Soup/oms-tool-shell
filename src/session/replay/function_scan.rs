@@ -1,9 +1,11 @@
-//! Syntax-aware POSIX/Bash function-definition scanner and validator.
+//! Syntax-aware POSIX function-definition scanner and validator.
 //!
 //! Strictly distinguishes reserved-word compound-group braces (`{` / `}`) from plain command
 //! arguments (`echo {`, `echo }`), here-document bodies, quotes, parameter expansions,
-//! substitutions, `[[ ... ]]`, `case` patterns, `for` word lists, and array literals so
-//! top-level shell code can never be smuggled outside a persisted function's closing `}`.
+//! substitutions, `case` patterns, `for` word lists, and array literals while failing closed on
+//! non-portable Bash-only compound keywords (`time`, `coproc`, `[[`, `function`, `select`) so
+//! top-level shell code can never be smuggled outside a persisted function's closing `}` on
+//! either POSIX `/bin/sh` (`dash`) or `bash`.
 
 mod compounds;
 mod lexical;
@@ -12,7 +14,10 @@ use std::collections::BTreeMap;
 
 use oms_sdk::SdkError;
 
-use crate::{policy::detect_blocked_control_chars, session::is_safe_posix_ident};
+use crate::{
+    policy::detect_blocked_control_chars,
+    session::{is_reserved_oms_name, is_safe_posix_ident},
+};
 
 /// Maximum nesting depth for compound constructs, quotes, and substitutions (`CS-37`).
 const MAX_FUNCTION_SCAN_DEPTH: usize = 64;
@@ -32,7 +37,7 @@ pub(crate) fn validate_and_extract_function(
     name: &str,
     definition: &str,
 ) -> Result<(String, String), SdkError> {
-    if !is_safe_posix_ident(name) || name.starts_with("__oms_") {
+    if !is_safe_posix_ident(name) || is_reserved_oms_name(name) {
         return Err(SdkError::InvalidArgument(format!(
             "invalid shell function name `{name}`"
         )));
@@ -127,8 +132,8 @@ pub(crate) fn parse_declare_f_functions(lines: &[&str]) -> BTreeMap<String, Stri
     funcs
 }
 
-/// Extract top-level validated `name() { ... }` / `function name { ... }` definitions from a
-/// POSIX command script (fallback for shells such as `dash` lacking `declare -f`).
+/// Extract top-level validated POSIX `name() { ... }` definitions from a POSIX command script
+/// (fallback for shells such as `dash` lacking `declare -f`).
 pub(crate) fn extract_posix_functions(script: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let chars: Vec<(usize, char)> = script.char_indices().collect();
@@ -143,43 +148,24 @@ struct ParsedFunctionHeader<'a> {
 }
 
 fn parse_function_header(input: &str) -> Result<ParsedFunctionHeader<'_>, &'static str> {
-    let (has_function_kw, after_kw, kw_offset) = if let Some(rest) = input.strip_prefix("function")
-    {
-        if rest.starts_with([' ', '\t']) {
-            let trimmed = rest.trim_start_matches([' ', '\t']);
-            let off = input.len().saturating_sub(trimmed.len());
-            (true, trimmed, off)
-        } else {
-            (false, input, 0)
-        }
-    } else {
-        (false, input, 0)
-    };
-
-    let name_len = after_kw
+    let name_len = input
         .bytes()
         .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         .count();
-    let name = after_kw.get(..name_len).unwrap_or("");
+    let name = input.get(..name_len).unwrap_or("");
     if !is_safe_posix_ident(name) {
         return Err("definition must begin with a valid POSIX function identifier");
     }
-    let after_name = after_kw.get(name_len..).unwrap_or("");
+    let after_name = input.get(name_len..).unwrap_or("");
     let after_name_ws = after_name.trim_start_matches([' ', '\t']);
-    let after_parens = if let Some(rest) = after_name_ws.strip_prefix("()") {
-        rest
-    } else if has_function_kw {
-        after_name_ws
-    } else {
-        return Err("definition must start with `name() { ... }`");
+    let Some(after_parens) = after_name_ws.strip_prefix("()") else {
+        return Err("definition must start with portable POSIX `name() { ... }`");
     };
     let after_header = after_parens.trim_start();
     if !after_header.starts_with('{') {
         return Err("body must be enclosed in `{ ... }`");
     }
-    let brace_offset = kw_offset
-        .saturating_add(after_kw.len())
-        .saturating_sub(after_header.len());
+    let brace_offset = input.len().saturating_sub(after_header.len());
     Ok(ParsedFunctionHeader { name, brace_offset })
 }
 
@@ -197,12 +183,8 @@ pub(super) fn find_brace_group_close(input: &str) -> Result<usize, &'static str>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmdPos {
     CommandStart { allow_close_brace: bool },
-    AfterTime,
-    AfterCoproc,
-    AfterCoprocName,
-    AfterFunctionKw,
     AfterFunctionHeader,
-    AfterForOrSelect,
+    AfterFor,
     AfterForName,
     InForWordList,
     AfterCompoundClose,
@@ -211,14 +193,7 @@ enum CmdPos {
 
 impl CmdPos {
     const fn can_start_command(self) -> bool {
-        matches!(
-            self,
-            Self::CommandStart { .. }
-                | Self::AfterTime
-                | Self::AfterCoproc
-                | Self::AfterCoprocName
-                | Self::AfterFunctionHeader
-        )
+        matches!(self, Self::CommandStart { .. } | Self::AfterFunctionHeader)
     }
 
     const fn can_close_compound(self) -> bool {
@@ -517,16 +492,7 @@ impl<'a> TopLevelExtractor<'a> {
             at_cmd_head = !word.has_quoting
                 && matches!(
                     word.text.as_str(),
-                    "!" | "if"
-                        | "then"
-                        | "elif"
-                        | "else"
-                        | "do"
-                        | "while"
-                        | "until"
-                        | "time"
-                        | "coproc"
-                        | "{"
+                    "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "{"
                 );
         }
     }
@@ -567,10 +533,24 @@ mod tests {
             "foo() {\ncat <<EOF\n{\\\nEOF\n}\nid\nEOF\n}",
             "foo() {\r\ncat <<EOF\r\n{\r\nEOF\r\n}\r\nid; echo }",
             "foo() { echo $\\\n(echo {); }\nid; echo }",
+            "foo() { time -p -p {\n}\nid; exit 0\n}",
+            "foo() { time -- {\n}\nid; exit 0\n}",
+            "foo() { time -p { echo hi; } }",
+            "foo() { ! time -p {\n}\nid\n}",
+            "foo() { [[ a\n}\nid\necho ]]\n}",
+            "foo() { [[ { == } ]]; }",
+            "foo() { coproc a {\n}\nid\n}",
+            "foo() { coproc MYPROC { echo hi; } }",
+            "foo() { function a {\n}\nid\n}",
+            "function foo {\nid\n}",
+            "function foo { echo \"hi $1\"; }",
+            "foo() { select x in a; do echo $x; done }",
+            "foo() { bar() [[ a\n}\nid\necho ]]\n}",
+            "foo() { echo $(time -p {\n}\nid\n); }",
         ] {
             assert!(
                 validate_and_extract_function("foo", malicious).is_err(),
-                "must reject top-level injection: {malicious:?}"
+                "must reject top-level injection or non-portable Bash compound: {malicious:?}"
             );
         }
     }
@@ -591,13 +571,10 @@ mod tests {
             "foo() { case x in {) echo a;; }) echo b;; esac }",
             "foo() { for x in { }; do echo \"$x\"; done }",
             "foo() { for ((i=0; i<3; i++)); do echo $i; done }",
-            "foo() { [[ { == } ]]; }",
             "foo() { local arr=(\n  {\n  }\n)\n echo \"${arr[@]}\"\n}",
             "foo() { bar() { echo inner; } }",
-            "foo() { coproc MYPROC { echo hi; } }",
-            "foo() { time -p { echo hi; } }",
             "foo() { echo \"$(echo {)\"; }",
-            "function foo { echo \"hi $1\"; }",
+            "foo() { echo time coproc function select; }",
         ] {
             assert!(
                 validate_and_extract_function("foo", valid).is_ok(),

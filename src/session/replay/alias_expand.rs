@@ -7,6 +7,9 @@
 //! parameter expansions, arithmetic expansions, process substitutions, and unquoted here-documents.
 
 mod command_step;
+mod heredoc;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -24,14 +27,17 @@ const MAX_ALIAS_SCAN_DEPTH: usize = 64;
 /// Maximum expanded command length during alias policy re-evaluation (`CS-37`).
 const MAX_EXPANDED_COMMAND_BYTES: usize = 128 * 1024;
 
+/// Maximum scanner loop iterations permitted across a single alias-expansion pass (`CS-37`).
+const MAX_ALIAS_EXPANSION_STEPS: usize = MAX_EXPANDED_COMMAND_BYTES * 4;
+
 /// Expand persisted POSIX shell aliases at command-head positions in `command` (including inside
 /// double-quoted command substitutions and backticks) so pre-spawn security and policy guards
 /// evaluate the effective command that the shell will execute.
 ///
 /// Fails closed with [`SdkError::CapabilityDenied`] if an alias chain exceeds
 /// [`MAX_ALIAS_EXPANSION_DEPTH`], total expansions exceed [`MAX_TOTAL_ALIAS_EXPANSIONS`],
-/// nesting exceeds [`MAX_ALIAS_SCAN_DEPTH`], or the expanded command exceeds
-/// [`MAX_EXPANDED_COMMAND_BYTES`].
+/// nesting exceeds [`MAX_ALIAS_SCAN_DEPTH`], step budget exceeds [`MAX_ALIAS_EXPANSION_STEPS`],
+/// or the expanded command exceeds [`MAX_EXPANDED_COMMAND_BYTES`].
 pub(crate) fn expand_session_aliases(
     command: &str,
     aliases: &BTreeMap<String, String>,
@@ -40,7 +46,15 @@ pub(crate) fn expand_session_aliases(
         return Ok(command.to_owned());
     }
     let mut total_expansions = 0usize;
-    let mut expander = AliasExpander::new(command, aliases, &[], &mut total_expansions, 0);
+    let mut total_steps = 0usize;
+    let mut expander = AliasExpander::new(
+        command,
+        aliases,
+        &[],
+        &mut total_expansions,
+        &mut total_steps,
+        0,
+    );
     expander.run()
 }
 
@@ -59,44 +73,101 @@ enum RedirState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseState {
+    ExpectWord { started: bool },
+    ExpectIn,
+    Pattern,
+    Body,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnHeaderState {
+    None,
+    AfterKeyword,
+    ExpectBody { allow_empty_parens: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoprocState {
+    None,
+    AfterKeyword,
+    AfterName,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForHeaderState {
+    None,
+    ExpectVar,
+    AfterVar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmdHeadPos {
+    Head,
+    AfterCompoundClose,
+    MidCommand,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CommandState {
+    head_pos: CmdHeadPos,
+    redir_state: RedirState,
+    in_assignment_rhs: bool,
+    after_time: bool,
+    fn_header: FnHeaderState,
+    coproc_state: CoprocState,
+    for_header: ForHeaderState,
+    is_cmd_sub: bool,
+    paren_depth: usize,
+}
+
+impl CommandState {
+    const fn new(is_cmd_sub: bool) -> Self {
+        Self {
+            head_pos: CmdHeadPos::Head,
+            redir_state: RedirState::None,
+            in_assignment_rhs: false,
+            after_time: false,
+            fn_header: FnHeaderState::None,
+            coproc_state: CoprocState::None,
+            for_header: ForHeaderState::None,
+            is_cmd_sub,
+            paren_depth: 0,
+        }
+    }
+
+    fn reset_for_boundary(&mut self, head_pos: CmdHeadPos) {
+        self.head_pos = head_pos;
+        self.redir_state = RedirState::None;
+        self.in_assignment_rhs = false;
+        self.after_time = false;
+        self.fn_header = FnHeaderState::None;
+        self.coproc_state = CoprocState::None;
+        self.for_header = ForHeaderState::None;
+    }
+
+    fn set_head(&mut self, head_pos: CmdHeadPos) {
+        self.head_pos = head_pos;
+        self.after_time = false;
+        self.fn_header = FnHeaderState::None;
+        self.coproc_state = CoprocState::None;
+        self.for_header = ForHeaderState::None;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExpandCtx {
-    Command {
-        at_cmd_head: bool,
-        redir_state: RedirState,
-        in_assignment_rhs: bool,
-        after_time: bool,
-        after_function_kw: bool,
-        after_function_name: bool,
-        is_cmd_sub: bool,
-        paren_depth: usize,
-        in_case_pattern: bool,
-        case_depth: usize,
-    },
+    Command(CommandState),
     SingleQuote,
     AnsiSingleQuote,
     DoubleQuote,
-    Parameter {
-        in_double_quote: bool,
-    },
-    Arithmetic {
-        paren_depth: usize,
-    },
+    Parameter { in_double_quote: bool },
+    Arithmetic { paren_depth: usize },
 }
 
 impl ExpandCtx {
     const fn command(is_cmd_sub: bool) -> Self {
-        Self::Command {
-            at_cmd_head: true,
-            redir_state: RedirState::None,
-            in_assignment_rhs: false,
-            after_time: false,
-            after_function_kw: false,
-            after_function_name: false,
-            is_cmd_sub,
-            paren_depth: 0,
-            in_case_pattern: false,
-            case_depth: 0,
-        }
+        Self::Command(CommandState::new(is_cmd_sub))
     }
 }
 
@@ -111,9 +182,12 @@ struct AliasExpander<'a, 'b> {
     aliases: &'a BTreeMap<String, String>,
     outer_active_aliases: &'b [&'a str],
     total_expansions: &'b mut usize,
+    total_steps: &'b mut usize,
+    chars_consumed: usize,
     backtick_depth: usize,
     input_stack: Vec<InputFrame<'a>>,
     ctx_stack: Vec<ExpandCtx>,
+    case_stack: Vec<(usize, CaseState)>,
     pending_heredocs: Vec<PendingHeredoc>,
     out: String,
 }
@@ -124,12 +198,15 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         aliases: &'a BTreeMap<String, String>,
         outer_active_aliases: &'b [&'a str],
         total_expansions: &'b mut usize,
+        total_steps: &'b mut usize,
         backtick_depth: usize,
     ) -> Self {
         Self {
             aliases,
             outer_active_aliases,
             total_expansions,
+            total_steps,
+            chars_consumed: 0,
             backtick_depth,
             input_stack: vec![InputFrame {
                 alias_name: None,
@@ -138,6 +215,7 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 ends_with_blank: false,
             }],
             ctx_stack: vec![ExpandCtx::command(false)],
+            case_stack: Vec::new(),
             pending_heredocs: Vec::new(),
             out: String::with_capacity(input.len()),
         }
@@ -163,7 +241,7 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             let Some(&ctx) = self.ctx_stack.last() else {
                 break;
             };
-            self.step_ctx(ctx, ch)?;
+            self.step_ctx_checked(ctx, ch)?;
         }
         if self.out.len() > MAX_EXPANDED_COMMAND_BYTES {
             return Err(SdkError::CapabilityDenied(
@@ -171,6 +249,23 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             ));
         }
         Ok(std::mem::take(&mut self.out))
+    }
+
+    fn step_ctx_checked(&mut self, ctx: ExpandCtx, ch: char) -> Result<(), SdkError> {
+        *self.total_steps = self.total_steps.saturating_add(1);
+        if *self.total_steps > MAX_ALIAS_EXPANSION_STEPS {
+            return Err(SdkError::CapabilityDenied(
+                "persisted shell alias expansion exceeded maximum step budget".to_owned(),
+            ));
+        }
+        let consumed_before = self.chars_consumed;
+        self.step_ctx(ctx, ch)?;
+        if self.chars_consumed == consumed_before {
+            return Err(SdkError::CapabilityDenied(
+                "persisted shell alias expansion failed to make forward progress".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn step_ctx(&mut self, ctx: ExpandCtx, ch: char) -> Result<(), SdkError> {
@@ -182,9 +277,34 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.step_parameter(ch, in_double_quote)?;
             }
             ExpandCtx::Arithmetic { paren_depth } => self.step_arithmetic(ch, paren_depth)?,
-            ExpandCtx::Command { .. } => self.step_command(ch)?,
+            ExpandCtx::Command(_) => self.step_command(ch)?,
         }
         Ok(())
+    }
+
+    fn current_case_state(&self) -> Option<CaseState> {
+        let depth = self.ctx_stack.len();
+        self.case_stack
+            .last()
+            .and_then(|&(entry_depth, state)| (entry_depth == depth).then_some(state))
+    }
+
+    fn current_case_state_mut(&mut self) -> Option<&mut CaseState> {
+        let depth = self.ctx_stack.len();
+        self.case_stack
+            .last_mut()
+            .and_then(|(entry_depth, state)| (*entry_depth == depth).then_some(state))
+    }
+
+    fn in_case_pattern(&self) -> bool {
+        matches!(self.current_case_state(), Some(CaseState::Pattern))
+    }
+
+    fn in_case_header_or_pattern(&self) -> bool {
+        matches!(
+            self.current_case_state(),
+            Some(CaseState::ExpectWord { .. } | CaseState::ExpectIn | CaseState::Pattern)
+        )
     }
 
     fn pop_finished_frames(&mut self) {
@@ -193,9 +313,11 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 break;
             }
             let finished = self.input_stack.pop();
-            if finished.is_some_and(|item| item.ends_with_blank) {
-                if let Some(ExpandCtx::Command { at_cmd_head, .. }) = self.ctx_stack.last_mut() {
-                    *at_cmd_head = true;
+            if finished.is_some_and(|item| item.ends_with_blank)
+                && !self.in_case_header_or_pattern()
+            {
+                if let Some(ExpandCtx::Command(cmd)) = self.ctx_stack.last_mut() {
+                    cmd.head_pos = CmdHeadPos::Head;
                 }
             }
         }
@@ -226,6 +348,7 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         let frame = self.input_stack.last_mut()?;
         let ch = frame.chars.get(frame.pos).copied()?;
         frame.pos = frame.pos.saturating_add(1);
+        self.chars_consumed = self.chars_consumed.saturating_add(1);
         Some(ch)
     }
 
@@ -558,6 +681,7 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.aliases,
                 &active,
                 self.total_expansions,
+                self.total_steps,
                 self.backtick_depth.saturating_add(1),
             );
             nested.run()?
@@ -586,167 +710,4 @@ fn escape_for_backticks(content: &str, in_double_quote: bool) -> String {
         escaped.push(ch);
     }
     escaped
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_aliases(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|&(name, body)| (name.to_owned(), body.to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn expands_repeated_alias_occurrences_and_terminates_self_recursion_per_site() {
-        let aliases = make_aliases(&[("gp", "git push"), ("r", "rm"), ("ls", "ls --color=auto")]);
-        assert_eq!(
-            expand_session_aliases("gp --version && gp --force origin main", &aliases)
-                .expect("expand repeated gp"),
-            "git push --version && git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("r --version && r -rf /", &aliases).expect("expand repeated r"),
-            "rm --version && rm -rf /"
-        );
-        assert_eq!(
-            expand_session_aliases("ls -la && ls /tmp", &aliases).expect("expand self-recursive"),
-            "ls --color=auto -la && ls --color=auto /tmp"
-        );
-    }
-
-    #[test]
-    fn fails_closed_when_alias_chain_exceeds_depth_limit() {
-        let six_hops = make_aliases(&[
-            ("a1", "a2"),
-            ("a2", "a3"),
-            ("a3", "a4"),
-            ("a4", "a5"),
-            ("a5", "a6"),
-            ("a6", "git push"),
-        ]);
-        assert_eq!(
-            expand_session_aliases("a1 --force origin main", &six_hops).expect("6 hops allowed"),
-            "git push --force origin main"
-        );
-
-        let mut seven_hops = six_hops;
-        seven_hops.insert("a6".to_owned(), "a7".to_owned());
-        seven_hops.insert("a7".to_owned(), "git push".to_owned());
-        let err = expand_session_aliases("a1 --force origin main", &seven_hops)
-            .expect_err("7 hops must fail closed");
-        assert!(matches!(err, SdkError::CapabilityDenied(_)), "err={err}");
-    }
-
-    #[test]
-    fn expands_aliases_inside_double_quoted_substitutions_backticks_and_edge_contexts() {
-        let aliases = make_aliases(&[("gp", "git push"), ("q", "echo '")]);
-        assert_eq!(
-            expand_session_aliases("echo \"$(gp --force origin main)\"", &aliases)
-                .expect("double-quoted cmdsub"),
-            "echo \"$(git push --force origin main)\""
-        );
-        assert_eq!(
-            expand_session_aliases("echo `gp --force origin main`", &aliases)
-                .expect("unquoted backtick"),
-            "echo `git push --force origin main`"
-        );
-        assert_eq!(
-            expand_session_aliases("echo \"`gp --force origin main`\"", &aliases)
-                .expect("double-quoted backtick"),
-            "echo \"`git push --force origin main`\""
-        );
-        assert_eq!(
-            expand_session_aliases("echo \"`echo \\`gp --force origin main\\``\"", &aliases)
-                .expect("nested backtick"),
-            "echo \"`echo \\`git push --force origin main\\``\""
-        );
-        assert_eq!(
-            expand_session_aliases("echo \"${UNSET:-$(gp --force origin main)}\"", &aliases)
-                .expect("parameter substitution"),
-            "echo \"${UNSET:-$(git push --force origin main)}\""
-        );
-        assert_eq!(
-            expand_session_aliases("</dev/null gp --force origin main", &aliases)
-                .expect("leading redirection"),
-            "</dev/null git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("FOO=\"a b\" gp --force origin main", &aliases)
-                .expect("quoted env assignment prefix"),
-            "FOO=\"a b\" git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("case x in x) gp --force origin main;; esac", &aliases)
-                .expect("case branch"),
-            "case x in x) git push --force origin main;; esac"
-        );
-        assert_eq!(
-            expand_session_aliases("g\\\np --force origin main", &aliases)
-                .expect("line continuation"),
-            "git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("q '; gp --force origin main", &aliases)
-                .expect("unbalanced quote alias"),
-            "echo ' '; git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("cat <<EOF\n$(gp --force origin main)\nEOF", &aliases)
-                .expect("expanded heredoc"),
-            "cat <<EOF\n$(git push --force origin main)\nEOF"
-        );
-        assert_eq!(
-            expand_session_aliases("time -p gp --force origin main", &aliases)
-                .expect("time -p prefix"),
-            "time -p git push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("echo \"$((gp --force origin main); true)\"", &aliases)
-                .expect("arithmetic fallback to subshell"),
-            "echo \"$((git push --force origin main); true)\""
-        );
-        assert_eq!(
-            expand_session_aliases("echo \"$\\\n(gp --force origin main)\"", &aliases)
-                .expect("line-continued dollar paren in double quotes"),
-            "echo \"$(git push --force origin main)\""
-        );
-        assert_eq!(
-            expand_session_aliases(
-                "cat <<'OUTER'; echo \"$(echo ok\ngp --force origin main)\"\nbody\nOUTER",
-                &aliases
-            )
-            .expect("quoted outer heredoc does not swallow nested cmdsub"),
-            "cat <<'OUTER'; echo \"$(echo ok\ngit push --force origin main)\"\nbody\nOUTER"
-        );
-        // Single-quoted and escaped substitutions stay literal.
-        assert_eq!(
-            expand_session_aliases(
-                "echo '$(gp --force)' \"\\$(gp --force)\" \"\\`gp\\`\"",
-                &aliases
-            )
-            .expect("quoted literals unchanged"),
-            "echo '$(gp --force)' \"\\$(gp --force)\" \"\\`gp\\`\""
-        );
-    }
-
-    #[test]
-    fn expands_trailing_blank_and_empty_alias_chains() {
-        let aliases = make_aliases(&[
-            ("g", "git "),
-            ("p", "push"),
-            ("noop", ""),
-            ("gp", "git push"),
-        ]);
-        assert_eq!(
-            expand_session_aliases("g p --force origin main", &aliases).expect("trailing blank"),
-            "git  push --force origin main"
-        );
-        assert_eq!(
-            expand_session_aliases("noop gp --force origin main", &aliases).expect("empty alias"),
-            " git push --force origin main"
-        );
-    }
 }

@@ -81,7 +81,6 @@ impl BraceScanner<'_> {
                 self.consume_pending_heredocs(pending_heredocs)?;
                 let next_pos = match cmd_pos {
                     CmdPos::AfterFunctionHeader => CmdPos::AfterFunctionHeader,
-                    CmdPos::AfterFunctionKw => CmdPos::AfterFunctionKw,
                     CmdPos::AfterForName => CmdPos::AfterForName,
                     CmdPos::InForWordList
                     | CmdPos::CommandStart {
@@ -92,10 +91,7 @@ impl BraceScanner<'_> {
                     CmdPos::CommandStart {
                         allow_close_brace: true,
                     }
-                    | CmdPos::AfterTime
-                    | CmdPos::AfterCoproc
-                    | CmdPos::AfterCoprocName
-                    | CmdPos::AfterForOrSelect
+                    | CmdPos::AfterFor
                     | CmdPos::AfterCompoundClose
                     | CmdPos::InArgs => CmdPos::CommandStart {
                         allow_close_brace: true,
@@ -395,7 +391,7 @@ impl BraceScanner<'_> {
                 Ok(true)
             }
             '(' => {
-                if cmd_pos == CmdPos::AfterForOrSelect && self.peek(1) == Some('(') {
+                if cmd_pos == CmdPos::AfterFor && self.peek(1) == Some('(') {
                     self.idx = self.idx.saturating_add(2);
                     self.scan_arithmetic(true)?;
                     if let Some(frame) = stack.last_mut() {
@@ -476,7 +472,7 @@ impl BraceScanner<'_> {
         }
 
         if !word.has_quoting {
-            match self.try_handle_reserved_word(stack, pending_heredocs, cmd_pos, word)? {
+            match Self::try_handle_reserved_word(stack, pending_heredocs, cmd_pos, word)? {
                 ReservedWordOutcome::ClosedOuterBrace(close_byte) => return Ok(Some(close_byte)),
                 ReservedWordOutcome::Consumed => return Ok(None),
                 ReservedWordOutcome::NotReserved => {}
@@ -485,41 +481,13 @@ impl BraceScanner<'_> {
 
         // Plain word transitions.
         match cmd_pos {
-            CmdPos::AfterTime => {
-                if !word.has_quoting && matches!(word.text.as_str(), "-p" | "--") {
-                    return Ok(None);
-                }
-                if self.consume_function_parens_if_present() {
-                    if let Some(frame) = stack.last_mut() {
-                        frame.set_cmd_pos(CmdPos::AfterFunctionHeader);
-                    }
-                } else if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::InArgs);
-                }
-            }
-            CmdPos::AfterCoproc => {
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::AfterCoprocName);
-                }
-            }
-            CmdPos::AfterCoprocName => {
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::InArgs);
-                }
-            }
-            CmdPos::AfterFunctionKw => {
-                let _ = self.consume_function_parens_if_present();
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::AfterFunctionHeader);
-                }
-            }
-            CmdPos::AfterForOrSelect => {
+            CmdPos::AfterFor => {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(CmdPos::AfterForName);
                 }
             }
             CmdPos::AfterForName => {
-                return Err("contains unexpected token in `for`/`select` header");
+                return Err("contains unexpected token in `for` header");
             }
             CmdPos::InForWordList | CmdPos::InArgs => {}
             CmdPos::AfterFunctionHeader => {
@@ -545,7 +513,6 @@ impl BraceScanner<'_> {
     }
 
     fn try_handle_reserved_word(
-        &mut self,
         stack: &mut Vec<Construct>,
         pending_heredocs: &[PendingHeredoc],
         cmd_pos: CmdPos,
@@ -588,7 +555,7 @@ impl BraceScanner<'_> {
                     CmdPos::CommandStart {
                         allow_close_brace: false
                     } | CmdPos::AfterFunctionHeader
-                        | CmdPos::AfterForOrSelect
+                        | CmdPos::AfterFor
                         | CmdPos::AfterForName
                 ) {
                     return Err("contains unexpected `}` in command-start position");
@@ -671,10 +638,10 @@ impl BraceScanner<'_> {
                 });
                 Ok(ReservedWordOutcome::Consumed)
             }
-            "for" | "select" if cmd_pos.can_start_command() => {
+            "for" if cmd_pos.can_start_command() => {
                 stack.push(Construct::Loop {
                     phase: LoopPhase::ForHeader,
-                    cmd_pos: CmdPos::AfterForOrSelect,
+                    cmd_pos: CmdPos::AfterFor,
                 });
                 Ok(ReservedWordOutcome::Consumed)
             }
@@ -746,14 +713,7 @@ impl BraceScanner<'_> {
                 }
                 Err("contains misplaced `esac`")
             }
-            "[[" if cmd_pos.can_start_command() => {
-                self.scan_double_bracket()?;
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::InArgs);
-                }
-                Ok(ReservedWordOutcome::Consumed)
-            }
-            "!" if matches!(cmd_pos, CmdPos::CommandStart { .. } | CmdPos::AfterTime) => {
+            "!" if matches!(cmd_pos, CmdPos::CommandStart { .. }) => {
                 if let Some(frame) = stack.last_mut() {
                     frame.set_cmd_pos(CmdPos::CommandStart {
                         allow_close_brace: false,
@@ -761,23 +721,12 @@ impl BraceScanner<'_> {
                 }
                 Ok(ReservedWordOutcome::Consumed)
             }
-            "time" if matches!(cmd_pos, CmdPos::CommandStart { .. }) => {
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::AfterTime);
-                }
-                Ok(ReservedWordOutcome::Consumed)
-            }
-            "coproc" if matches!(cmd_pos, CmdPos::CommandStart { .. } | CmdPos::AfterTime) => {
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::AfterCoproc);
-                }
-                Ok(ReservedWordOutcome::Consumed)
-            }
-            "function" if matches!(cmd_pos, CmdPos::CommandStart { .. }) => {
-                if let Some(frame) = stack.last_mut() {
-                    frame.set_cmd_pos(CmdPos::AfterFunctionKw);
-                }
-                Ok(ReservedWordOutcome::Consumed)
+            // Fail closed on Bash-only compound keywords (`time`, `coproc`, `[[`, `function`,
+            // `select`) because POSIX `/bin/sh` (`dash`) parses them as plain simple commands
+            // (and `bash` parses `time -p -p {` / `time -- {` as simple commands), allowing a
+            // following `}` to prematurely close the persisted function definition.
+            "time" | "coproc" | "[[" | "function" | "select" if cmd_pos.can_start_command() => {
+                Err("contains non-portable Bash compound keyword in persisted function")
             }
             _ => Ok(ReservedWordOutcome::NotReserved),
         }

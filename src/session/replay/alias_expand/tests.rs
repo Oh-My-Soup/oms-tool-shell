@@ -1,0 +1,495 @@
+//! Unit tests for [`super::expand_session_aliases`].
+
+use std::collections::BTreeMap;
+
+use oms_sdk::SdkError;
+
+use super::{AliasExpander, MAX_ALIAS_EXPANSION_STEPS, expand_session_aliases};
+
+fn make_aliases(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|&(name, body)| (name.to_owned(), body.to_owned()))
+        .collect()
+}
+
+#[test]
+fn expands_repeated_alias_occurrences_and_terminates_self_recursion_per_site() {
+    let aliases = make_aliases(&[("gp", "git push"), ("r", "rm"), ("ls", "ls --color=auto")]);
+    assert_eq!(
+        expand_session_aliases("gp --version && gp --force origin main", &aliases)
+            .expect("expand repeated gp"),
+        "git push --version && git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("r --version && r -rf /", &aliases).expect("expand repeated r"),
+        "rm --version && rm -rf /"
+    );
+    assert_eq!(
+        expand_session_aliases("ls -la && ls /tmp", &aliases).expect("expand self-recursive"),
+        "ls --color=auto -la && ls --color=auto /tmp"
+    );
+}
+
+#[test]
+fn fails_closed_when_alias_chain_exceeds_depth_limit() {
+    let six_hops = make_aliases(&[
+        ("a1", "a2"),
+        ("a2", "a3"),
+        ("a3", "a4"),
+        ("a4", "a5"),
+        ("a5", "a6"),
+        ("a6", "git push"),
+    ]);
+    assert_eq!(
+        expand_session_aliases("a1 --force origin main", &six_hops).expect("6 hops allowed"),
+        "git push --force origin main"
+    );
+
+    let mut seven_hops = six_hops;
+    seven_hops.insert("a6".to_owned(), "a7".to_owned());
+    seven_hops.insert("a7".to_owned(), "git push".to_owned());
+    let err = expand_session_aliases("a1 --force origin main", &seven_hops)
+        .expect_err("7 hops must fail closed");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "err={err}");
+}
+
+#[test]
+fn expands_aliases_inside_double_quoted_substitutions_backticks_and_edge_contexts() {
+    let aliases = make_aliases(&[("gp", "git push"), ("q", "echo '")]);
+    assert_eq!(
+        expand_session_aliases("echo \"$(gp --force origin main)\"", &aliases)
+            .expect("double-quoted cmdsub"),
+        "echo \"$(git push --force origin main)\""
+    );
+    assert_eq!(
+        expand_session_aliases("echo `gp --force origin main`", &aliases)
+            .expect("unquoted backtick"),
+        "echo `git push --force origin main`"
+    );
+    assert_eq!(
+        expand_session_aliases("echo \"`gp --force origin main`\"", &aliases)
+            .expect("double-quoted backtick"),
+        "echo \"`git push --force origin main`\""
+    );
+    assert_eq!(
+        expand_session_aliases("echo \"`echo \\`gp --force origin main\\``\"", &aliases)
+            .expect("nested backtick"),
+        "echo \"`echo \\`git push --force origin main\\``\""
+    );
+    assert_eq!(
+        expand_session_aliases("echo \"${UNSET:-$(gp --force origin main)}\"", &aliases)
+            .expect("parameter substitution"),
+        "echo \"${UNSET:-$(git push --force origin main)}\""
+    );
+    assert_eq!(
+        expand_session_aliases("</dev/null gp --force origin main", &aliases)
+            .expect("leading redirection"),
+        "</dev/null git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("FOO=\"a b\" gp --force origin main", &aliases)
+            .expect("quoted env assignment prefix"),
+        "FOO=\"a b\" git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("case x in x) gp --force origin main;; esac", &aliases)
+            .expect("case branch"),
+        "case x in x) git push --force origin main;; esac"
+    );
+    assert_eq!(
+        expand_session_aliases("g\\\np --force origin main", &aliases).expect("line continuation"),
+        "git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("q '; gp --force origin main", &aliases)
+            .expect("unbalanced quote alias"),
+        "echo ' '; git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<EOF\n$(gp --force origin main)\nEOF", &aliases)
+            .expect("expanded heredoc"),
+        "cat <<EOF\n$(git push --force origin main)\nEOF"
+    );
+    assert_eq!(
+        expand_session_aliases("time -p gp --force origin main", &aliases).expect("time -p prefix"),
+        "time -p git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("echo \"$((gp --force origin main); true)\"", &aliases)
+            .expect("arithmetic fallback to subshell"),
+        "echo \"$((git push --force origin main); true)\""
+    );
+    assert_eq!(
+        expand_session_aliases("echo \"$\\\n(gp --force origin main)\"", &aliases)
+            .expect("line-continued dollar paren in double quotes"),
+        "echo \"$(git push --force origin main)\""
+    );
+    assert_eq!(
+        expand_session_aliases(
+            "cat <<'OUTER'; echo \"$(echo ok\ngp --force origin main)\"\nbody\nOUTER",
+            &aliases
+        )
+        .expect("quoted outer heredoc does not swallow nested cmdsub"),
+        "cat <<'OUTER'; echo \"$(echo ok\ngit push --force origin main)\"\nbody\nOUTER"
+    );
+    // Single-quoted and escaped substitutions stay literal.
+    assert_eq!(
+        expand_session_aliases(
+            "echo '$(gp --force)' \"\\$(gp --force)\" \"\\`gp\\`\"",
+            &aliases
+        )
+        .expect("quoted literals unchanged"),
+        "echo '$(gp --force)' \"\\$(gp --force)\" \"\\`gp\\`\""
+    );
+}
+
+#[test]
+fn expands_trailing_blank_and_empty_alias_chains() {
+    let aliases = make_aliases(&[
+        ("g", "git "),
+        ("p", "push"),
+        ("noop", ""),
+        ("gp", "git push"),
+    ]);
+    assert_eq!(
+        expand_session_aliases("g p --force origin main", &aliases).expect("trailing blank"),
+        "git  push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("noop gp --force origin main", &aliases).expect("empty alias"),
+        " git push --force origin main"
+    );
+}
+
+#[test]
+fn terminates_without_hanging_on_unquoted_dollar_unicode_nbsp_and_trailing_backslash_alias() {
+    let aliases = make_aliases(&[
+        ("ll", "ls -la"),
+        ("gp", "git push"),
+        ("trail", "echo \\"),
+        ("part", "g\\"),
+    ]);
+
+    for cmd in [
+        "echo $HOME",
+        "echo $PATH",
+        "echo $?",
+        "echo $1",
+        "echo $$",
+        "echo $\"hi\"",
+        "echo \u{00A0} hi",
+        "echo\u{00A0}hi",
+        "echo \u{2003} \u{3000} hi",
+        "trail",
+    ] {
+        let expanded = expand_session_aliases(cmd, &aliases).expect("must terminate cleanly");
+        assert_eq!(
+            expanded,
+            if cmd == "trail" { "echo \\" } else { cmd },
+            "cmd={cmd:?}"
+        );
+    }
+
+    assert_eq!(
+        expand_session_aliases("echo $\"$(gp --force origin main)\"", &aliases)
+            .expect("locale double quote expands command sub"),
+        "echo $\"$(git push --force origin main)\""
+    );
+    assert_eq!(
+        expand_session_aliases("echo \u{00A0}; gp --force origin main", &aliases)
+            .expect("command after NBSP still expands"),
+        "echo \u{00A0}; git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("FOO=$BAR gp --force origin main", &aliases)
+            .expect("env assignment with dollar var keeps cmd head"),
+        "FOO=$BAR git push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("trail\nhello", &aliases)
+            .expect("trailing backslash alias + newline terminates"),
+        "echo \\\nhello"
+    );
+    assert_eq!(
+        expand_session_aliases("trail\n", &aliases)
+            .expect("trailing backslash alias + bare newline terminates"),
+        "echo \\\n"
+    );
+    assert_eq!(
+        expand_session_aliases("part\np --force origin main", &aliases)
+            .expect("trailing backslash alias continuing into alias expands"),
+        "git push --force origin main"
+    );
+
+    // Exhausted step budget fails closed cleanly.
+    let mut total_expansions = 0usize;
+    let mut total_steps = MAX_ALIAS_EXPANSION_STEPS;
+    let mut expander = AliasExpander::new(
+        "echo hi",
+        &aliases,
+        &[],
+        &mut total_expansions,
+        &mut total_steps,
+        0,
+    );
+    let err = expander
+        .run()
+        .expect_err("exhausted step budget must fail closed");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "err={err}");
+}
+
+#[test]
+fn expands_aliases_across_heredoc_empty_ansic_and_substitution_edge_cases() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    // Empty heredoc delimiters (`<<""`, `<<''`, `<<-""`, `<<$''`).
+    assert_eq!(
+        expand_session_aliases("cat <<\"\"\n'\n\ngp --force origin main", &aliases)
+            .expect("empty double-quoted heredoc"),
+        "cat <<\"\"\n'\n\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<''\n'\n\ngp --force origin main", &aliases)
+            .expect("empty single-quoted heredoc"),
+        "cat <<''\n'\n\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<-\"\"\n'\n\t\ngp --force origin main", &aliases)
+            .expect("empty tab-stripped heredoc"),
+        "cat <<-\"\"\n'\n\t\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<$''\n'\n\ngp --force origin main", &aliases)
+            .expect("empty ansi-c heredoc"),
+        "cat <<$''\n'\n\ngit push --force origin main"
+    );
+
+    // ANSI-C and locale double-quoted heredoc delimiters (`<<$'EOF'`, `<<$'E\x4fF'`, `<<$"EOF"`).
+    assert_eq!(
+        expand_session_aliases(
+            "cat <<$'EOF'\n$(gp --force)\n'\nEOF\ngp --force origin main",
+            &aliases
+        )
+        .expect("ansi-c heredoc delimiter"),
+        "cat <<$'EOF'\n$(gp --force)\n'\nEOF\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<$'E\\x4fF'\n'\nEOF\ngp --force origin main", &aliases)
+            .expect("ansi-c hex-escaped heredoc delimiter"),
+        "cat <<$'E\\x4fF'\n'\nEOF\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<$'E\\117F'\n'\nEOF\ngp --force origin main", &aliases)
+            .expect("ansi-c octal-escaped heredoc delimiter"),
+        "cat <<$'E\\117F'\n'\nEOF\ngit push --force origin main"
+    );
+    assert_eq!(
+        expand_session_aliases(
+            "cat <<$\"EOF\"\n$(gp --force)\n'\nEOF\ngp --force origin main",
+            &aliases
+        )
+        .expect("locale double-quoted heredoc delimiter"),
+        "cat <<$\"EOF\"\n$(gp --force)\n'\nEOF\ngit push --force origin main"
+    );
+
+    // Unquoted heredoc substitutions: arithmetic fallback and line-continued `$`.
+    assert_eq!(
+        expand_session_aliases(
+            "cat <<EOF\n$((gp --force origin main); true)\nEOF",
+            &aliases
+        )
+        .expect("heredoc arithmetic fallback"),
+        "cat <<EOF\n$((git push --force origin main); true)\nEOF"
+    );
+    assert_eq!(
+        expand_session_aliases("cat <<EOF\n$\\\n(gp --force origin main)\nEOF", &aliases)
+            .expect("heredoc line-continued dollar paren"),
+        "cat <<EOF\n$(git push --force origin main)\nEOF"
+    );
+    assert_eq!(
+        expand_session_aliases(
+            "cat <<EOF\n$\\\n((gp --force origin main); true)\nEOF",
+            &aliases
+        )
+        .expect("heredoc line-continued arithmetic fallback"),
+        "cat <<EOF\n$((git push --force origin main); true)\nEOF"
+    );
+}
+
+#[test]
+fn expands_aliases_in_case_bodies_after_in_argument_and_after_compound_closers() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    // `case` branch body containing argument `in` (or `esac`) must not re-enter pattern mode.
+    for (input, expected) in [
+        (
+            "case x in x) echo in; gp --force origin main;; esac",
+            "case x in x) echo in; git push --force origin main;; esac",
+        ),
+        (
+            "case x in x) echo in\ngp --force origin main;; esac",
+            "case x in x) echo in\ngit push --force origin main;; esac",
+        ),
+        (
+            "case in in in) echo in; gp --force origin main;; esac",
+            "case in in in) echo in; git push --force origin main;; esac",
+        ),
+        (
+            "case x in x) echo esac; gp --force origin main;; esac",
+            "case x in x) echo esac; git push --force origin main;; esac",
+        ),
+        (
+            "case x in x) case y in y) echo in; gp --force origin main;; esac; gp --force origin main;; esac",
+            "case x in x) case y in y) echo in; git push --force origin main;; esac; git push --force origin main;; esac",
+        ),
+        (
+            "case \"$x\" in x) echo in; gp --force origin main;; esac",
+            "case \"$x\" in x) echo in; git push --force origin main;; esac",
+        ),
+        // Compound-command closers followed directly by `then`/`elif`/`else`/`do` without `;`.
+        (
+            "if (true) then gp --force origin main; fi",
+            "if (true) then git push --force origin main; fi",
+        ),
+        (
+            "if { true; } then gp --force origin main; fi",
+            "if { true; } then git push --force origin main; fi",
+        ),
+        (
+            "if false; then { echo a; } else gp --force origin main; fi",
+            "if false; then { echo a; } else git push --force origin main; fi",
+        ),
+        (
+            "if false; then echo a; elif (true) then gp --force origin main; fi",
+            "if false; then echo a; elif (true) then git push --force origin main; fi",
+        ),
+        (
+            "for ((i=0; i<1; i++)) do gp --force origin main; done",
+            "for ((i=0; i<1; i++)) do git push --force origin main; done",
+        ),
+        (
+            "if case x in x) true;; esac then gp --force origin main; fi",
+            "if case x in x) true;; esac then git push --force origin main; fi",
+        ),
+        (
+            "if if true; then true; fi then gp --force origin main; fi",
+            "if if true; then true; fi then git push --force origin main; fi",
+        ),
+        (
+            "if while false; do true; done then gp --force origin main; fi",
+            "if while false; do true; done then git push --force origin main; fi",
+        ),
+        (
+            "echo \"$(if (true) then gp --force origin main; fi)\"",
+            "echo \"$(if (true) then git push --force origin main; fi)\"",
+        ),
+        (
+            "echo \"$(for ((i=0; i<1; i++)) do gp --force origin main; done)\"",
+            "echo \"$(for ((i=0; i<1; i++)) do git push --force origin main; done)\"",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand case/compound closer"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn expands_aliases_in_bash_append_assignment_coproc_and_function_compound_heads() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    for (input, expected) in [
+        (
+            "FOO+=1 gp --force origin main",
+            "FOO+=1 git push --force origin main",
+        ),
+        (
+            "FOO+=\"a b\" gp --force origin main",
+            "FOO+=\"a b\" git push --force origin main",
+        ),
+        (
+            "FOO[0]=1 gp --force origin main",
+            "FOO[0]=1 git push --force origin main",
+        ),
+        (
+            "coproc MYNAME { gp --force origin main; }",
+            "coproc MYNAME { git push --force origin main; }",
+        ),
+        (
+            "coproc MYNAME (gp --force origin main)",
+            "coproc MYNAME (git push --force origin main)",
+        ),
+        (
+            "coproc MYNAME while gp --force origin main; do break; done",
+            "coproc MYNAME while git push --force origin main; do break; done",
+        ),
+        (
+            "coproc gp --force origin main",
+            "coproc git push --force origin main",
+        ),
+        (
+            "function foo while gp --force origin main; do break; done; foo",
+            "function foo while git push --force origin main; do break; done; foo",
+        ),
+        (
+            "function foo () while gp --force origin main; do break; done; foo",
+            "function foo () while git push --force origin main; do break; done; foo",
+        ),
+        (
+            "foo() while gp --force origin main; do break; done; foo",
+            "foo() while git push --force origin main; do break; done; foo",
+        ),
+        (
+            "foo () if gp --force origin main; then true; fi; foo",
+            "foo () if git push --force origin main; then true; fi; foo",
+        ),
+        (
+            "function foo until gp --force origin main; do break; done; foo",
+            "function foo until git push --force origin main; do break; done; foo",
+        ),
+        (
+            "function foo for x in a; do gp --force origin main; done; foo",
+            "function foo for x in a; do git push --force origin main; done; foo",
+        ),
+        (
+            "function foo for x do gp --force origin main; done; foo",
+            "function foo for x do git push --force origin main; done; foo",
+        ),
+        (
+            "function foo select x do gp --force origin main; break; done; foo",
+            "function foo select x do git push --force origin main; break; done; foo",
+        ),
+        (
+            "function foo case x in x) gp --force origin main;; esac; foo",
+            "function foo case x in x) git push --force origin main;; esac; foo",
+        ),
+        (
+            "function foo (gp --force origin main); foo",
+            "function foo (git push --force origin main); foo",
+        ),
+        (
+            "function foo { gp --force origin main; }; foo",
+            "function foo { git push --force origin main; }; foo",
+        ),
+        (
+            "function foo [[ -n $(gp --force origin main) ]]; foo",
+            "function foo [[ -n $(git push --force origin main) ]]; foo",
+        ),
+        (
+            "function foo (( $(gp --force origin main) )); foo",
+            "function foo (( $(git push --force origin main) )); foo",
+        ),
+        // Non-head argument words must remain unexpanded.
+        ("echo then gp", "echo then gp"),
+        ("coproc echo gp", "coproc echo gp"),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand bash command-head form"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}

@@ -1,44 +1,33 @@
-//! Command-mode stepping and here-document expansion for [`super::AliasExpander`].
+//! Command-mode stepping for [`super::AliasExpander`].
 
 use oms_sdk::SdkError;
 
 use super::{
-    AliasExpander, ExpandCtx, InputFrame, MAX_ALIAS_EXPANSION_DEPTH, MAX_ALIAS_SCAN_DEPTH,
-    MAX_EXPANDED_COMMAND_BYTES, MAX_TOTAL_ALIAS_EXPANSIONS, PendingHeredoc, RedirState,
+    AliasExpander, CaseState, CmdHeadPos, CommandState, CoprocState, ExpandCtx, FnHeaderState,
+    ForHeaderState, InputFrame, MAX_ALIAS_EXPANSION_DEPTH, MAX_ALIAS_SCAN_DEPTH,
+    MAX_TOTAL_ALIAS_EXPANSIONS, RedirState,
 };
 use crate::session::is_safe_posix_ident;
 
 impl AliasExpander<'_, '_> {
     pub(super) fn step_command(&mut self, ch: char) -> Result<(), SdkError> {
-        let Some(ExpandCtx::Command {
-            at_cmd_head,
-            redir_state,
-            in_assignment_rhs,
-            after_time,
-            after_function_kw,
-            after_function_name,
-            is_cmd_sub,
-            paren_depth,
-            in_case_pattern,
-            case_depth,
-        }) = self.ctx_stack.last().copied()
-        else {
+        let Some(ExpandCtx::Command(cmd)) = self.ctx_stack.last().copied() else {
             return Ok(());
         };
 
         if matches!(ch, ' ' | '\t' | '\r') {
             let _ = self.next_char();
             self.push_output_char(ch)?;
-            if let Some(ExpandCtx::Command {
-                redir_state: redir,
-                in_assignment_rhs: assign_rhs,
-                ..
-            }) = self.ctx_stack.last_mut()
-            {
-                if *redir == RedirState::InTarget {
-                    *redir = RedirState::None;
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                if state.redir_state == RedirState::InTarget {
+                    state.redir_state = RedirState::None;
                 }
-                *assign_rhs = false;
+                state.in_assignment_rhs = false;
+            }
+            if let Some(case_state @ CaseState::ExpectWord { started: true }) =
+                self.current_case_state_mut()
+            {
+                *case_state = CaseState::ExpectIn;
             }
             return Ok(());
         }
@@ -49,25 +38,27 @@ impl AliasExpander<'_, '_> {
             if !self.pending_heredocs.is_empty() {
                 self.expand_pending_heredocs()?;
             }
-            if let Some(ExpandCtx::Command {
-                at_cmd_head: head,
-                redir_state: redir,
-                in_assignment_rhs: assign_rhs,
-                after_time: time_flag,
-                after_function_kw: fn_kw,
-                ..
-            }) = self.ctx_stack.last_mut()
+            if let Some(case_state @ CaseState::ExpectWord { started: true }) =
+                self.current_case_state_mut()
             {
-                *head = true;
-                *redir = RedirState::None;
-                *assign_rhs = false;
-                *time_flag = false;
-                *fn_kw = false;
+                *case_state = CaseState::ExpectIn;
+            }
+            let next_head = if self.in_case_header_or_pattern() {
+                CmdHeadPos::MidCommand
+            } else {
+                CmdHeadPos::Head
+            };
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.reset_for_boundary(next_head);
             }
             return Ok(());
         }
 
-        if ch == '#' && at_cmd_head && redir_state == RedirState::None && !in_assignment_rhs {
+        if ch == '#'
+            && cmd.head_pos == CmdHeadPos::Head
+            && cmd.redir_state == RedirState::None
+            && !cmd.in_assignment_rhs
+        {
             while let Some(comment_ch) = self.peek_top(0) {
                 if comment_ch == '\n' {
                     break;
@@ -78,18 +69,11 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
-        if self.try_step_command_operator(
-            ch,
-            after_function_name,
-            is_cmd_sub,
-            paren_depth,
-            in_case_pattern,
-            case_depth,
-        )? {
+        if self.try_step_command_operator(ch, cmd)? {
             return Ok(());
         }
 
-        // Read an unquoted bare word segment (handling `\<newline>` continuations inside the word).
+        // Read an unquoted bare word segment (handling `\<newline>` continuations across frames).
         let (word, raw_word) = self.read_unquoted_word_segment();
         if word.is_empty() {
             // Pure line continuation `\<newline>` before whitespace/operator: preserve state.
@@ -99,7 +83,7 @@ impl AliasExpander<'_, '_> {
         let next_after = self.peek_stream(0);
         let glued_to_quote_or_expansion = matches!(next_after, Some('\'' | '"' | '\\' | '`' | '$'));
 
-        // Handle fd-prefixed redirections (`2>/dev/null`, `0<in`) without losing `at_cmd_head`.
+        // Handle fd-prefixed redirections (`2>/dev/null`, `0<in`) without losing command-head pos.
         if !glued_to_quote_or_expansion
             && word.bytes().all(|byte| byte.is_ascii_digit())
             && matches!(next_after, Some('<' | '>'))
@@ -108,23 +92,24 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
-        if redir_state != RedirState::None {
+        if cmd.redir_state != RedirState::None {
             self.push_output_str(&raw_word)?;
-            if let Some(ExpandCtx::Command {
-                redir_state: redir, ..
-            }) = self.ctx_stack.last_mut()
-            {
-                *redir = RedirState::InTarget;
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.redir_state = RedirState::InTarget;
             }
             return Ok(());
         }
 
-        if in_assignment_rhs {
+        if cmd.in_assignment_rhs {
             self.push_output_str(&raw_word)?;
             return Ok(());
         }
 
-        if at_cmd_head && !in_case_pattern && !after_function_kw && !glued_to_quote_or_expansion {
+        if cmd.head_pos == CmdHeadPos::Head
+            && !self.in_case_header_or_pattern()
+            && cmd.fn_header == FnHeaderState::None
+            && !glued_to_quote_or_expansion
+        {
             if let Some((alias_key, body)) = self.aliases.get_key_value(word.as_str()) {
                 if !self.is_alias_active(alias_key.as_str()) {
                     if self.active_alias_depth() >= MAX_ALIAS_EXPANSION_DEPTH {
@@ -151,17 +136,13 @@ impl AliasExpander<'_, '_> {
 
         self.push_output_str(&raw_word)?;
         if glued_to_quote_or_expansion {
-            let is_leading_assignment = at_cmd_head
-                && word
-                    .split_once('=')
-                    .is_some_and(|(lhs, _)| is_safe_posix_ident(lhs));
+            let is_leading_assignment =
+                cmd.head_pos == CmdHeadPos::Head && is_assignment_word(&word);
             if is_leading_assignment {
-                if let Some(ExpandCtx::Command {
-                    in_assignment_rhs: assign_rhs,
-                    ..
-                }) = self.ctx_stack.last_mut()
-                {
-                    *assign_rhs = true;
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.in_assignment_rhs = true;
+                    state.after_time = false;
+                    state.coproc_state = CoprocState::None;
                 }
             } else {
                 self.note_word_fragment_consumed();
@@ -169,24 +150,17 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
-        self.advance_command_state_after_word(&word, next_after, after_time);
-        Ok(())
+        self.advance_command_state_after_word(&word, cmd)
     }
 
-    fn try_step_command_operator(
-        &mut self,
-        ch: char,
-        after_function_name: bool,
-        is_cmd_sub: bool,
-        paren_depth: usize,
-        in_case_pattern: bool,
-        case_depth: usize,
-    ) -> Result<bool, SdkError> {
+    fn try_step_command_operator(&mut self, ch: char, cmd: CommandState) -> Result<bool, SdkError> {
+        let in_case_pattern = self.in_case_pattern();
         match ch {
             ';' => {
                 let _ = self.next_char();
                 self.push_output_char(';')?;
-                let is_case_term = case_depth > 0 && matches!(self.peek_stream(0), Some(';' | '&'));
+                let is_case_term = matches!(self.current_case_state(), Some(CaseState::Body))
+                    && matches!(self.peek_stream(0), Some(';' | '&'));
                 if is_case_term {
                     if let Some(second) = self.next_char() {
                         self.push_output_char(second)?;
@@ -196,8 +170,18 @@ impl AliasExpander<'_, '_> {
                             }
                         }
                     }
+                    if let Some(case_state) = self.current_case_state_mut() {
+                        *case_state = CaseState::Pattern;
+                    }
+                    self.reset_after_separator(CmdHeadPos::MidCommand);
+                } else {
+                    let next_head = if self.in_case_header_or_pattern() {
+                        CmdHeadPos::MidCommand
+                    } else {
+                        CmdHeadPos::Head
+                    };
+                    self.reset_after_separator(next_head);
                 }
-                self.reset_after_separator(!is_case_term, is_case_term);
                 Ok(true)
             }
             '&' => {
@@ -220,7 +204,7 @@ impl AliasExpander<'_, '_> {
                         self.push_output_char(second)?;
                     }
                 }
-                self.reset_after_separator(true, false);
+                self.reset_after_separator(CmdHeadPos::Head);
                 Ok(true)
             }
             '|' => {
@@ -231,28 +215,48 @@ impl AliasExpander<'_, '_> {
                         self.push_output_char(second)?;
                     }
                 }
-                self.reset_after_separator(!in_case_pattern, in_case_pattern);
+                let next_head = if in_case_pattern {
+                    CmdHeadPos::MidCommand
+                } else {
+                    CmdHeadPos::Head
+                };
+                self.reset_after_separator(next_head);
                 Ok(true)
             }
             '(' => {
+                if !in_case_pattern
+                    && cmd.fn_header
+                        == (FnHeaderState::ExpectBody {
+                            allow_empty_parens: true,
+                        })
+                {
+                    if let Some(parens_len) = self.peek_empty_parens_len() {
+                        for _ in 0..parens_len {
+                            if let Some(item) = self.next_char() {
+                                self.push_output_char(item)?;
+                            }
+                        }
+                        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                            state.reset_for_boundary(CmdHeadPos::MidCommand);
+                            state.fn_header = FnHeaderState::ExpectBody {
+                                allow_empty_parens: false,
+                            };
+                        }
+                        return Ok(true);
+                    }
+                }
                 let _ = self.next_char();
                 self.push_output_char('(')?;
-                if let Some(ExpandCtx::Command {
-                    at_cmd_head: head,
-                    redir_state: redir,
-                    in_assignment_rhs: assign_rhs,
-                    paren_depth: depth,
-                    ..
-                }) = self.ctx_stack.last_mut()
-                {
-                    if is_cmd_sub && !in_case_pattern {
-                        *depth = paren_depth.saturating_add(1);
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    if cmd.is_cmd_sub && !in_case_pattern {
+                        state.paren_depth = cmd.paren_depth.saturating_add(1);
                     }
-                    if !in_case_pattern {
-                        *head = true;
+                    if in_case_pattern {
+                        state.redir_state = RedirState::None;
+                        state.in_assignment_rhs = false;
+                    } else {
+                        state.reset_for_boundary(CmdHeadPos::Head);
                     }
-                    *redir = RedirState::None;
-                    *assign_rhs = false;
                 }
                 Ok(true)
             }
@@ -260,31 +264,25 @@ impl AliasExpander<'_, '_> {
                 let _ = self.next_char();
                 self.push_output_char(')')?;
                 if in_case_pattern {
-                    self.reset_after_separator(true, false);
-                } else if is_cmd_sub {
-                    if paren_depth > 0 {
-                        if let Some(ExpandCtx::Command {
-                            paren_depth: depth, ..
-                        }) = self.ctx_stack.last_mut()
-                        {
-                            *depth = paren_depth.saturating_sub(1);
+                    if let Some(case_state) = self.current_case_state_mut() {
+                        *case_state = CaseState::Body;
+                    }
+                    self.reset_after_separator(CmdHeadPos::Head);
+                } else if cmd.is_cmd_sub {
+                    if cmd.paren_depth > 0 {
+                        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                            state.paren_depth = cmd.paren_depth.saturating_sub(1);
+                            state.reset_for_boundary(CmdHeadPos::AfterCompoundClose);
                         }
                     } else {
                         let closing_depth = self.ctx_stack.len();
                         self.pending_heredocs
                             .retain(|doc| doc.ctx_depth < closing_depth);
+                        self.case_stack.retain(|&(depth, _)| depth < closing_depth);
                         self.ctx_stack.pop();
                     }
-                } else if let Some(ExpandCtx::Command {
-                    at_cmd_head: head,
-                    redir_state: redir,
-                    in_assignment_rhs: assign_rhs,
-                    ..
-                }) = self.ctx_stack.last_mut()
-                {
-                    *head = after_function_name || *head;
-                    *redir = RedirState::None;
-                    *assign_rhs = false;
+                } else if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.reset_for_boundary(CmdHeadPos::AfterCompoundClose);
                 }
                 Ok(true)
             }
@@ -301,14 +299,12 @@ impl AliasExpander<'_, '_> {
                 if ch == '<' && self.peek_stream(1) == Some('<') && self.peek_stream(2) != Some('<')
                 {
                     self.read_heredoc_op_and_emit()?;
-                    if let Some(ExpandCtx::Command {
-                        redir_state: redir,
-                        in_assignment_rhs: assign_rhs,
-                        ..
-                    }) = self.ctx_stack.last_mut()
-                    {
-                        *redir = RedirState::None;
-                        *assign_rhs = false;
+                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                        if state.head_pos == CmdHeadPos::AfterCompoundClose {
+                            state.head_pos = CmdHeadPos::MidCommand;
+                        }
+                        state.redir_state = RedirState::None;
+                        state.in_assignment_rhs = false;
                     }
                     return Ok(true);
                 }
@@ -350,9 +346,8 @@ impl AliasExpander<'_, '_> {
                 Ok(true)
             }
             '$' => {
-                let (_, after_dollar) = self.peek_stream_after_dollar();
+                let (first_off, after_dollar) = self.peek_stream_after_dollar();
                 if after_dollar == Some('\'') {
-                    let (first_off, _) = self.peek_stream_after_dollar();
                     for _ in 0..first_off.saturating_add(1) {
                         let _ = self.next_char();
                     }
@@ -366,7 +361,12 @@ impl AliasExpander<'_, '_> {
                     self.step_dollar_expansion(false)?;
                     return Ok(true);
                 }
-                Ok(false)
+                // Consume plain `$` expansions (`$HOME`, `$?`, `$1`, `$"..."`, or bare `$`) so
+                // command stepping always makes strict forward progress.
+                let _ = self.next_char();
+                self.push_output_char('$')?;
+                self.note_word_fragment_consumed();
+                Ok(true)
             }
             '\\' if self.peek_stream(1) != Some('\n') => {
                 let _ = self.next_char();
@@ -381,164 +381,328 @@ impl AliasExpander<'_, '_> {
         }
     }
 
-    fn reset_after_separator(&mut self, next_head: bool, next_case_pattern: bool) {
-        if let Some(ExpandCtx::Command {
-            at_cmd_head,
-            redir_state,
-            in_assignment_rhs,
-            after_time,
-            after_function_kw,
-            after_function_name,
-            in_case_pattern,
-            ..
-        }) = self.ctx_stack.last_mut()
-        {
-            *at_cmd_head = next_head;
-            *redir_state = RedirState::None;
-            *in_assignment_rhs = false;
-            *after_time = false;
-            *after_function_kw = false;
-            *after_function_name = false;
-            *in_case_pattern = next_case_pattern;
+    fn reset_after_separator(&mut self, next_head: CmdHeadPos) {
+        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+            state.reset_for_boundary(next_head);
         }
     }
 
     fn set_expect_redir_target(&mut self) {
-        if let Some(ExpandCtx::Command {
-            redir_state,
-            in_assignment_rhs,
-            ..
-        }) = self.ctx_stack.last_mut()
-        {
-            *redir_state = RedirState::ExpectTarget;
-            *in_assignment_rhs = false;
+        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+            if state.head_pos == CmdHeadPos::AfterCompoundClose {
+                state.head_pos = CmdHeadPos::MidCommand;
+            }
+            state.redir_state = RedirState::ExpectTarget;
+            state.in_assignment_rhs = false;
+        }
+    }
+
+    fn set_cmd_head(&mut self, next_head: CmdHeadPos) {
+        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+            state.set_head(next_head);
         }
     }
 
     fn advance_command_state_after_word(
         &mut self,
         word: &str,
-        next_after: Option<char>,
-        was_after_time: bool,
-    ) {
-        if let Some(ExpandCtx::Command {
-            at_cmd_head: head,
-            after_time,
-            after_function_kw: fn_kw,
-            after_function_name: fn_name,
-            in_case_pattern: case_pat,
-            case_depth: cases,
-            ..
-        }) = self.ctx_stack.last_mut()
-        {
-            if was_after_time && matches!(word, "-p" | "--") {
-                *after_time = word == "-p";
-                *head = true;
-                return;
-            }
-            *after_time = false;
-            if *fn_kw {
-                *fn_kw = false;
-                *fn_name = true;
-                *head = false;
-                return;
-            }
-            if *fn_name && word == "{" {
-                *fn_name = false;
-                *head = true;
-                return;
-            }
-            *fn_name = false;
-            if *cases > 0 && word == "in" && !*case_pat {
-                *case_pat = true;
-                *head = false;
-                return;
-            }
-            if *cases > 0 && word == "esac" {
-                *cases = cases.saturating_sub(1);
-                *case_pat = false;
-                *head = false;
-                return;
-            }
-            if *head {
-                if word == "case" {
-                    *cases = cases.saturating_add(1);
-                    *head = false;
-                    return;
+        cmd: CommandState,
+    ) -> Result<(), SdkError> {
+        // 1. Explicit `case` header/pattern transitions (never re-enter Pattern on body `in`).
+        match self.current_case_state() {
+            Some(CaseState::ExpectWord { .. }) => {
+                if let Some(case_state) = self.current_case_state_mut() {
+                    *case_state = CaseState::ExpectIn;
                 }
-                if word == "function" {
-                    *fn_kw = true;
-                    *head = false;
-                    return;
-                }
-                if word == "time" {
-                    *after_time = true;
-                    *head = true;
-                    return;
-                }
-                if is_safe_posix_ident(word) && next_after == Some('(') {
-                    *fn_name = true;
-                    *head = false;
-                    return;
-                }
-                let stays_cmd_head = matches!(
-                    word,
-                    "!" | "{"
-                        | "if"
-                        | "then"
-                        | "elif"
-                        | "else"
-                        | "do"
-                        | "while"
-                        | "until"
-                        | "coproc"
-                ) || word
-                    .split_once('=')
-                    .is_some_and(|(lhs, _)| is_safe_posix_ident(lhs));
-                *head = stays_cmd_head;
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                return Ok(());
             }
+            Some(CaseState::ExpectIn) => {
+                if word == "in" {
+                    if let Some(case_state) = self.current_case_state_mut() {
+                        *case_state = CaseState::Pattern;
+                    }
+                } else {
+                    self.case_stack.pop();
+                }
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                return Ok(());
+            }
+            Some(CaseState::Pattern) => {
+                if word == "esac" {
+                    self.case_stack.pop();
+                    self.set_cmd_head(CmdHeadPos::AfterCompoundClose);
+                } else {
+                    self.set_cmd_head(CmdHeadPos::MidCommand);
+                }
+                return Ok(());
+            }
+            Some(CaseState::Body) | None => {}
+        }
+
+        // 2. `time -p` / `time --` option words preserve command-head position.
+        if cmd.after_time && matches!(word, "-p" | "--") {
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.set_head(CmdHeadPos::Head);
+                state.after_time = word == "-p";
+            }
+            return Ok(());
+        }
+
+        // 3. `function <name>` header and body compound-command opener recognition.
+        match cmd.fn_header {
+            FnHeaderState::AfterKeyword => {
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.set_head(CmdHeadPos::MidCommand);
+                    state.fn_header = FnHeaderState::ExpectBody {
+                        allow_empty_parens: true,
+                    };
+                }
+                return Ok(());
+            }
+            FnHeaderState::ExpectBody { .. } => {
+                if self.try_apply_compound_opener(word)? {
+                    return Ok(());
+                }
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                return Ok(());
+            }
+            FnHeaderState::None => {}
+        }
+
+        // 4. `coproc [NAME] <compound>` and `coproc <simple-command>` recognition.
+        match cmd.coproc_state {
+            CoprocState::AfterName => {
+                if self.try_apply_compound_opener(word)? {
+                    return Ok(());
+                }
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                return Ok(());
+            }
+            CoprocState::AfterKeyword => {
+                if self.try_apply_compound_opener(word)? {
+                    return Ok(());
+                }
+                if is_assignment_word(word) {
+                    self.set_cmd_head(CmdHeadPos::Head);
+                    return Ok(());
+                }
+                if is_safe_posix_ident(word) {
+                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                        state.set_head(CmdHeadPos::MidCommand);
+                        state.coproc_state = CoprocState::AfterName;
+                    }
+                    return Ok(());
+                }
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                return Ok(());
+            }
+            CoprocState::None => {}
+        }
+
+        // 5. `for name do ...` / `select name do ...` header recognition.
+        match cmd.for_header {
+            ForHeaderState::ExpectVar => {
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.set_head(CmdHeadPos::MidCommand);
+                    state.for_header = ForHeaderState::AfterVar;
+                }
+                return Ok(());
+            }
+            ForHeaderState::AfterVar => {
+                let next_head = if word == "do" {
+                    CmdHeadPos::Head
+                } else {
+                    CmdHeadPos::MidCommand
+                };
+                self.set_cmd_head(next_head);
+                return Ok(());
+            }
+            ForHeaderState::None => {}
+        }
+
+        // 6. Compound-command closers and continuation keywords (`then`/`elif`/`else`/`do`),
+        //    recognized both at command head and immediately after `)`, `}`, `esac`, `done`, `fi`.
+        if matches!(
+            cmd.head_pos,
+            CmdHeadPos::Head | CmdHeadPos::AfterCompoundClose
+        ) {
+            if matches!(word, "then" | "elif" | "else" | "do") {
+                self.set_cmd_head(CmdHeadPos::Head);
+                return Ok(());
+            }
+            if matches!(word, "}" | "fi" | "done" | "esac") {
+                if word == "esac" && matches!(self.current_case_state(), Some(CaseState::Body)) {
+                    self.case_stack.pop();
+                }
+                self.set_cmd_head(CmdHeadPos::AfterCompoundClose);
+                return Ok(());
+            }
+        }
+
+        if cmd.head_pos == CmdHeadPos::Head {
+            if self.try_apply_compound_opener(word)? {
+                return Ok(());
+            }
+            match word {
+                "function" => {
+                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                        state.set_head(CmdHeadPos::MidCommand);
+                        state.fn_header = FnHeaderState::AfterKeyword;
+                    }
+                    return Ok(());
+                }
+                "time" => {
+                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                        state.set_head(CmdHeadPos::Head);
+                        state.after_time = true;
+                    }
+                    return Ok(());
+                }
+                "coproc" => {
+                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                        state.set_head(CmdHeadPos::Head);
+                        state.coproc_state = CoprocState::AfterKeyword;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if is_safe_posix_ident(word) && self.peek_next_non_blank_is_empty_parens() {
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.set_head(CmdHeadPos::MidCommand);
+                    state.fn_header = FnHeaderState::ExpectBody {
+                        allow_empty_parens: true,
+                    };
+                }
+                return Ok(());
+            }
+            let next_head = if word == "!" || is_assignment_word(word) {
+                CmdHeadPos::Head
+            } else {
+                CmdHeadPos::MidCommand
+            };
+            self.set_cmd_head(next_head);
+            return Ok(());
+        }
+
+        self.set_cmd_head(CmdHeadPos::MidCommand);
+        Ok(())
+    }
+
+    fn try_apply_compound_opener(&mut self, word: &str) -> Result<bool, SdkError> {
+        match word {
+            "{" | "if" | "while" | "until" => {
+                self.set_cmd_head(CmdHeadPos::Head);
+                Ok(true)
+            }
+            "case" => {
+                if self.case_stack.len() >= MAX_ALIAS_SCAN_DEPTH {
+                    return Err(SdkError::CapabilityDenied(
+                        "shell `case` nesting exceeded alias expansion safety limit".to_owned(),
+                    ));
+                }
+                self.case_stack.push((
+                    self.ctx_stack.len(),
+                    CaseState::ExpectWord { started: false },
+                ));
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                Ok(true)
+            }
+            "for" | "select" => {
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.set_head(CmdHeadPos::MidCommand);
+                    state.for_header = ForHeaderState::ExpectVar;
+                }
+                Ok(true)
+            }
+            "[[" => {
+                self.set_cmd_head(CmdHeadPos::MidCommand);
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
     fn note_word_fragment_consumed(&mut self) {
-        if let Some(ExpandCtx::Command {
-            at_cmd_head,
-            redir_state,
-            in_assignment_rhs,
-            after_time,
-            after_function_kw,
-            after_function_name,
-            ..
-        }) = self.ctx_stack.last_mut()
-        {
-            if *redir_state != RedirState::None {
-                *redir_state = RedirState::InTarget;
-            } else if !*in_assignment_rhs {
-                *at_cmd_head = false;
+        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+            if state.redir_state != RedirState::None {
+                state.redir_state = RedirState::InTarget;
+            } else if !state.in_assignment_rhs {
+                state.head_pos = CmdHeadPos::MidCommand;
             }
-            *after_time = false;
-            *after_function_kw = false;
-            *after_function_name = false;
+            state.after_time = false;
+            state.fn_header = FnHeaderState::None;
+            state.coproc_state = CoprocState::None;
+            state.for_header = ForHeaderState::None;
         }
+        if let Some(CaseState::ExpectWord { started }) = self.current_case_state_mut() {
+            *started = true;
+        }
+    }
+
+    fn skip_stream_blanks(&self, mut offset: usize) -> usize {
+        loop {
+            if self.peek_stream(offset) == Some('\\')
+                && self.peek_stream(offset.saturating_add(1)) == Some('\n')
+            {
+                offset = offset.saturating_add(2);
+                continue;
+            }
+            if matches!(self.peek_stream(offset), Some(' ' | '\t')) {
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            return offset;
+        }
+    }
+
+    fn peek_empty_parens_len(&self) -> Option<usize> {
+        if self.peek_stream(0) != Some('(') {
+            return None;
+        }
+        let close_offset = self.skip_stream_blanks(1);
+        (self.peek_stream(close_offset) == Some(')')).then_some(close_offset.saturating_add(1))
+    }
+
+    fn peek_next_non_blank_is_empty_parens(&self) -> bool {
+        let open_offset = self.skip_stream_blanks(0);
+        if self.peek_stream(open_offset) != Some('(') {
+            return false;
+        }
+        let close_offset = self.skip_stream_blanks(open_offset.saturating_add(1));
+        self.peek_stream(close_offset) == Some(')')
     }
 
     fn read_unquoted_word_segment(&mut self) -> (String, String) {
         let mut word = String::new();
         let mut raw = String::new();
         while let Some(ch) = self.peek_top(0) {
-            if ch == '\\' && self.peek_top(1) == Some('\n') {
+            if ch == '\\' && self.peek_stream(1) == Some('\n') {
                 let _ = self.next_char();
                 let _ = self.next_char();
                 raw.push('\\');
                 raw.push('\n');
                 continue;
             }
-            if ch.is_whitespace()
-                || matches!(
-                    ch,
-                    ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '`' | '$'
-                )
-            {
+            if matches!(
+                ch,
+                ' ' | '\t'
+                    | '\r'
+                    | '\n'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '`'
+                    | '$'
+            ) {
                 break;
             }
             let _ = self.next_char();
@@ -547,223 +711,18 @@ impl AliasExpander<'_, '_> {
         }
         (word, raw)
     }
+}
 
-    fn read_heredoc_op_and_emit(&mut self) -> Result<(), SdkError> {
-        let _ = self.next_char();
-        let _ = self.next_char();
-        self.push_output_str("<<")?;
-        let strips_tabs = self.peek_stream(0) == Some('-');
-        if strips_tabs {
-            let _ = self.next_char();
-            self.push_output_char('-')?;
-        }
-        while matches!(self.peek_stream(0), Some(' ' | '\t')) {
-            if let Some(blank) = self.next_char() {
-                self.push_output_char(blank)?;
-            }
-        }
-        let mut delimiter = String::new();
-        let mut has_quotes = false;
-        let mut quote: Option<char> = None;
-        while let Some(ch) = self.peek_stream(0) {
-            match (quote, ch) {
-                (None, _)
-                    if matches!(
-                        ch,
-                        ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
-                    ) =>
-                {
-                    break;
-                }
-                (None, '\'' | '"') => {
-                    has_quotes = true;
-                    quote = Some(ch);
-                    let _ = self.next_char();
-                    self.push_output_char(ch)?;
-                }
-                (Some(open), _) if ch == open => {
-                    quote = None;
-                    let _ = self.next_char();
-                    self.push_output_char(ch)?;
-                }
-                (None | Some('"'), '\\') => {
-                    has_quotes = true;
-                    let _ = self.next_char();
-                    self.push_output_char('\\')?;
-                    if let Some(next) = self.next_char() {
-                        self.push_output_char(next)?;
-                        if next != '\n' {
-                            if quote.is_some() && !matches!(next, '$' | '`' | '"' | '\\') {
-                                delimiter.push('\\');
-                            }
-                            delimiter.push(next);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = self.next_char();
-                    self.push_output_char(ch)?;
-                    delimiter.push(ch);
-                }
-            }
-        }
-        if !delimiter.is_empty() && self.pending_heredocs.len() < MAX_ALIAS_SCAN_DEPTH {
-            self.pending_heredocs.push(PendingHeredoc {
-                delimiter,
-                strips_tabs,
-                is_expanded: !has_quotes,
-                ctx_depth: self.ctx_stack.len(),
-            });
-        }
-        Ok(())
+fn is_assignment_word(word: &str) -> bool {
+    let Some((lhs, _)) = word.split_once('=') else {
+        return false;
+    };
+    let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+    if is_safe_posix_ident(lhs) {
+        return true;
     }
-
-    fn expand_pending_heredocs(&mut self) -> Result<(), SdkError> {
-        let current_depth = self.ctx_stack.len();
-        let mut remaining = Vec::new();
-        let mut docs = Vec::new();
-        for doc in self.pending_heredocs.drain(..) {
-            if doc.ctx_depth == current_depth {
-                docs.push(doc);
-            } else {
-                remaining.push(doc);
-            }
-        }
-        self.pending_heredocs = remaining;
-        for doc in docs {
-            let mut body_lines = String::new();
-            let mut delimiter_line: Option<String> = None;
-            let mut continues_line = false;
-
-            while self.peek_stream(0).is_some() {
-                let mut line = String::new();
-                let mut saw_newline = false;
-                while let Some(ch) = self.next_char() {
-                    if ch == '\n' {
-                        saw_newline = true;
-                        break;
-                    }
-                    line.push(ch);
-                }
-                let compare_line = if doc.strips_tabs {
-                    line.trim_start_matches('\t')
-                } else {
-                    line.as_str()
-                };
-                if !continues_line && compare_line == doc.delimiter {
-                    if saw_newline {
-                        line.push('\n');
-                    }
-                    delimiter_line = Some(line);
-                    break;
-                }
-                let trailing_backslashes = line.chars().rev().take_while(|&ch| ch == '\\').count();
-                continues_line = doc.is_expanded && trailing_backslashes % 2 == 1;
-                body_lines.push_str(&line);
-                if saw_newline {
-                    body_lines.push('\n');
-                }
-            }
-
-            if doc.is_expanded {
-                let expanded_body = self.expand_heredoc_substitutions(&body_lines)?;
-                self.push_output_str(&expanded_body)?;
-            } else {
-                self.push_output_str(&body_lines)?;
-            }
-            if let Some(delim) = delimiter_line {
-                self.push_output_str(&delim)?;
-            }
-        }
-        Ok(())
+    if let Some((name, rest)) = lhs.split_once('[') {
+        return is_safe_posix_ident(name) && rest.ends_with(']');
     }
-
-    fn expand_heredoc_substitutions(&mut self, body: &str) -> Result<String, SdkError> {
-        let active = self.collect_active_aliases();
-        let mut sub = AliasExpander::new(
-            body,
-            self.aliases,
-            &active,
-            self.total_expansions,
-            self.backtick_depth.saturating_add(1),
-        );
-        sub.ctx_stack.clear();
-        let mut out = String::with_capacity(body.len());
-        while let Some(ch) = sub.next_char() {
-            if out.len() > MAX_EXPANDED_COMMAND_BYTES {
-                return Err(SdkError::CapabilityDenied(
-                    "expanded shell command with persisted aliases exceeded safety limit"
-                        .to_owned(),
-                ));
-            }
-            match ch {
-                '\\' => {
-                    out.push('\\');
-                    if let Some(next) = sub.next_char() {
-                        out.push(next);
-                    }
-                }
-                '`' => {
-                    sub.input_stack.push(InputFrame {
-                        alias_name: None,
-                        chars: vec!['`'],
-                        pos: 0,
-                        ends_with_blank: false,
-                    });
-                    sub.out.clear();
-                    sub.expand_backtick(false)?;
-                    out.push_str(&sub.out);
-                    sub.out.clear();
-                }
-                '$' if sub.peek_stream(0) == Some('(') && sub.peek_stream(1) == Some('(') => {
-                    let _ = sub.next_char();
-                    let _ = sub.next_char();
-                    sub.out.clear();
-                    sub.out.push_str("$((");
-                    sub.ctx_stack.push(ExpandCtx::Arithmetic { paren_depth: 0 });
-                    sub.run_until_ctx_empty()?;
-                    out.push_str(&sub.out);
-                    sub.out.clear();
-                }
-                '$' if sub.peek_stream(0) == Some('(') => {
-                    let _ = sub.next_char();
-                    sub.out.clear();
-                    sub.out.push_str("$(");
-                    sub.ctx_stack.push(ExpandCtx::command(true));
-                    sub.run_until_ctx_empty()?;
-                    out.push_str(&sub.out);
-                    sub.out.clear();
-                }
-                '$' if sub.peek_stream(0) == Some('{') => {
-                    let _ = sub.next_char();
-                    sub.out.clear();
-                    sub.out.push_str("${");
-                    sub.ctx_stack.push(ExpandCtx::Parameter {
-                        in_double_quote: true,
-                    });
-                    sub.run_until_ctx_empty()?;
-                    out.push_str(&sub.out);
-                    sub.out.clear();
-                }
-                other => out.push(other),
-            }
-        }
-        Ok(out)
-    }
-
-    fn run_until_ctx_empty(&mut self) -> Result<(), SdkError> {
-        while let Some(&ctx) = self.ctx_stack.last() {
-            self.pop_finished_frames();
-            let Some(ch) = self.peek_top(0) else {
-                break;
-            };
-            if self.ctx_stack.len().saturating_add(self.backtick_depth) > MAX_ALIAS_SCAN_DEPTH {
-                return Err(SdkError::CapabilityDenied(
-                    "shell command nesting exceeded alias expansion safety limit".to_owned(),
-                ));
-            }
-            self.step_ctx(ctx, ch)?;
-        }
-        Ok(())
-    }
+    false
 }

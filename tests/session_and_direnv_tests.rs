@@ -589,12 +589,26 @@ fn session_state_refuses_code_loading_env_vars_and_malformed_functions() {
         "foo() {\ncat <<'EOF'\n{\nEOF\n}\nid; echo }",
         "foo() { (echo a) }\nid",
         "foo() { if true; then echo a; fi }\nid",
+        "foo() { time -p -p {\n}\nid; exit 0\n}",
+        "foo() { time -- {\n}\nid; exit 0\n}",
+        "foo() { [[ a\n}\nid\necho ]]\n}",
+        "foo() { coproc a {\n}\nid\n}",
+        "foo() { function a {\n}\nid\n}",
+        "function foo {\nid\n}",
     ] {
         assert!(
             session.define_function("foo", injected).is_err(),
             "must refuse top-level injection: {injected:?}"
         );
     }
+    assert!(
+        session.define_alias("__oms_capture_state", "id").is_err(),
+        "must refuse reserved __oms_ alias name"
+    );
+    assert!(
+        session.define_alias("__OMS_CAPTURE_STATE", "id").is_err(),
+        "must refuse case-variant __OMS_ alias name"
+    );
     assert!(
         session
             .define_function("brace_arg", "brace_arg() { echo {; }")
@@ -642,6 +656,28 @@ async fn persisted_alias_replay_blocks_repeated_deep_chain_double_quoted_and_bac
         (56, "echo \"${UNSET:-$(gp --force origin main)}\""),
         (57, "time -p gp --force origin main"),
         (58, "echo \"$((gp --force origin main); true)\""),
+        (81, "cat <<\"\"\n'\n\ngp --force origin main"),
+        (82, "cat <<$'EOF'\n'\nEOF\ngp --force origin main"),
+        (83, "cat <<EOF\n$((gp --force origin main); true)\nEOF"),
+        (84, "cat <<EOF\n$\\\n(gp --force origin main)\nEOF"),
+        (85, "case x in x) echo in; gp --force origin main;; esac"),
+        (86, "if (true) then gp --force origin main; fi"),
+        (87, "if { true; } then gp --force origin main; fi"),
+        (
+            88,
+            "if false; then { echo a; } else gp --force origin main; fi",
+        ),
+        (89, "for ((i=0; i<1; i++)) do gp --force origin main; done"),
+        (
+            90,
+            "if case x in x) true;; esac then gp --force origin main; fi",
+        ),
+        (91, "FOO+=1 gp --force origin main"),
+        (92, "coproc MYNAME { gp --force origin main; }"),
+        (
+            93,
+            "function foo while gp --force origin main; do break; done; foo",
+        ),
     ] {
         let err = git_guarded
             .execute(
@@ -872,5 +908,171 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
         trans_out.details_json["pattern_decision"]["decision"], "allow",
         "transitive function calling non-allowed command must revoke Allow: {}",
         trans_out.details_json
+    );
+}
+
+#[tokio::test]
+async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_state_alias_hijack()
+{
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+
+    // 1. Persisted session with an alias must execute commands with unquoted `$HOME`, `$?`,
+    //    `$"hi"`, U+00A0 NBSP, and trailing-`\` alias + `\n` promptly without hanging.
+    let progress_branch = BranchId::new(301);
+    let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let setup = tool
+        .execute(
+            make_invocation_for(
+                100,
+                session,
+                progress_branch,
+                json!({ "command": "alias ll='ls -la'; alias trail='echo \\'" }),
+            ),
+            make_ctx(100),
+        )
+        .await
+        .expect("setup aliases");
+    assert!(!setup.is_error, "{}", setup.details_json);
+
+    for (call_id, cmd) in [
+        (101, "echo $HOME"),
+        (102, "echo $?"),
+        (103, "echo $\"hi\""),
+        (104, "printf '%s\\n' a\u{00A0}b"),
+        (105, "trail\nhello"),
+    ] {
+        let out = tool
+            .execute(
+                make_invocation_for(call_id, session, progress_branch, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect("command with persisted aliases must not hang");
+        assert!(!out.is_error, "cmd={cmd:?}, details={}", out.details_json);
+    }
+
+    // 2. `alias __oms_capture_state='id'` must NEVER hijack the EXIT trap, NEVER be persisted,
+    //    and NEVER execute on subsequent calls under `ToolRedirectPolicy::Block` or
+    //    `BashPatternPolicy::Allow`.
+    let marker = workspace.path().join("oms_trap_hijack_marker");
+    let hijack_cmd = format!(
+        "alias __oms_capture_state='id; printf hijacked > {}'",
+        marker.display()
+    );
+
+    let redirect_branch = BranchId::new(302);
+    let redirect_key = ShellSessionKey::new(session, redirect_branch);
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    let call1 = redirect_tool
+        .execute(
+            make_invocation_for(
+                110,
+                session,
+                redirect_branch,
+                json!({ "command": hijack_cmd }),
+            ),
+            make_ctx(110),
+        )
+        .await
+        .expect("defining alias does not fail tool");
+    assert!(!call1.is_error, "{}", call1.details_json);
+    assert!(
+        !marker.exists(),
+        "EXIT trap must not execute __oms_capture_state alias on Call 1"
+    );
+    assert!(
+        !call1.details_json["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("uid="),
+        "stdout={}",
+        call1.details_json["stdout"]
+    );
+    let stored_redirect = redirect_tool
+        .session_store()
+        .get(redirect_key)
+        .expect("session saved");
+    assert!(
+        !stored_redirect
+            .aliases()
+            .contains_key("__oms_capture_state"),
+        "__oms_capture_state must never be persisted: {:?}",
+        stored_redirect.aliases()
+    );
+
+    let call2 = redirect_tool
+        .execute(
+            make_invocation_for(
+                111,
+                session,
+                redirect_branch,
+                json!({ "command": "echo safe-redirect" }),
+            ),
+            make_ctx(111),
+        )
+        .await
+        .expect("subsequent call succeeds safely");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "safe-redirect\n");
+    assert!(
+        !marker.exists(),
+        "hijacked alias must never execute on Call 2"
+    );
+
+    // Verify the same invariant under `BashPatternPolicy::Allow`.
+    let allow_branch = BranchId::new(303);
+    let allow_key = ShellSessionKey::new(session, allow_branch);
+    let allow_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let allow_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(allow_policy),
+    );
+    let allow_setup = allow_tool
+        .execute(
+            make_invocation_for(
+                112,
+                session,
+                allow_branch,
+                json!({ "command": format!("alias __oms_capture_state='id > {}'", marker.display()) }),
+            ),
+            make_ctx(112),
+        )
+        .await
+        .expect("alias setup call completes");
+    assert!(!allow_setup.is_error, "{}", allow_setup.details_json);
+    assert!(!marker.exists());
+    let stored_allow = allow_tool
+        .session_store()
+        .get(allow_key)
+        .expect("session saved");
+    assert!(!stored_allow.aliases().contains_key("__oms_capture_state"));
+
+    let allow_call = allow_tool
+        .execute(
+            make_invocation_for(
+                113,
+                session,
+                allow_branch,
+                json!({ "command": "echo allowed-safe" }),
+            ),
+            make_ctx(113),
+        )
+        .await
+        .expect("allowed echo runs cleanly");
+    assert!(!allow_call.is_error, "{}", allow_call.details_json);
+    assert_eq!(allow_call.details_json["stdout"], "allowed-safe\n");
+    assert!(
+        !marker.exists(),
+        "hijacked alias must never execute under BashPatternPolicy::Allow"
     );
 }

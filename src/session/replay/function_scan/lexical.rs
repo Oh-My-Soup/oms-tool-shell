@@ -1,5 +1,5 @@
-//! Lexical word, quote, expansion, `[[ ... ]]`, arithmetic, and here-document scanners
-//! for POSIX/Bash function brace validation.
+//! Lexical word, quote, expansion, arithmetic, and here-document scanners
+//! for POSIX function brace validation.
 
 use super::{
     BraceScanner, MAX_FUNCTION_SCAN_DEPTH, MAX_FUNCTION_SCAN_HEREDOCS, PendingHeredoc, ScannedWord,
@@ -414,56 +414,6 @@ impl BraceScanner<'_> {
         };
         self.depth = self.depth.saturating_sub(1);
         res
-    }
-
-    pub(super) fn scan_double_bracket(&mut self) -> Result<(), &'static str> {
-        let mut paren_depth = 0usize;
-        loop {
-            self.skip_horizontal_blanks();
-            let Some(ch) = self.peek(0) else {
-                return Err("has an unclosed `[[ ... ]]` test expression");
-            };
-            match ch {
-                '\n' => {
-                    self.idx = self.idx.saturating_add(1);
-                }
-                '(' => {
-                    paren_depth = paren_depth.saturating_add(1);
-                    self.idx = self.idx.saturating_add(1);
-                }
-                ')' => {
-                    let Some(next_depth) = paren_depth.checked_sub(1) else {
-                        return Err("has unmatched `)` inside `[[ ... ]]`");
-                    };
-                    paren_depth = next_depth;
-                    self.idx = self.idx.saturating_add(1);
-                }
-                '&' if self.peek(1) == Some('&') => {
-                    self.idx = self.idx.saturating_add(2);
-                }
-                '|' if self.peek(1) == Some('|') => {
-                    self.idx = self.idx.saturating_add(2);
-                }
-                ';' | '&' | '|' => {
-                    return Err("contains invalid operator inside `[[ ... ]]`");
-                }
-                '<' | '>' => {
-                    if ch == '<' && self.peek(1) == Some('<') {
-                        return Err("contains invalid `<<` inside `[[ ... ]]`");
-                    }
-                    self.idx = self.idx.saturating_add(1);
-                }
-                _ => {
-                    let word = self.read_word()?;
-                    if !word.has_quoting && word.text == "]]" {
-                        if paren_depth != 0 {
-                            return Err("has unbalanced `(` inside `[[ ... ]]`");
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-        }
     }
 
     pub(super) fn read_heredoc_op(

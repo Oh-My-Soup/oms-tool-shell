@@ -502,6 +502,7 @@ impl<'a> Scanner<'a> {
                 if self.open_cases.last() == Some(&level) {
                     self.open_cases.pop();
                 }
+                self.keyword_place = KeywordPlace::Command;
             }
             "time" | "coproc" | "function" => self.keyword_place = KeywordPlace::AfterPrefix,
             "for" | "select" => self.keyword_place = KeywordPlace::LoopName,

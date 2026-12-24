@@ -582,7 +582,9 @@ impl ShellSessionState {
         script.push_str("  } > \"$__oms_state_file\" 2>/dev/null || true\n");
         script.push_str("  exit \"$__oms_ec\"\n");
         script.push_str("}\n");
-        script.push_str("trap '__oms_capture_state' EXIT\n");
+        // Backslash-escape the trap target so a user-defined alias named `__oms_capture_state`
+        // cannot hijack the EXIT trap when `shopt -s expand_aliases` is active.
+        script.push_str("trap '\\__oms_capture_state' EXIT\n");
         // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
         script.push_str("shopt -s expand_aliases 2>/dev/null || true\n");
         script.push_str(&self.replay_aliases_preamble());
@@ -674,7 +676,7 @@ impl ShellSessionState {
             if is_ephemeral_env_var(&key)
                 || is_sandbox_protected_env_var(&key)
                 || is_code_loading_env_var(&key)
-                || key.starts_with("__oms_")
+                || is_reserved_oms_name(&key)
             {
                 continue;
             }
@@ -701,7 +703,8 @@ impl ShellSessionState {
             if self.aliases.len() >= self.limits.max_aliases {
                 break;
             }
-            if is_safe_alias_name(&name)
+            if !is_reserved_oms_name(&name)
+                && is_safe_alias_name(&name)
                 && !body.contains('\0')
                 && detect_blocked_control_chars(&body).is_none()
             {
@@ -714,7 +717,8 @@ impl ShellSessionState {
         if parsed.saw_function_dump {
             self.functions.clear();
             for (name, definition) in parsed.functions {
-                if name.starts_with("__oms_") || self.functions.len() >= self.limits.max_functions {
+                if is_reserved_oms_name(&name) || self.functions.len() >= self.limits.max_functions
+                {
                     continue;
                 }
                 if definition.len() <= self.limits.max_function_body_bytes {
@@ -725,7 +729,7 @@ impl ShellSessionState {
             }
         } else {
             for (name, definition) in extract_posix_function_definitions(executed_command) {
-                if name.starts_with("__oms_") {
+                if is_reserved_oms_name(&name) {
                     continue;
                 }
                 if definition.len() <= self.limits.max_function_body_bytes
@@ -855,9 +859,16 @@ pub fn is_safe_posix_ident(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// Returns `true` if `name` uses the reserved internal `__oms_` prefix (case-insensitive).
+pub(crate) fn is_reserved_oms_name(name: &str) -> bool {
+    name.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("__oms_"))
+}
+
 pub(crate) fn is_safe_alias_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
+        && !is_reserved_oms_name(name)
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))

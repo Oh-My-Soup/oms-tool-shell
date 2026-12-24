@@ -382,6 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_parser_drops_reserved_oms_aliases_and_preserves_regular_aliases() {
+        let nonce = generate_snapshot_nonce();
+        let cwd_m = state_marker("CWD", &nonce);
+        let env_m = state_marker("ENV", &nonce);
+        let alias_m = state_marker("ALIAS", &nonce);
+        let funcs_m = state_marker("FUNCS", &nonce);
+        let footer_m = state_marker("END", &nonce);
+
+        let snapshot = format!(
+            "{cwd_m}\n/tmp/work\n{env_m}\n{alias_m}\n\
+             alias __oms_capture_state='id'\n\
+             alias __OMS_CAPTURE_STATE='id'\n\
+             alias __oms_custom='echo hi'\n\
+             alias ll='ls -la'\n\
+             {funcs_m}\n{footer_m}\n"
+        );
+        let parsed = parse_state_snapshot(&snapshot, &nonce).expect("parse snapshot");
+        assert!(!parsed.aliases.contains_key("__oms_capture_state"));
+        assert!(!parsed.aliases.contains_key("__OMS_CAPTURE_STATE"));
+        assert!(!parsed.aliases.contains_key("__oms_custom"));
+        assert_eq!(parsed.aliases.get("ll").map(String::as_str), Some("ls -la"));
+    }
+
+    #[test]
     fn posix_fallback_extraction_strips_top_level_code_after_brace_arg_or_heredoc() {
         let from_arg = extract_posix_function_definitions("foo() { echo {; }; id; echo }");
         assert_eq!(

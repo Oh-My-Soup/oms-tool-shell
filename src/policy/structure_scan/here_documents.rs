@@ -1,6 +1,7 @@
 //! Here-documents of a command line: their delimiters, and their bodies on the lines below.
 
 use super::{NestedPayload, PayloadSource, ScanFrame, Scanner, ends_word, without_continuations};
+use crate::policy::tokenizer::read_ansi_quote;
 
 /// A here-document whose body begins after the end of the line.
 pub(super) struct PendingHereDocument {
@@ -35,6 +36,22 @@ impl<'a> Scanner<'a> {
         while let Some(ch) = self.peek(0) {
             match (quote, ch) {
                 (None, _) if ends_word(ch) => break,
+                (None, '$') if self.peek(1) == Some('\'') => {
+                    has_quotes = true;
+                    self.take(2);
+                    let rest = self.chars.get(self.pos..).unwrap_or_default();
+                    let (consumed, has_ambiguous) = read_ansi_quote(rest, &mut delimiter);
+                    let closed =
+                        consumed > 0 && rest.get(consumed.saturating_sub(1)) == Some(&'\'');
+                    self.scan.has_unclear_end |= !closed || has_ambiguous;
+                    self.take(consumed);
+                    continue;
+                }
+                (None, '$') if self.peek(1) == Some('"') => {
+                    has_quotes = true;
+                    self.take(1);
+                    continue;
+                }
                 (None, '\'' | '"') => {
                     has_quotes = true;
                     quote = Some(ch);
