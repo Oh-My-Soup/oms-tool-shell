@@ -112,7 +112,13 @@ impl AliasExpander<'_, '_> {
                         push_frame(frames, LookaheadFrame::DoubleQuote)?;
                         *offset = offset.saturating_add(1);
                     }
-                    ('\'', _) if !in_dq => {
+                    ('\'', _) if in_dq => {
+                        return Err(SdkError::CapabilityDenied(
+                            "single quotes inside double-quoted `${...}` are disallowed while persistent shell aliases are active"
+                                .to_owned(),
+                        ));
+                    }
+                    ('\'', _) => {
                         push_frame(frames, LookaheadFrame::SingleQuote)?;
                         *offset = offset.saturating_add(1);
                     }
@@ -120,7 +126,13 @@ impl AliasExpander<'_, '_> {
                         push_frame(frames, LookaheadFrame::Backtick)?;
                         *offset = offset.saturating_add(1);
                     }
-                    ('$', Some('\'')) if !in_dq => {
+                    ('$', Some('\'')) if in_dq => {
+                        return Err(SdkError::CapabilityDenied(
+                            "ANSI-C `$'...'` quotes inside double-quoted `${...}` are disallowed while persistent shell aliases are active"
+                                .to_owned(),
+                        ));
+                    }
+                    ('$', Some('\'')) => {
                         push_frame(frames, LookaheadFrame::AnsiSingleQuote)?;
                         *offset = offset.saturating_add(2);
                     }
@@ -170,7 +182,19 @@ impl AliasExpander<'_, '_> {
                     }
                     return Ok(true);
                 }
+                if at_start && self.stream_matches_keyword(*offset, "case") {
+                    return Err(SdkError::CapabilityDenied(
+                        "`case` inside command substitution within arithmetic or array subscript is disallowed while persistent shell aliases are active"
+                            .to_owned(),
+                    ));
+                }
                 match (ch, next) {
+                    ('<', Some('<')) if self.peek_stream(offset.saturating_add(2)) != Some('<') => {
+                        return Err(SdkError::CapabilityDenied(
+                            "here-documents inside command or process substitutions are disallowed while persistent shell aliases are active"
+                                .to_owned(),
+                        ));
+                    }
                     ('\\', Some(_)) => {
                         *word_pos = WordPos::Mid;
                         *offset = offset.saturating_add(2);
@@ -451,6 +475,18 @@ impl AliasExpander<'_, '_> {
                     )?;
                     offset = offset.saturating_add(2);
                 }
+                ('(' | ')', _) => {
+                    return Err(SdkError::CapabilityDenied(
+                        "unquoted parentheses inside array subscript are disallowed while persistent shell aliases are active"
+                            .to_owned(),
+                    ));
+                }
+                ('<', Some('<')) => {
+                    return Err(SdkError::CapabilityDenied(
+                        "`<<` inside array subscript is disallowed while persistent shell aliases are active"
+                            .to_owned(),
+                    ));
+                }
                 ('[', _) => {
                     bracket_depth = bracket_depth.saturating_add(1);
                     offset = offset.saturating_add(1);
@@ -476,6 +512,20 @@ impl AliasExpander<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    fn stream_matches_keyword(&self, offset: usize, keyword: &str) -> bool {
+        let mut cursor = offset;
+        for expected in keyword.chars() {
+            if self.peek_stream(cursor) != Some(expected) {
+                return false;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        matches!(
+            self.peek_stream(cursor),
+            None | Some(' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+        )
     }
 }
 

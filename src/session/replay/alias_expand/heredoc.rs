@@ -218,9 +218,13 @@ impl AliasExpander<'_, '_> {
             } else {
                 self.push_output_str(&body_lines)?;
             }
-            if let Some(delim) = delimiter_line {
-                self.push_output_str(&delim)?;
-            }
+            let Some(delim) = delimiter_line else {
+                return Err(SdkError::CapabilityDenied(
+                    "unterminated here-document while persistent shell aliases are active"
+                        .to_owned(),
+                ));
+            };
+            self.push_output_str(&delim)?;
         }
         Ok(())
     }

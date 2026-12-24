@@ -303,11 +303,11 @@ impl<'a> Scanner<'a> {
                 if self.take_escaped(ch) || self.open_expansion(ch) {
                     return;
                 }
-                if ch == '$' && self.peek(1) == Some('[') {
+                if ch == '$' && self.peek_after_continuations(1) == Some('[') {
                     // Legacy `$[…]` arithmetic can pair inner quotes in bash while POSIX shells
                     // keep it literal.
                     self.scan.has_unclear_end = true;
-                    self.take(2);
+                    self.take_continued_pair();
                     return;
                 }
                 if ch == '"' && frame == Some(ScanFrame::DoubleQuote) {
@@ -375,9 +375,9 @@ impl<'a> Scanner<'a> {
         if self.take_escaped(ch) || self.open_expansion(ch) {
             return;
         }
-        if ch == '$' && self.peek(1) == Some('[') {
+        if ch == '$' && self.peek_after_continuations(1) == Some('[') {
             self.scan.has_unclear_end = true;
-            self.take(2);
+            self.take_continued_pair();
             return;
         }
         // Shells disagree on whether these begin a quote and a comment in arithmetic.
@@ -528,14 +528,14 @@ impl<'a> Scanner<'a> {
                 self.scan.has_unclear_end |= ch == '\'' && self.is_in_unclear_parens();
                 self.open_quote(ch);
             }
-            '$' if self.peek(1) == Some('\'') => {
+            '$' if self.peek_after_continuations(1) == Some('\'') => {
                 self.scan.has_unclear_end |= self.is_in_unclear_parens();
                 self.open_ansi_quote();
             }
-            '$' if self.peek(1) == Some('[') => {
+            '$' if self.peek_after_continuations(1) == Some('[') => {
                 // Old arithmetic in some shells, and text in others.
                 self.scan.has_unclear_end = true;
-                self.take(2);
+                self.take_continued_pair();
             }
             '#' if is_word_start => {
                 self.scan.has_unclear_end |= self.is_in_unclear_parens();
@@ -548,14 +548,17 @@ impl<'a> Scanner<'a> {
                 self.is_word_start = true;
                 self.take(1);
             }
-            '<' | '>' if self.peek(1) == Some('(') => {
-                self.open_substitution(2);
+            '<' | '>' if self.peek_after_continuations(1) == Some('(') => {
+                self.open_substitution();
             }
-            '<' if self.peek(1) == Some('<') && self.peek(2) == Some('<') => {
+            '<' if self.is_here_string_start() => {
                 self.is_word_start = true;
-                self.take(3);
+                self.take_continued_pair();
+                let continued = self.consume_continuations();
+                self.scan.has_unclear_end |= continued;
+                self.take(1);
             }
-            '<' if self.peek(1) == Some('<') && !self.is_in_arithmetic() => {
+            '<' if self.peek_after_continuations(1) == Some('<') && !self.is_in_arithmetic() => {
                 self.scan.has_unclear_end |= self.is_in_unclear_parens();
                 self.open_here_document();
             }
@@ -642,19 +645,29 @@ impl<'a> Scanner<'a> {
             ';' => {
                 self.end_pipeline();
                 // `;&` in a `case` starts no background job.
-                self.pos += if self.peek(1) == Some('&') { 2 } else { 1 };
+                let next_off = self.skip_continuations_from(1);
+                if self.peek(next_off) == Some('&') {
+                    self.scan.has_unclear_end |= next_off > 1;
+                    self.pos += next_off + 1;
+                } else {
+                    self.pos += 1;
+                }
             }
-            '|' if self.peek(1) == Some('|') => {
+            '|' if self.peek_after_continuations(1) == Some('|') => {
                 self.end_pipeline();
-                self.pos += 2;
+                let next_off = self.skip_continuations_from(1);
+                self.scan.has_unclear_end |= next_off > 1;
+                self.pos += next_off + 1;
             }
             '|' => {
                 self.end_stage();
                 self.pos += if self.peek(1) == Some('&') { 2 } else { 1 };
             }
-            '&' if self.peek(1) == Some('&') => {
+            '&' if self.peek_after_continuations(1) == Some('&') => {
                 self.end_pipeline();
-                self.pos += 2;
+                let next_off = self.skip_continuations_from(1);
+                self.scan.has_unclear_end |= next_off > 1;
+                self.pos += next_off + 1;
             }
             '&' if self.peek(1) == Some('>') => {
                 self.scan.has_output_redirection = true;
@@ -708,6 +721,39 @@ impl<'a> Scanner<'a> {
         self.peek(0) == Some('\\') && self.peek(1) == Some('\n')
     }
 
+    pub(super) fn skip_continuations_from(&self, mut offset: usize) -> usize {
+        while self.peek(offset) == Some('\\') && self.peek(offset.saturating_add(1)) == Some('\n') {
+            offset = offset.saturating_add(2);
+        }
+        offset
+    }
+
+    pub(super) fn peek_after_continuations(&self, offset: usize) -> Option<char> {
+        self.peek(self.skip_continuations_from(offset))
+    }
+
+    pub(super) fn consume_continuations(&mut self) -> bool {
+        let mut skipped = false;
+        while self.continues_line() {
+            self.pos += 2;
+            skipped = true;
+        }
+        skipped
+    }
+
+    pub(super) fn take_continued_pair(&mut self) {
+        self.take(1);
+        let continued = self.consume_continuations();
+        self.scan.has_unclear_end |= continued;
+        self.take(1);
+    }
+
+    pub(super) fn is_here_string_start(&self) -> bool {
+        let second_off = self.skip_continuations_from(1);
+        self.peek(second_off) == Some('<')
+            && self.peek_after_continuations(second_off.saturating_add(1)) == Some('<')
+    }
+
     /// Copy the next `count` characters into the stage, unless a substitution hides them.
     fn take(&mut self, count: usize) {
         for _ in 0..count {
@@ -731,7 +777,7 @@ impl<'a> Scanner<'a> {
 
     fn open_ansi_quote(&mut self) {
         self.stack.push(ScanFrame::AnsiQuote);
-        self.take(2);
+        self.take_continued_pair();
     }
 
     fn open_quote(&mut self, ch: char) {
@@ -745,15 +791,24 @@ impl<'a> Scanner<'a> {
 
     /// Enter the expansion that begins at `ch`, if one does.
     fn open_expansion(&mut self, ch: char) -> bool {
-        match (ch, self.peek(1)) {
-            ('`', _) => {
-                self.scan.has_command_substitution = true;
-                self.take(1);
-                self.hiding_frames += 1;
-                self.stack.push(ScanFrame::Backtick { start: self.pos });
-            }
-            ('$', Some('(')) if self.peek(2) == Some('(') => {
-                self.take(2);
+        if ch == '`' {
+            self.scan.has_command_substitution = true;
+            self.take(1);
+            self.hiding_frames += 1;
+            self.stack.push(ScanFrame::Backtick { start: self.pos });
+            return true;
+        }
+        if ch != '$' {
+            return false;
+        }
+        let first_off = self.skip_continuations_from(1);
+        match self.peek(first_off) {
+            Some('(')
+                if self.peek_after_continuations(first_off.saturating_add(1)) == Some('(') =>
+            {
+                self.take_continued_pair();
+                let continued = self.consume_continuations();
+                self.scan.has_unclear_end |= continued;
                 self.hiding_frames += 1;
                 self.pos += 1;
                 self.is_word_start = true;
@@ -762,16 +817,16 @@ impl<'a> Scanner<'a> {
                     paren_depth: 0,
                 });
             }
-            ('$', Some('(')) => self.open_substitution(2),
-            ('$', Some('{')) => self.open_parameter(),
+            Some('(') => self.open_substitution(),
+            Some('{') => self.open_parameter(),
             _ => return false,
         }
         true
     }
 
-    fn open_substitution(&mut self, opener_length: usize) {
+    fn open_substitution(&mut self) {
         self.scan.has_command_substitution = true;
-        self.take(opener_length);
+        self.take_continued_pair();
         self.hiding_frames += 1;
         self.is_word_start = true;
         self.keyword_place = KeywordPlace::Command;

@@ -887,3 +887,63 @@ fn expands_arithmetic_base_radix_literals_and_cross_frame_param_continuations() 
         );
     }
 }
+
+#[test]
+fn handles_named_fd_redirections_and_fails_closed_on_zero_continuation_grammar_differentials() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    // Finding 2(e): Bash `{varname}>` and `{arr[0]}>` named-fd redirections keep head position.
+    for (input, expected) in [
+        (
+            "{fd}>/dev/null gp --force origin main",
+            "{fd}>/dev/null git push --force origin main",
+        ),
+        (
+            "{a[0]}>/dev/null gp --force origin main",
+            "{a[0]}>/dev/null git push --force origin main",
+        ),
+        (
+            "declare -a arr=(foo bar); gp --force origin main",
+            "declare -a arr=(foo bar); git push --force origin main",
+        ),
+        (
+            "a=( [0]=foo [1]=bar ); gp --force origin main",
+            "a=( [0]=foo [1]=bar ); git push --force origin main",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("normal expansion succeeds"),
+            expected,
+            "input={input:?}"
+        );
+    }
+
+    // Findings 2(a)-(d) and 2(f): fail closed with CapabilityDenied while aliases are active.
+    for fail_closed in [
+        r#"echo "${x#'}"'}"; gp --force origin main"#,
+        r#"echo "${x%'}"'}"; gp --force origin main"#,
+        r#"echo "${x#$'}"'}"; gp --force origin main"#,
+        r#"echo "${x/'}"'/}"; gp --force origin main"#,
+        "echo $(cat <<EOF\nhi\nEOF)\ngp --force origin main",
+        "cat <(cat <<EOF\nhi\nEOF)\ngp --force origin main",
+        "cat >(cat <<EOF\nhi\nEOF)\ngp --force origin main",
+        "echo `cat <<EOF\nhi\nEOF`\ngp --force origin main",
+        "cat <<EOF\nhi\ngp --force origin main",
+        "a=( [(1)<<1]=2 )\ngp --force origin main",
+        "declare a=( [1<<1]=2 )\ngp --force origin main",
+        "local a=( [1<<1]=2 )\ngp --force origin main",
+        "typeset a=( [1<<1]=2 )\ngp --force origin main",
+        "readonly a=( [1<<1]=2 )\ngp --force origin main",
+        "export a=( [1<<1]=2 )\ngp --force origin main",
+        "coproc declare a=( [1<<1]=2 )\ngp --force origin main",
+        "a[$(case x in a) echo ];; x) echo 1;; esac)<<1]=1\ngp --force origin main",
+        "a[$(cat <<EOF\n)\nEOF\n)<<1]=1\ngp --force origin main",
+    ] {
+        let err = expand_session_aliases(fail_closed, &aliases)
+            .expect_err("grammar differential must fail closed with active aliases");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "payload={fail_closed:?}, err={err}"
+        );
+    }
+}

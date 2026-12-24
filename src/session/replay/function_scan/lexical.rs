@@ -4,6 +4,7 @@
 use super::{
     BraceScanner, MAX_FUNCTION_SCAN_DEPTH, MAX_FUNCTION_SCAN_HEREDOCS, PendingHeredoc, ScannedWord,
 };
+use crate::session::is_safe_posix_ident;
 
 impl BraceScanner<'_> {
     pub(super) fn read_word(&mut self) -> Result<ScannedWord, &'static str> {
@@ -77,6 +78,11 @@ impl BraceScanner<'_> {
                     }
                 },
                 other => {
+                    if other == '[' && !has_quoting && is_safe_posix_ident(&text) {
+                        return Err(
+                            "contains bare Bash array-subscript assignment in persisted function",
+                        );
+                    }
                     text.push(other);
                     self.idx = self.idx.saturating_add(1);
                 }

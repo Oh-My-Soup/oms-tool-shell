@@ -166,7 +166,7 @@ impl Scanner<'_> {
                     }
                 }
             }
-            '$' if self.peek(1) == Some('\'') => {
+            '$' if self.peek_after_continuations(1) == Some('\'') => {
                 // Not every shell knows this quote, least of all in double quotes or
                 // arithmetic contexts.
                 self.scan.has_unclear_end |=
@@ -174,7 +174,7 @@ impl Scanner<'_> {
                 self.note_quotes_in_parameter();
                 self.open_ansi_quote();
             }
-            '$' if self.peek(1) == Some('[') => {
+            '$' if self.peek_after_continuations(1) == Some('[') => {
                 self.scan.has_unclear_end = true;
                 self.take(1);
             }
@@ -188,10 +188,11 @@ impl Scanner<'_> {
                 self.open_quote(ch);
             }
             '<' | '>'
-                if frame.context.allows_process_substitution() && self.peek(1) == Some('(') =>
+                if frame.context.allows_process_substitution()
+                    && self.peek_after_continuations(1) == Some('(') =>
             {
                 self.note_separator_in_parameter();
-                self.open_substitution(2);
+                self.open_substitution();
             }
             '(' | ')' => {
                 // Inside `(( … ))` / `for (( … ))`, bash's `parse_dparen` counts unquoted parens
@@ -242,7 +243,7 @@ impl Scanner<'_> {
             _ => ParameterContext::Unquoted,
         };
         let stage_length = self.stage.len();
-        self.take(2);
+        self.take_continued_pair();
         let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
         let first = rest.next();
         if first.is_some_and(|ch| is_blank(ch) || ch == '|') {

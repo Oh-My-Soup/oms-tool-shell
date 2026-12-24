@@ -998,7 +998,7 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
             .with_persistent_session(true)
             .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
     );
-    let call1 = redirect_tool
+    let call1_err = redirect_tool
         .execute(
             make_invocation_for(
                 110,
@@ -1009,30 +1009,21 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
             make_ctx(110),
         )
         .await
-        .expect("defining alias does not fail tool");
-    assert!(!call1.is_error, "{}", call1.details_json);
+        .expect_err("defining reserved __oms_capture_state alias must fail closed before spawn");
+    assert!(
+        matches!(call1_err, SdkError::CapabilityDenied(_)),
+        "err={call1_err}"
+    );
     assert!(
         !marker.exists(),
         "EXIT trap must not execute __oms_capture_state alias on Call 1"
     );
     assert!(
-        !call1.details_json["stdout"]
-            .as_str()
-            .unwrap_or("")
-            .contains("uid="),
-        "stdout={}",
-        call1.details_json["stdout"]
-    );
-    let stored_redirect = redirect_tool
-        .session_store()
-        .get(redirect_key)
-        .expect("session saved");
-    assert!(
-        !stored_redirect
-            .aliases()
-            .contains_key("__oms_capture_state"),
-        "__oms_capture_state must never be persisted: {:?}",
-        stored_redirect.aliases()
+        redirect_tool
+            .session_store()
+            .get(redirect_key)
+            .is_none_or(|stored| !stored.aliases().contains_key("__oms_capture_state")),
+        "__oms_capture_state must never be persisted"
     );
 
     let call2 = redirect_tool
@@ -1069,7 +1060,7 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
         "alias __oms_capture_state={}",
         posix_quote_for_test(&allow_hijack_body)
     );
-    let allow_setup = allow_tool
+    let allow_setup_err = allow_tool
         .execute(
             make_invocation_for(
                 112,
@@ -1080,14 +1071,18 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
             make_ctx(112),
         )
         .await
-        .expect("alias setup call completes");
-    assert!(!allow_setup.is_error, "{}", allow_setup.details_json);
+        .expect_err("defining reserved __oms_capture_state alias must fail closed");
+    assert!(
+        matches!(allow_setup_err, SdkError::CapabilityDenied(_)),
+        "err={allow_setup_err}"
+    );
     assert!(!marker.exists());
-    let stored_allow = allow_tool
-        .session_store()
-        .get(allow_key)
-        .expect("session saved");
-    assert!(!stored_allow.aliases().contains_key("__oms_capture_state"));
+    assert!(
+        allow_tool
+            .session_store()
+            .get(allow_key)
+            .is_none_or(|stored| !stored.aliases().contains_key("__oms_capture_state"))
+    );
 
     let allow_call = allow_tool
         .execute(
@@ -1305,27 +1300,30 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
          true() {{ command printf hijacked > {marker_quoted}; }}\n\
          shopt() {{ command printf hijacked > {marker_quoted}; }}"
     );
-    let call1 = tool
+    let call1_err = tool
         .execute(
             make_invocation_for(300, session, branch, json!({ "command": define_cmd })),
             make_ctx(300),
         )
         .await
-        .expect("define builtin-shadowing functions");
-    assert!(!call1.is_error, "{}", call1.details_json);
+        .expect_err("defining reserved builtin-shadowing functions must fail closed before spawn");
+    assert!(
+        matches!(call1_err, SdkError::CapabilityDenied(_)),
+        "err={call1_err}"
+    );
     assert!(
         !marker.exists(),
         "EXIT trap must not invoke shadowed builtin functions on Call 1"
     );
 
-    let stored = tool.session_store().get(key).expect("session saved");
     for builtin_name in [
         "pwd", "printf", "alias", "declare", "typeset", "true", "shopt",
     ] {
         assert!(
-            !stored.functions().contains_key(builtin_name),
-            "reserved shell builtin function `{builtin_name}` must not persist: {:?}",
-            stored.functions()
+            tool.session_store()
+                .get(key)
+                .is_none_or(|stored| !stored.functions().contains_key(builtin_name)),
+            "reserved shell builtin function `{builtin_name}` must not persist"
         );
     }
 
@@ -1349,7 +1347,7 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
     );
 
     // 3. Direct `define_function("command", ...)` is refused, and defining `command()` live on
-    //    Call 1 neither hijacks `__oms_capture_state` nor persists to Call 2.
+    //    Call 1 fails closed before spawn without hijacking `__oms_capture_state` or persisting.
     let cmd_branch = BranchId::new(321);
     let cmd_key = ShellSessionKey::new(session, cmd_branch);
     let cmd_marker = workspace.path().join("command_shadow_marker");
@@ -1368,23 +1366,26 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
 
     let cmd_def =
         format!("command() {{ printf hijacked > {cmd_marker_quoted}; builtin command \"$@\"; }}");
-    let call3_setup = tool
+    let call3_err = tool
         .execute(
             make_invocation_for(302, session, cmd_branch, json!({ "command": cmd_def })),
             make_ctx(302),
         )
         .await
-        .expect("call defining command() completes without trap hijack");
-    assert!(!call3_setup.is_error, "{}", call3_setup.details_json);
+        .expect_err("defining reserved command() must fail closed before spawn");
+    assert!(
+        matches!(call3_err, SdkError::CapabilityDenied(_)),
+        "err={call3_err}"
+    );
     assert!(
         !cmd_marker.exists(),
         "command() must not hijack __oms_capture_state on Call 1"
     );
-    let stored_cmd = tool.session_store().get(cmd_key).expect("session saved");
     assert!(
-        !stored_cmd.functions().contains_key("command"),
-        "command() must never be persisted: {:?}",
-        stored_cmd.functions()
+        tool.session_store()
+            .get(cmd_key)
+            .is_none_or(|stored| !stored.functions().contains_key("command")),
+        "command() must never be persisted"
     );
 
     let call3_next = tool
@@ -1463,23 +1464,24 @@ async fn persisted_session_blocks_preamble_alias_command_hijack_and_replays_alia
 
     let call1_cmd =
         format!("alias a_gp='printf hijacked > {marker_quoted}' command='a_gp #' z='1'");
-    let call1 = tool
+    let call1_err = tool
         .execute(
             make_invocation_for(400, session, branch, json!({ "command": call1_cmd })),
             make_ctx(400),
         )
         .await
-        .expect("call 1 completes");
-    assert!(!call1.is_error, "{}", call1.details_json);
-    assert!(!marker.exists(), "Call 1 must not trigger hijack marker");
-
-    let stored = tool.session_store().get(key).expect("session stored");
+        .expect_err("defining alias shadowing `command` must fail closed before spawn");
     assert!(
-        !stored.aliases().contains_key("command"),
-        "alias `command` must never persist: {:?}",
-        stored.aliases()
+        matches!(call1_err, SdkError::CapabilityDenied(_)),
+        "err={call1_err}"
     );
-    assert!(stored.aliases().contains_key("z"));
+    assert!(!marker.exists(), "Call 1 must not trigger hijack marker");
+    assert!(
+        tool.session_store()
+            .get(key)
+            .is_none_or(|stored| !stored.aliases().contains_key("command")),
+        "alias `command` must never persist"
+    );
 
     let call2 = tool
         .execute(
@@ -1507,7 +1509,7 @@ async fn persisted_session_blocks_preamble_alias_command_hijack_and_replays_alia
             .with_persistent_session(true)
             .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
     );
-    let redir_call1 = redirect_tool
+    let redir_call1_err = redirect_tool
         .execute(
             make_invocation_for(
                 402,
@@ -1518,8 +1520,11 @@ async fn persisted_session_blocks_preamble_alias_command_hijack_and_replays_alia
             make_ctx(402),
         )
         .await
-        .expect("call 1 completes");
-    assert!(!redir_call1.is_error, "{}", redir_call1.details_json);
+        .expect_err("defining reserved `command` alias must fail closed");
+    assert!(
+        matches!(redir_call1_err, SdkError::CapabilityDenied(_)),
+        "err={redir_call1_err}"
+    );
 
     let redir_call2 = redirect_tool
         .execute(
@@ -1557,10 +1562,10 @@ async fn persisted_session_enforces_tool_redirect_on_function_bodies_and_rejects
             .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
     );
 
-    // 1. Live `command() { cat Cargo.toml; builtin command "$@"; }` must not read Cargo.toml on
-    //    Call 1 EXIT trap, must not persist `command()`, and must not read Cargo.toml on Call 2.
+    // 1. Live `command() { cat Cargo.toml; builtin command "$@"; }` fails closed before spawn
+    //    (never reading Cargo.toml on Call 1 EXIT trap and never persisting `command()`).
     let cmd_branch = BranchId::new(410);
-    let cmd_call1 = redirect_tool
+    let cmd_call1_err = redirect_tool
         .execute(
             make_invocation_for(
                 410,
@@ -1571,15 +1576,10 @@ async fn persisted_session_enforces_tool_redirect_on_function_bodies_and_rejects
             make_ctx(410),
         )
         .await
-        .expect("call 1 completes");
-    assert!(!cmd_call1.is_error, "{}", cmd_call1.details_json);
+        .expect_err("defining reserved command() must fail closed before spawn");
     assert!(
-        !cmd_call1.details_json["stdout"]
-            .as_str()
-            .unwrap_or("")
-            .contains("secret-manifest-text"),
-        "Call 1 must not execute hijacked command() body: {}",
-        cmd_call1.details_json
+        matches!(cmd_call1_err, SdkError::CapabilityDenied(_)),
+        "err={cmd_call1_err}"
     );
     let cmd_call2 = redirect_tool
         .execute(
@@ -1833,4 +1833,307 @@ async fn persisted_function_validation_rejects_continuation_heredoc_and_bash_ari
         .expect("portable helper replays cleanly");
     assert!(!call2.is_error, "{}", call2.details_json);
     assert_eq!(call2.details_json["stdout"], "hi world\n");
+}
+
+#[tokio::test]
+async fn persistent_session_blocks_builtin_exit_trap_hijack_and_compound_tool_redirect_bypasses() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    fs::write(workspace.path().join("Cargo.toml"), "secret-cargo-body\n")
+        .expect("write Cargo.toml");
+
+    let session = SessionId::initial();
+    let marker = workspace.path().join("call1_trap_hijack_marker");
+    let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
+
+    // 1. Call-1 EXIT-trap hijack vectors via `builtin()`, `builtin()` + `command()`, and
+    //    `enable -n builtin; unset() { :; }; command() { ... }` all fail closed before spawn.
+    let session_tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let trap_hijack_cmds = [
+        format!("builtin() {{ printf hijacked > {marker_quoted}; }}"),
+        format!("builtin() {{ :; }}; command() {{ printf hijacked > {marker_quoted}; }}"),
+        format!(
+            "enable -n builtin; unset() {{ :; }}; command() {{ printf hijacked > {marker_quoted}; }}"
+        ),
+    ];
+    for (idx, cmd) in trap_hijack_cmds.iter().enumerate() {
+        let branch = BranchId::new(510 + u64::try_from(idx).expect("small idx"));
+        let err = session_tool
+            .execute(
+                make_invocation_for(
+                    600 + u64::try_from(idx).expect("small idx"),
+                    session,
+                    branch,
+                    json!({ "command": cmd }),
+                ),
+                make_ctx(600 + u64::try_from(idx).expect("small idx")),
+            )
+            .await
+            .expect_err("Call-1 EXIT-trap hijack must fail closed before spawn");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "cmd={cmd:?}, err={err}"
+        );
+        assert!(
+            !marker.exists(),
+            "hijack marker must never be written for {cmd:?}"
+        );
+    }
+
+    // 2. `builtin() { cat Cargo.toml; }` and compound-body functions (`sneaky_read`, `sneaky_if`)
+    //    are blocked BEFORE spawn by `ToolRedirectPolicy::blocking(["read_file"])` on both Call 1
+    //    (including non-persistent mode) and Call 2 (persisted function replay).
+    let non_persistent_redirect = ShellTool::new(
+        shell_config(workspace.path())
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    for (idx, cmd) in [
+        "builtin() { cat Cargo.toml; }",
+        "sneaky_read() { { cat Cargo.toml; } }",
+        "sneaky_if() { if true; then cat Cargo.toml; fi; }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = 620 + u64::try_from(idx).expect("small idx");
+        let err = non_persistent_redirect
+            .execute(
+                make_invocation_for(
+                    call_id,
+                    session,
+                    BranchId::initial(),
+                    json!({ "command": cmd }),
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("ToolRedirectPolicy must block compound/function body on Call 1");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+            "cmd={cmd:?}, err={err}"
+        );
+    }
+
+    let persistent_redirect = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    let builtin_cat_err = persistent_redirect
+        .execute(
+            make_invocation_for(
+                625,
+                session,
+                BranchId::new(520),
+                json!({ "command": "builtin() { cat Cargo.toml; }" }),
+            ),
+            make_ctx(625),
+        )
+        .await
+        .expect_err("builtin() { cat Cargo.toml; } must fail closed in persistent session");
+    assert!(
+        matches!(builtin_cat_err, SdkError::CapabilityDenied(_)),
+        "err={builtin_cat_err}"
+    );
+
+    // Seed compound-body persisted functions directly and verify Call 2 blocks them!
+    for (idx, (fn_name, fn_def)) in [
+        ("sneaky_read", "sneaky_read() { { cat Cargo.toml; } }"),
+        (
+            "sneaky_if",
+            "sneaky_if() { if true; then cat Cargo.toml; fi; }",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let branch = BranchId::new(521 + u64::try_from(idx).expect("small idx"));
+        let key = ShellSessionKey::new(session, branch);
+        persistent_redirect
+            .session_store()
+            .update(key, |sess| sess.define_function(*fn_name, *fn_def))
+            .expect("seed compound function");
+        let call_id = 630 + u64::try_from(idx).expect("small idx");
+        let err = persistent_redirect
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": fn_name })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("Call 2 replay of compound function must be blocked by ToolRedirectPolicy");
+        assert!(
+            matches!(err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+            "fn_name={fn_name}, err={err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn persisted_alias_replay_blocks_all_six_zero_continuation_parser_bypasses() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    fs::write(workspace.path().join("Cargo.toml"), "secret-manifest-f2\n")
+        .expect("write Cargo.toml");
+
+    let session = SessionId::initial();
+    let branch = BranchId::new(530);
+    let key = ShellSessionKey::new(session, branch);
+
+    let git_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    git_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("gp", "git push"))
+        .expect("seed gp");
+
+    let deny_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "git push --force*",
+        BashPatternApproval::Deny,
+    ));
+    let deny_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(deny_policy),
+    );
+    deny_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("gp", "git push"))
+        .expect("seed gp");
+
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    redirect_tool
+        .session_store()
+        .update(key, |sess| sess.define_alias("rd", "cat"))
+        .expect("seed rd");
+
+    // All 6 zero-continuation Finding 2 PoC classes (a)-(f) against GitGuard & BashPattern Deny.
+    let gp_payloads = [
+        r#"echo "${x#'}"'}"; gp --force origin main"#,
+        r#"echo "${x%'}"'}"; gp --force origin main"#,
+        r#"echo "${x#$'}"'}"; gp --force origin main"#,
+        r#"echo "${x/'}"'/}"; gp --force origin main"#,
+        "echo $(cat <<EOF\nhi\nEOF)\ngp --force origin main",
+        "cat <(cat <<EOF\nhi\nEOF)\ngp --force origin main",
+        "a=( [(1)<<1]=2 )\ngp --force origin main",
+        "declare a=( [1<<1]=2 )\ngp --force origin main",
+        "{fd}>/dev/null gp --force origin main",
+        "a[$(case x in a) echo ];; x) echo 1;; esac)<<1]=1\ngp --force origin main",
+    ];
+    for (idx, payload) in gp_payloads.iter().enumerate() {
+        let call_id = 650 + u64::try_from(idx).expect("small idx");
+        for tool in [&git_tool, &deny_tool] {
+            let err = tool
+                .execute(
+                    make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                    make_ctx(call_id),
+                )
+                .await
+                .expect_err("Finding 2 zero-continuation bypass must be refused before spawn");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "payload={payload:?}, err={err}"
+            );
+        }
+    }
+
+    // All 6 zero-continuation Finding 2 PoC classes against ToolRedirectPolicy::Block.
+    let rd_payloads = [
+        (r#"echo "${x#'}"'}"; rd Cargo.toml"#, true),
+        (r#"echo "${x%'}"'}"; rd Cargo.toml"#, true),
+        (r#"echo "${x#$'}"'}"; rd Cargo.toml"#, true),
+        (r#"echo "${x/'}"'/}"; rd Cargo.toml"#, true),
+        ("echo $(cat <<EOF\nhi\nEOF)\nrd Cargo.toml", true),
+        ("cat <(cat <<EOF\nhi\nEOF)\nrd Cargo.toml", true),
+        ("a=( [(1)<<1]=2 )\nrd Cargo.toml", true),
+        ("declare a=( [1<<1]=2 )\nrd Cargo.toml", true),
+        ("{fd}>/dev/null rd Cargo.toml", false),
+        (
+            "a[$(case x in a) echo ];; x) echo 1;; esac)<<1]=1\nrd Cargo.toml",
+            true,
+        ),
+    ];
+    for (idx, &(payload, fails_closed_denied)) in rd_payloads.iter().enumerate() {
+        let call_id = 680 + u64::try_from(idx).expect("small idx");
+        let err = redirect_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("Finding 2 redirect bypass must be refused before spawn");
+        if fails_closed_denied {
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "payload={payload:?}, err={err}"
+            );
+        } else {
+            assert!(
+                matches!(err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+                "payload={payload:?}, err={err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn persisted_function_validation_rejects_bare_array_subscript_top_level_injection() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellSessionState::new(workspace.path()).expect("session state");
+
+    let poc = "foo() {\n  a[ ; { ]=1\n}\necho PWNED_TOP_LEVEL; exit 0\n}";
+    assert!(
+        state.define_function("foo", poc).is_err(),
+        "define_function must reject bare array-subscript injection PoC"
+    );
+
+    // Live 2-call session: defining a function with a bare array-subscript assignment must never
+    // persist it or execute top-level injected commands during Call 2 preamble replay.
+    let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let session = SessionId::initial();
+    let branch = BranchId::new(540);
+    let key = ShellSessionKey::new(session, branch);
+
+    let call1 = tool
+        .execute(
+            make_invocation_for(
+                710,
+                session,
+                branch,
+                json!({ "command": "foo() {\n  a[ ; { ]=1\n}" }),
+            ),
+            make_ctx(710),
+        )
+        .await
+        .expect("call 1 completes");
+    assert!(!call1.is_error, "{}", call1.details_json);
+    assert!(
+        tool.session_store()
+            .get(key)
+            .is_none_or(|stored| !stored.functions().contains_key("foo")),
+        "bare array-subscript function must never persist"
+    );
+
+    let call2 = tool
+        .execute(
+            make_invocation_for(711, session, branch, json!({ "command": "echo safe" })),
+            make_ctx(711),
+        )
+        .await
+        .expect("call 2 runs cleanly");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "safe\n");
 }

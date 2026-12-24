@@ -20,6 +20,7 @@ mod interceptor;
 mod launcher;
 mod patterns;
 mod risk;
+mod session_guard;
 mod simple_command;
 mod structure_scan;
 mod tokenizer;
@@ -45,4 +46,7 @@ pub use self::{
         rewrite_git_worktree_add,
     },
 };
-pub(crate) use self::{control_chars::detect_blocked_control_chars, tokenizer::read_ansi_quote};
+pub(crate) use self::{
+    control_chars::detect_blocked_control_chars, session_guard::detect_persistent_session_hijack,
+    tokenizer::read_ansi_quote,
+};

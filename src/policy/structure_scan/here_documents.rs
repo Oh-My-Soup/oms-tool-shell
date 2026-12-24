@@ -14,15 +14,16 @@ pub(super) struct PendingHereDocument {
 }
 
 impl<'a> Scanner<'a> {
-    /// Read `<<` and the delimiter. The body follows after the end of the line.
+    /// Read `<<` (or `<<-`, skipping `\<nl>` continuations) and the delimiter. The body follows
+    /// after the end of the line.
     pub(super) fn open_here_document(&mut self) {
-        self.take(2);
+        self.take_continued_pair();
+        let cont_before_dash = self.consume_continuations();
         let strips_tabs = self.peek(0) == Some('-');
         if strips_tabs {
             self.take(1);
         }
-        // The `-` could stand on the next line.
-        self.scan.has_unclear_end |= self.continues_line();
+        self.scan.has_unclear_end |= cont_before_dash || self.continues_line();
         while matches!(self.peek(0), Some(' ' | '\t')) || self.continues_line() {
             if self.continues_line() {
                 self.pos += 2;
@@ -36,9 +37,9 @@ impl<'a> Scanner<'a> {
         while let Some(ch) = self.peek(0) {
             match (quote, ch) {
                 (None, _) if ends_word(ch) => break,
-                (None, '$') if self.peek(1) == Some('\'') => {
+                (None, '$') if self.peek_after_continuations(1) == Some('\'') => {
                     has_quotes = true;
-                    self.take(2);
+                    self.take_continued_pair();
                     let rest = self.chars.get(self.pos..).unwrap_or_default();
                     let (consumed, has_ambiguous) = read_ansi_quote(rest, &mut delimiter);
                     let closed =
@@ -47,9 +48,11 @@ impl<'a> Scanner<'a> {
                     self.take(consumed);
                     continue;
                 }
-                (None, '$') if self.peek(1) == Some('"') => {
+                (None, '$') if self.peek_after_continuations(1) == Some('"') => {
                     has_quotes = true;
                     self.take(1);
+                    let continued = self.consume_continuations();
+                    self.scan.has_unclear_end |= continued;
                     continue;
                 }
                 (None, '\'' | '"') => {

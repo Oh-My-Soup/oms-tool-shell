@@ -184,8 +184,8 @@ impl BraceScanner<'_> {
                 stack.pop();
                 return Ok(true);
             }
-            ';' | '&' | '|' | '(' => {
-                return Err("contains disallowed operator inside array literal");
+            ';' | '&' | '|' | '(' | '[' => {
+                return Err("contains disallowed operator or subscript inside array literal");
             }
             '<' | '>' => {
                 if self.peek(1) == Some('(') {

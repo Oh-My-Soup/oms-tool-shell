@@ -741,10 +741,33 @@ mod tests {
             "foo() {\n  cat <(true)#suffix\n}",
             "foo() {\n  a=(1)#suffix\n}",
             "foo() {(echo hi); }",
+            "foo() { [ -f Cargo.toml ] && echo ok; }",
+            "foo() { case $1 in [a-z]) echo letter;; esac; }",
         ] {
             assert!(
                 validate_and_extract_function("foo", valid).is_ok(),
                 "must accept valid separated comment or glued word inside function: {valid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bare_bash_array_subscript_assignments_and_array_literal_subscripts_in_functions() {
+        for malicious in [
+            "foo() {\n  a[ ; { ]=1\n}\necho PWNED_TOP_LEVEL; exit 0\n}",
+            "foo() {\n  x=1 a[ ; { ]=1\n}\necho PWNED_TOP_LEVEL; exit 0\n}",
+            "foo() {\n  </dev/null a[ ; { ]=1\n}\necho PWNED_TOP_LEVEL; exit 0\n}",
+            "foo() {\n  local a=( [ ) ]=1 )\n}\necho PWNED_TOP_LEVEL; exit 0\n}",
+            "foo() {\n  a=( [ ; { ]=1 )\n}\necho PWNED_TOP_LEVEL; exit 0\n}",
+            "foo() { a[0]=1; }",
+        ] {
+            assert!(
+                validate_and_extract_function("foo", malicious).is_err(),
+                "validate_and_extract_function must reject bare array subscript: {malicious:?}"
+            );
+            assert!(
+                extract_posix_functions(malicious).is_empty(),
+                "extract_posix_functions must not extract bare array subscript function: {malicious:?}"
             );
         }
     }

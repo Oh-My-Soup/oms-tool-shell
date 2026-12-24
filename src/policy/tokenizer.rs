@@ -436,15 +436,10 @@ impl Tokenizer<'_> {
 
     /// Read the operator that `rest` begins with. The next word is its target.
     fn read_redirect(&mut self, rest: &[char]) -> usize {
-        // `2>` and `{fd}>` name the descriptor of the redirection.
+        // `2>`, `{fd}>`, and `{a[0]}>` name the descriptor of the redirection.
         let text = self.word.text.as_str();
-        let is_descriptor = !self.is_quoted
-            && self.array != Some(ArrayPart::End)
-            && (text.chars().all(|ch| ch.is_ascii_digit())
-                || text
-                    .strip_prefix('{')
-                    .and_then(|name| name.strip_suffix('}'))
-                    .is_some_and(is_variable_name));
+        let is_descriptor =
+            !self.is_quoted && self.array != Some(ArrayPart::End) && is_redirect_fd_word(text);
         if is_descriptor {
             self.drop_word();
         } else {
@@ -530,6 +525,29 @@ impl Tokenizer<'_> {
         }
         self.stage
     }
+}
+
+/// Whether `word` is an unquoted redirection file descriptor (`2`, `{fd}`, or `{arr[idx]}`).
+fn is_redirect_fd_word(word: &str) -> bool {
+    if word.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    let Some(inner) = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if is_variable_name(inner) {
+        return true;
+    }
+    let name_end = inner
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = inner.get(..name_end).unwrap_or_default();
+    let rest = inner.get(name_end..).unwrap_or_default();
+    is_variable_name(name) && rest.starts_with('[') && rest.ends_with(']')
 }
 
 /// Result of decoding one escape sequence inside `$'…'`.

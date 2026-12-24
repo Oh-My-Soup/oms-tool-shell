@@ -565,7 +565,7 @@ impl ShellSessionState {
         // before capturing state so a function defined during the current command cannot hijack
         // `__oms_capture_state` on exit.
         script.push_str(
-            "  builtin unset -f command builtin printf pwd export alias declare typeset true exit shopt trap 2>/dev/null || unset -f command builtin printf pwd export alias declare typeset true exit shopt trap 2>/dev/null || true\n",
+            "  { builtin unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit shopt trap || true; unset -f command builtin unset enable printf pwd export alias unalias declare typeset true exit shopt trap || true; } >/dev/null 2>&1 || true\n",
         );
         script.push_str("  {\n");
         // Split the per-invocation nonce across two printf arguments so `declare -f` never emits

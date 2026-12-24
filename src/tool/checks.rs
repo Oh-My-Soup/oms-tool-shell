@@ -21,6 +21,7 @@ use crate::{
         ApplyPatchPolicy, BashPatternDecision, GitGuardDecision, POSIX_SHELL_PROGRAM_HANDLE,
         ShellCommandAnalysis, ShellRisk, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE,
         analyze_shell_command, detect_apply_patch, detect_blocked_control_chars,
+        detect_persistent_session_hijack,
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
@@ -163,6 +164,16 @@ pub(super) fn check_command(
 
     let mut extra = ExtraOutputContext::default();
 
+    // 0. Persistent-session integrity guard (`CS-34`): fail closed before spawn if the command
+    //    shadows reserved shell builtins / `__oms_*` helpers or disables builtins via `enable -n`.
+    if config.persistent_session {
+        if let Some(reason) = detect_persistent_session_hijack(&input.command) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused persistent-session command before spawn: {reason}"
+            )));
+        }
+    }
+
     // 1. Configurable `BashPatternPolicy` (`allow` / `deny` / `prompt`, never weakening denials).
     if let Some(policy) = &config.pattern_policy {
         let decision = policy.evaluate(&input.command, &analysis);
@@ -298,7 +309,14 @@ pub(super) fn check_command(
             // Monotonically merge rewritten analysis so prior prompt flags/reasons are never lost!
             merge_shell_analysis(&mut analysis, &rewritten_analysis, Some(&cmd));
 
-            // Re-run BashPatternPolicy, GitGuardPolicy, and ApplyPatchPolicy on the rewritten cmd.
+            // Re-run persistent-session guard, BashPatternPolicy, GitGuardPolicy, and ApplyPatchPolicy.
+            if config.persistent_session {
+                if let Some(reason) = detect_persistent_session_hijack(&cmd) {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "refused rewritten persistent-session command before spawn: {reason}"
+                    )));
+                }
+            }
             if let Some(policy) = &config.pattern_policy {
                 let rewritten_decision = policy.evaluate(&cmd, &rewritten_analysis);
                 apply_stricter_pattern_decision(&mut analysis, &mut extra, rewritten_decision)?;
@@ -491,8 +509,18 @@ pub(super) fn check_session_replay(
     snippets.push(expanded_command.clone());
     snippets.push(combined_replay);
 
-    // 3. Re-run built-in security analysis, GitGuardPolicy, ApplyPatchPolicy, and
-    //    BashPatternPolicy across every snippet.
+    // 3. Re-run persistent-session integrity guard, built-in security analysis, GitGuardPolicy,
+    //    ApplyPatchPolicy, and BashPatternPolicy across every snippet.
+    for snippet in [&expanded_command]
+        .into_iter()
+        .chain(expanded_function_bodies.iter())
+    {
+        if let Some(reason) = detect_persistent_session_hijack(snippet) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused persisted session replay before spawn: {reason}"
+            )));
+        }
+    }
     for snippet in &snippets {
         let snippet_analysis = analyze_shell_command(snippet);
         if snippet_analysis.is_blocked() {

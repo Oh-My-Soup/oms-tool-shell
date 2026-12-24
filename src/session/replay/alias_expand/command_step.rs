@@ -3,8 +3,8 @@
 use oms_sdk::SdkError;
 
 use super::{
-    AliasExpander, CaseState, CmdHeadPos, CommandState, CoprocState, ExpandCtx, FnHeaderState,
-    ForHeaderState, InputFrame, MAX_ALIAS_EXPANSION_DEPTH, MAX_ALIAS_SCAN_DEPTH,
+    AliasExpander, CaseState, CmdHeadPos, CommandState, CoprocState, DeclState, ExpandCtx,
+    FnHeaderState, ForHeaderState, InputFrame, MAX_ALIAS_EXPANSION_DEPTH, MAX_ALIAS_SCAN_DEPTH,
     MAX_TOTAL_ALIAS_EXPANSIONS, RedirState, WordPos,
 };
 use crate::session::is_safe_posix_ident;
@@ -78,8 +78,8 @@ impl AliasExpander<'_, '_> {
         }
 
         // Recognize Bash array-subscript assignment prefixes (`FOO[a=1]=2`, `FOO['a']=1`,
-        // `FOO[a b]=1`, `FOO[$(true)]=1`) before splitting into bare word segments.
-        if cmd.head_pos == CmdHeadPos::Head
+        // `FOO[a b]=1`, `FOO[$(true)]=1`) at command-head or declaration-builtin positions.
+        if (cmd.head_pos == CmdHeadPos::Head || cmd.decl_state == DeclState::Active)
             && cmd.word_pos == WordPos::Start
             && !self.in_case_header_or_pattern()
             && cmd.fn_header == FnHeaderState::None
@@ -99,8 +99,10 @@ impl AliasExpander<'_, '_> {
                     state.coproc_state = CoprocState::None;
                     state.for_header = ForHeaderState::None;
                 }
-                self.ctx_stack
-                    .push(ExpandCtx::ArraySubscript { bracket_depth: 1 });
+                self.ctx_stack.push(ExpandCtx::ArraySubscript {
+                    bracket_depth: 1,
+                    in_array_literal: false,
+                });
                 return Ok(());
             }
         }
@@ -115,10 +117,12 @@ impl AliasExpander<'_, '_> {
         let next_after = self.peek_stream(0);
         let glued_to_quote_or_expansion = matches!(next_after, Some('\'' | '"' | '\\' | '`' | '$'));
 
-        // Handle fd-prefixed redirections (`2>/dev/null`, `0<in`) without losing command-head pos.
+        // Handle fd-prefixed redirections (`2>/dev/null`, `0<in`, `{fd}>/dev/null`,
+        // `{a[0]}>/dev/null`) without losing command-head position.
         if !glued_to_quote_or_expansion
-            && word.bytes().all(|byte| byte.is_ascii_digit())
+            && is_fd_redirection_prefix(&word)
             && matches!(next_after, Some('<' | '>'))
+            && self.peek_stream(1) != Some('(')
         {
             self.push_output_str(&raw_word)?;
             if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
@@ -144,8 +148,10 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
-        // Handle Bash compound array assignment prefixes (`FOO=(a) gp`, `FOO+=(a) gp`).
-        if cmd.head_pos == CmdHeadPos::Head
+        // Handle Bash compound array assignment prefixes (`FOO=(a) gp`, `FOO+=(a) gp`,
+        // `declare a=(...)`, `local a=(...)`, `typeset a=(...)`, `readonly a=(...)`,
+        // `export a=(...)`).
+        if (cmd.head_pos == CmdHeadPos::Head || cmd.decl_state == DeclState::Active)
             && cmd.word_pos == WordPos::Start
             && !self.in_case_header_or_pattern()
             && cmd.fn_header == FnHeaderState::None
@@ -419,6 +425,12 @@ impl AliasExpander<'_, '_> {
                     && self.peek_stream(next_off) == Some('<')
                     && self.peek_stream(third_off) != Some('<')
                 {
+                    if self.in_command_or_process_sub() {
+                        return Err(SdkError::CapabilityDenied(
+                            "here-documents inside command or process substitutions are disallowed while persistent shell aliases are active"
+                                .to_owned(),
+                        ));
+                    }
                     let saw_delim = self.read_heredoc_op_and_emit()?;
                     if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                         if state.head_pos == CmdHeadPos::AfterCompoundClose {
@@ -633,6 +645,9 @@ impl AliasExpander<'_, '_> {
                     if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                         state.set_head(CmdHeadPos::MidCommand);
                         state.coproc_state = CoprocState::AfterName;
+                        if is_declaration_builtin(word) {
+                            state.decl_state = DeclState::Active;
+                        }
                     }
                     return Ok(());
                 }
@@ -725,6 +740,11 @@ impl AliasExpander<'_, '_> {
                 CmdHeadPos::MidCommand
             };
             self.set_cmd_head(next_head);
+            if is_declaration_builtin(word) {
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.decl_state = DeclState::Active;
+                }
+            }
             return Ok(());
         }
 
@@ -733,12 +753,25 @@ impl AliasExpander<'_, '_> {
     }
 
     fn try_apply_compound_opener(&mut self, word: &str) -> Result<bool, SdkError> {
+        let clear_decl = |ctx_stack: &mut [ExpandCtx]| {
+            if let Some(ExpandCtx::Command(state)) = ctx_stack.last_mut() {
+                state.decl_state = DeclState::None;
+            }
+        };
         match word {
             "{" | "if" | "while" | "until" => {
+                clear_decl(&mut self.ctx_stack);
                 self.set_cmd_head(CmdHeadPos::Head);
                 Ok(true)
             }
             "case" => {
+                clear_decl(&mut self.ctx_stack);
+                if self.in_array_subscript() {
+                    return Err(SdkError::CapabilityDenied(
+                        "`case` inside array subscript substitution is disallowed while persistent shell aliases are active"
+                            .to_owned(),
+                    ));
+                }
                 if self.case_stack.len() >= MAX_ALIAS_SCAN_DEPTH {
                     return Err(SdkError::CapabilityDenied(
                         "shell `case` nesting exceeded alias expansion safety limit".to_owned(),
@@ -752,6 +785,7 @@ impl AliasExpander<'_, '_> {
                 Ok(true)
             }
             "for" | "select" => {
+                clear_decl(&mut self.ctx_stack);
                 if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                     state.set_head(CmdHeadPos::MidCommand);
                     state.for_header = ForHeaderState::ExpectVar;
@@ -759,6 +793,7 @@ impl AliasExpander<'_, '_> {
                 Ok(true)
             }
             "[[" => {
+                clear_decl(&mut self.ctx_stack);
                 self.set_cmd_head(CmdHeadPos::MidCommand);
                 Ok(true)
             }
@@ -856,6 +891,35 @@ impl AliasExpander<'_, '_> {
         }
         (word, raw)
     }
+}
+
+fn is_declaration_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "declare" | "local" | "typeset" | "readonly" | "export"
+    )
+}
+
+fn is_fd_redirection_prefix(word: &str) -> bool {
+    if word.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let Some(inner) = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if is_safe_posix_ident(inner) {
+        return true;
+    }
+    let name_end = inner
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = inner.get(..name_end).unwrap_or("");
+    let rest = inner.get(name_end..).unwrap_or("");
+    is_safe_posix_ident(name) && rest.starts_with('[') && rest.ends_with(']')
 }
 
 fn is_compound_array_assignment_lhs(word: &str) -> bool {

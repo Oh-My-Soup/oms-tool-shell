@@ -585,3 +585,115 @@ fn policy_guards_close_unquoted_heredoc_line_continued_delimiters() {
         GitGuardDecision::Blocked(_)
     ));
 }
+
+#[tokio::test]
+async fn policy_guards_close_line_continued_heredoc_operators_without_active_aliases() {
+    let git_guard = GitGuardPolicy::destructive();
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let redirect_policy = ToolRedirectPolicy::blocking(["read_file"]);
+
+    let git_payloads = [
+        "cat <\\\n<EOF\n'\nEOF\ngit push --force origin main",
+        "cat <<\\\n-EOF\n\t'\n\tEOF\ngit push --force origin main",
+        "cat <\\\n<\\\n-EOF\n\t'\n\tEOF\ngit push --force origin main",
+        "cat <<$\\\n'EOF'\n'\nEOF\ngit push --force origin main",
+        "echo $\\\n(git push --force origin main)",
+        "cat <\\\n(git push --force origin main)",
+        "echo $\\\n'a\\'b'; git push --force origin main",
+    ];
+    for cmd in git_payloads {
+        assert!(
+            matches!(git_guard.evaluate(cmd), GitGuardDecision::Blocked(_)),
+            "GitGuardPolicy must block line-continued heredoc/operator payload: {cmd:?}"
+        );
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy::Deny must block line-continued heredoc/operator payload: {cmd:?}"
+        );
+    }
+
+    let read_payloads = [
+        "cat <\\\n<EOF\n'\nEOF\ncat Cargo.toml",
+        "cat <<\\\n-EOF\n\t'\n\tEOF\ncat Cargo.toml",
+        "cat <\\\n<\\\n-EOF\n\t'\n\tEOF\ncat Cargo.toml",
+        "cat <<$\\\n'EOF'\n'\nEOF\ncat Cargo.toml",
+        "echo $\\\n(cat Cargo.toml)",
+        "cat <\\\n(cat Cargo.toml)",
+        "echo $\\\n'a\\'b'; cat Cargo.toml",
+    ];
+    for cmd in read_payloads {
+        assert!(
+            matches!(
+                redirect_policy.evaluate(cmd, false),
+                ToolRedirectDecision::Block(_)
+            ),
+            "ToolRedirectPolicy::Block must block line-continued heredoc/operator payload: {cmd:?}"
+        );
+    }
+
+    if no_shell() {
+        return;
+    }
+    // Live end-to-end verification via `ShellTool::execute` with NO persistent aliases active.
+    let workspace = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "secret-manifest-no-alias\n",
+    )
+    .expect("write Cargo.toml");
+
+    let git_tool = ShellTool::new(
+        shell_config(workspace.path()).with_git_guard(GitGuardPolicy::destructive()),
+    );
+    let deny_tool = ShellTool::new(shell_config(workspace.path()).with_pattern_policy(deny_policy));
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+
+    for (idx, cmd) in git_payloads.iter().enumerate() {
+        let call_id = 600 + u64::try_from(idx).expect("small idx");
+        let git_err = git_tool
+            .execute(
+                make_invocation(call_id, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("live GitGuardPolicy must block without aliases");
+        assert!(
+            matches!(git_err, SdkError::CapabilityDenied(_)),
+            "cmd={cmd:?}, err={git_err}"
+        );
+        let deny_err = deny_tool
+            .execute(
+                make_invocation(call_id + 50, json!({ "command": cmd })),
+                make_ctx(call_id + 50),
+            )
+            .await
+            .expect_err("live BashPatternPolicy::Deny must block without aliases");
+        assert!(
+            matches!(deny_err, SdkError::CapabilityDenied(_)),
+            "cmd={cmd:?}, err={deny_err}"
+        );
+    }
+
+    for (idx, cmd) in read_payloads.iter().enumerate() {
+        let call_id = 700 + u64::try_from(idx).expect("small idx");
+        let redir_err = redirect_tool
+            .execute(
+                make_invocation(call_id, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("live ToolRedirectPolicy::Block must block without aliases");
+        assert!(
+            matches!(redir_err, SdkError::InvalidArgument(ref msg) if msg.contains("read_file")),
+            "cmd={cmd:?}, err={redir_err}"
+        );
+    }
+}
