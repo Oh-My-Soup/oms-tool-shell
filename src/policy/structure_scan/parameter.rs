@@ -7,14 +7,14 @@ use super::{ScanFrame, Scanner, is_blank, without_continuations};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ParameterFrame {
     /// Byte length of the stage before the `${` opener.
-    pub(super) stage_length: usize,
-    pub(super) context: ParameterContext,
+    stage_length: usize,
+    context: ParameterContext,
     /// How `'` is parsed inside this expansion.
-    pub(super) single_quotes: ParameterSingleQuotes,
+    single_quotes: ParameterSingleQuotes,
     /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
     /// it, a shell can expand even the text in single quotes.
-    pub(super) subscript_depth: Option<usize>,
-    pub(super) has_quotes: bool,
+    subscript_depth: Option<usize>,
+    has_quotes: bool,
 }
 
 /// A parameter expansion (`${…}`) whose quoted content was collapsed to `${}` in the stage text so
@@ -29,7 +29,7 @@ pub(in crate::policy) struct HiddenParameter {
 
 /// Quote and arithmetic context enclosing a `${…}` expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParameterContext {
+enum ParameterContext {
     /// Outside double quotes and arithmetic (an ordinary command word).
     Unquoted,
     /// Inside double quotes, a here-document, `$((…))`, an array subscript, or a substring
@@ -43,7 +43,7 @@ pub(super) enum ParameterContext {
 
 impl ParameterContext {
     /// Whether `'` and `$'…'` follow double-quote/arithmetic rules here.
-    pub(super) const fn expands_like_double_quotes(self) -> bool {
+    const fn expands_like_double_quotes(self) -> bool {
         !matches!(self, Self::Unquoted)
     }
 
@@ -55,7 +55,7 @@ impl ParameterContext {
 
 /// How `'` behaves inside `${…}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParameterSingleQuotes {
+enum ParameterSingleQuotes {
     /// `'` opens a [`ScanFrame::SingleQuote`] (outside double quotes, inside an array subscript,
     /// or after a pattern operator such as `#`, `%`, `/`, `^`, `,`).
     Quoted,

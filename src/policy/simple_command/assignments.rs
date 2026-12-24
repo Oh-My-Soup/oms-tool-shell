@@ -404,7 +404,7 @@ pub(super) fn try_inspect_complex_array_assignment(
 }
 
 /// Whether the text has a `[` with a substitution behind it.
-pub(super) fn has_command_in_subscript(text: &str) -> bool {
+fn has_command_in_subscript(text: &str) -> bool {
     text.split_once('[')
         .is_some_and(|(_, subscript)| has_quoted_command(subscript))
 }
