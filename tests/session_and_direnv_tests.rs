@@ -977,7 +977,20 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
             )
             .await
             .expect("command with persisted aliases must not hang");
-        assert!(!out.is_error, "cmd={cmd:?}, details={}", out.details_json);
+        assert_eq!(
+            out.details_json["timed_out"], false,
+            "cmd={cmd:?} must complete promptly: {}",
+            out.details_json
+        );
+        // On bash 5 / dash, `alias trail='echo \'` followed by `\nhello` forms a line continuation
+        // (`echo hello`, exit 0); on macOS bash 3.2 `/bin/sh`, alias expansion inserts a boundary
+        // after `\` so `echo` runs first and `hello` is parsed as a command (exit 127).
+        let bash32_trail_split = cmd == "trail\nhello" && out.details_json["exit_code"] == 127;
+        assert!(
+            !out.is_error || bash32_trail_split,
+            "cmd={cmd:?}, details={}",
+            out.details_json
+        );
     }
 
     // 2. `alias __oms_capture_state='id'` must NEVER hijack the EXIT trap, NEVER be persisted,
