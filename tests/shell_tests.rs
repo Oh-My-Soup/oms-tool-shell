@@ -1507,6 +1507,97 @@ fn only_commands_that_write_conflict_with_other_commands() {
     }
 }
 
+#[test]
+fn double_quoted_array_subscript_pattern_keeps_following_commands_visible() {
+    for command in [
+        r#"echo "${a[0]%'}"'}" ; rm -rf / # '"#,
+        r#"echo "${a[0]#'}"'}" ; rm -rf / # '"#,
+        r#"echo "${a[0]/'}"'/x}" ; rm -rf / # '"#,
+        r#"echo "${a[0]^'}"'}" ; rm -rf / # '"#,
+        r#"echo "${a[0],'"}"'}" ; rm -rf / # '"#,
+        r#"echo "${a[x[0]]%'}"'}" ; rm -rf / # '"#,
+        r#"declare -A a; echo "${a[']']%'}"'}" ; rm -rf / # '"#,
+        r#"declare -A a; echo "${a["]"]%'}"'}" ; rm -rf / # '"#,
+        r#"declare -A a; echo "${a[\]]%'}"'}" ; rm -rf / # '"#,
+        "echo \"${a[0]\\\n%'}\"'}\" ; rm -rf / # '",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+    }
+
+    let mutating = r#"echo "${a[0]%'}"'}" ; touch marker # '"#;
+    let analysis = analyze_shell_command(mutating);
+    assert!(analysis.requires_explicit_prompt, "{mutating}");
+    assert!(
+        analysis
+            .derived_capabilities
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+        "{mutating}"
+    );
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    let footprint = tool
+        .invocation_footprint(&serde_json::json!({ "command": mutating }))
+        .expect("a valid command has a footprint");
+    assert!(
+        !footprint.write_resources.is_empty(),
+        "mutating command behind double-quoted array pattern must claim write footprint"
+    );
+
+    for ambiguous in [
+        r#"(echo "${a['}") ; rm -rf / # ']}"#,
+        r#"echo "${a['$(rm -rf /)']}""#,
+        r#"echo "${x:-'}"'}" ; rm -rf / # '"#,
+        r#"echo "${a[0]:-'}"'}" ; rm -rf / # '"#,
+        r#"echo "${x:-'"'a}" ; rm -rf / # }""#,
+        r#"(echo "${a[0]%'}") ; rm -rf / # '}""#,
+    ] {
+        let analysis = analyze_shell_command(ambiguous);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{ambiguous}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{ambiguous}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{ambiguous}"
+        );
+    }
+
+    for benign in [
+        r#"echo "${a[0]%'suffix'}""#,
+        r#"echo "${a[@]#'prefix'}""#,
+        r#"echo "${a[0]:-'default'}""#,
+        r#"echo "${map['key']}""#,
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

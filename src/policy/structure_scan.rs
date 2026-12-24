@@ -72,13 +72,29 @@ enum ScanFrame {
         /// Length of the stage before the opener.
         stage_length: usize,
         in_double_quotes: bool,
-        /// Whether `'` stands for itself here.
-        has_plain_single_quotes: bool,
+        /// How `'` is parsed inside this expansion.
+        single_quotes: ParameterSingleQuotes,
         /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
         /// it, a shell can expand even the text in single quotes.
         subscript_depth: Option<usize>,
         has_quotes: bool,
     },
+}
+
+/// How `'` behaves inside `${…}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParameterSingleQuotes {
+    /// `'` opens a [`ScanFrame::SingleQuote`] (outside double quotes, inside an array subscript,
+    /// or after a pattern operator such as `#`, `%`, `/`, `^`, `,`).
+    Quoted,
+    /// `'` stands for itself in POSIX shells while bash still pairs single quotes inside `"${x:-…}"`.
+    Plain { is_open: bool },
+}
+
+/// Whether `operator` introduces a pattern in `${name<op>…}`, where `'` quotes even inside double
+/// quotes.
+const fn is_pattern_operator(operator: Option<char>) -> bool {
+    matches!(operator, Some('#' | '%' | '/' | '^' | ','))
 }
 
 /// Whether the next word can be a keyword of the shell.
@@ -252,14 +268,17 @@ impl<'a> Scanner<'a> {
             Some(ScanFrame::SingleQuote) => {
                 if ch == '\'' {
                     self.stack.pop();
-                } else if matches!(ch, '$' | '`') {
-                    self.scan.has_unclear_end |= matches!(
-                        self.stack.iter().nth_back(1),
-                        Some(ScanFrame::Parameter {
-                            subscript_depth: Some(_),
-                            ..
-                        })
-                    );
+                } else if let Some(ScanFrame::Parameter {
+                    in_double_quotes,
+                    subscript_depth,
+                    ..
+                }) = self.stack.iter().nth_back(1)
+                {
+                    if (subscript_depth.is_some() && matches!(ch, '$' | '`'))
+                        || (*in_double_quotes && matches!(ch, '}' | '"'))
+                    {
+                        self.scan.has_unclear_end = true;
+                    }
                 }
                 self.take(1);
             }
@@ -285,25 +304,37 @@ impl<'a> Scanner<'a> {
             Some(ScanFrame::Parameter {
                 stage_length,
                 in_double_quotes,
-                has_plain_single_quotes,
+                single_quotes,
                 subscript_depth,
                 has_quotes,
             }) => {
+                let in_plain_single_quote =
+                    single_quotes == ParameterSingleQuotes::Plain { is_open: true };
+                if ch == '\\' && in_plain_single_quote {
+                    self.scan.has_unclear_end = true;
+                }
                 if self.take_escaped(ch) || self.open_expansion(ch) {
                     return;
                 }
                 match ch {
                     '}' => {
-                        self.scan.has_unclear_end |= subscript_depth.is_some();
+                        self.scan.has_unclear_end |=
+                            subscript_depth.is_some() || in_plain_single_quote;
                         self.close_parameter(stage_length, has_quotes);
                     }
-                    '[' | ']' if subscript_depth.is_some() => {
-                        self.set_subscript_depth(match (ch, subscript_depth) {
-                            ('[', Some(depth)) => Some(depth + 1),
-                            (_, Some(depth @ 2..)) => Some(depth - 1),
-                            _ => None,
-                        });
+                    '[' if subscript_depth.is_some() => {
+                        if let Some(depth) = subscript_depth {
+                            self.set_subscript_depth(Some(depth.saturating_add(1)));
+                        }
                         self.take(1);
+                    }
+                    ']' if subscript_depth.is_some_and(|depth| depth > 0) => {
+                        self.take(1);
+                        if subscript_depth == Some(1) {
+                            self.close_subscript(in_double_quotes);
+                        } else if let Some(depth) = subscript_depth {
+                            self.set_subscript_depth(Some(depth.saturating_sub(1)));
+                        }
                     }
                     '$' if self.peek(1) == Some('\'') => {
                         // Not every shell knows this quote, least of all in double quotes.
@@ -315,8 +346,12 @@ impl<'a> Scanner<'a> {
                         self.scan.has_unclear_end = true;
                         self.take(1);
                     }
-                    '\'' if has_plain_single_quotes => self.take(1),
+                    '\'' if matches!(single_quotes, ParameterSingleQuotes::Plain { .. }) => {
+                        self.toggle_plain_single_quote();
+                        self.take(1);
+                    }
                     '\'' | '"' => {
+                        self.scan.has_unclear_end |= ch == '"' && in_plain_single_quote;
                         self.note_quotes_in_parameter();
                         self.open_quote(ch);
                     }
@@ -757,22 +792,65 @@ impl<'a> Scanner<'a> {
         let stage_length = self.stage.len();
         self.take(2);
         let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
-        if rest.next().is_some_and(|ch| is_blank(ch) || ch == '|') {
+        let first = rest.next();
+        if first.is_some_and(|ch| is_blank(ch) || ch == '|') {
             // Newer shells run `${ command; }` and `${| command; }`, up to a `}` in the place of a
             // command. For others it is an error.
             self.scan.has_command_substitution = true;
             self.scan.has_unclear_end = true;
         }
-        // In double quotes, `'` is special in patterns, as in `"${x%'}'}"`, but not in other words.
-        let operator = rest.find(|ch| !(ch.is_ascii_alphanumeric() || *ch == '_'));
+        // In double quotes, `'` is special in subscripts and patterns, as in `"${x%'}'}"` and
+        // `"${a[0]%'}'}"`, while POSIX shells treat it as plain text in other words.
+        let operator = match first {
+            Some(ch) if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '#' | '!') => {
+                rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_'))
+            }
+            Some('@' | '*' | '?' | '-' | '$') => rest.next(),
+            other => other,
+        };
+        let has_subscript = operator == Some('[')
+            && first.is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_' | '#' | '!'));
+        let single_quotes = if in_double_quotes && !has_subscript && !is_pattern_operator(operator)
+        {
+            ParameterSingleQuotes::Plain { is_open: false }
+        } else {
+            ParameterSingleQuotes::Quoted
+        };
         self.stack.push(ScanFrame::Parameter {
             stage_length,
             in_double_quotes,
-            has_plain_single_quotes: in_double_quotes
-                && !matches!(operator, Some('#' | '%' | '/' | '^' | ',')),
-            subscript_depth: (operator == Some('[')).then_some(0),
+            single_quotes,
+            subscript_depth: has_subscript.then_some(0),
             has_quotes: false,
         });
+    }
+
+    fn close_subscript(&mut self, in_double_quotes: bool) {
+        let operator = without_continuations(self.chars.get(self.pos..).unwrap_or_default()).next();
+        let next_single_quotes = if in_double_quotes && !is_pattern_operator(operator) {
+            ParameterSingleQuotes::Plain { is_open: false }
+        } else {
+            ParameterSingleQuotes::Quoted
+        };
+        if let Some(ScanFrame::Parameter {
+            single_quotes,
+            subscript_depth,
+            ..
+        }) = self.stack.last_mut()
+        {
+            *subscript_depth = None;
+            *single_quotes = next_single_quotes;
+        }
+    }
+
+    fn toggle_plain_single_quote(&mut self) {
+        if let Some(ScanFrame::Parameter {
+            single_quotes: ParameterSingleQuotes::Plain { is_open },
+            ..
+        }) = self.stack.last_mut()
+        {
+            *is_open = !*is_open;
+        }
     }
 
     fn close_parameter(&mut self, stage_length: usize, has_quotes: bool) {
