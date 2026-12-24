@@ -9,7 +9,9 @@ use super::{
     control_chars::detect_blocked_control_chars,
     host_system::HostSystem,
     launcher::{begins_compound_command, find_interpreter, reads_program_from_stdin},
-    risk::{AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, UNCLEAR_END},
+    risk::{
+        AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, UNCLEAR_END,
+    },
     simple_command::analyze_simple_command,
     structure_scan::{PayloadSource, ShellScan, scan_expansions, scan_shell_structure},
     tokenizer::{ShellToken, tokenize_command},
@@ -182,6 +184,9 @@ pub(super) fn analyze_recursive(
     for pipeline in &scan.pipelines {
         for (position, stage) in pipeline.iter().enumerate() {
             let tokenized = tokenize_command(stage);
+            if tokenized.has_ambiguous_ansi_escape && source == PayloadSource::Commands {
+                acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+            }
             let is_piped = position + 1 < pipeline.len();
             analyze_simple_command(stage, &tokenized, is_piped, depth, acc);
 

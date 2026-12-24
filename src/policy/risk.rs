@@ -20,6 +20,8 @@ const TOO_LONG: &str = "command is too long or too deeply nested to analyze full
 
 pub(super) const UNCLEAR_END: &str = "command has a quote, substitution or here-document without a clear end, so it cannot be analyzed fully";
 
+pub(super) const AMBIGUOUS_ANSI_ESCAPE: &str = "command has an ANSI-C escape sequence that shells decode differently, so it cannot be analyzed fully";
+
 /// Categorized risk signal discovered during shell command analysis.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

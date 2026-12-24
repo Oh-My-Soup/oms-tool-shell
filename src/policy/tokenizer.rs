@@ -37,6 +37,9 @@ pub(super) struct TokenizedStage {
     /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
     /// reads `a &>file b` as `a & >file b`, so another command begins there.
     pub(super) ampersand_positions: Vec<usize>,
+    /// Whether an ANSI-C quote (`$'…'`) decoded a NUL byte, an out-of-range octal escape, or
+    /// another sequence that shells handle differently.
+    pub(super) has_ambiguous_ansi_escape: bool,
 }
 
 fn starts_ifs_expansion(chars: &[char], idx: usize) -> bool {
@@ -242,10 +245,10 @@ impl Tokenizer {
             ('"', _) => self.open_quote(Quote::Double),
             ('$', Some('\'')) => {
                 self.push_quoted_text();
-                return 2 + read_ansi_quote(
-                    after.get(1..).unwrap_or_default(),
-                    &mut self.word.text,
-                );
+                let (consumed, has_ambiguous) =
+                    read_ansi_quote(after.get(1..).unwrap_or_default(), &mut self.word.text);
+                self.stage.has_ambiguous_ansi_escape |= has_ambiguous;
+                return consumed.saturating_add(2);
             }
             // Bash translates the text in `$"…"`, which changes nothing without a catalog.
             ('$', Some('"')) => {}
@@ -408,37 +411,192 @@ impl Tokenizer {
     }
 }
 
-/// Decode the text of `$'…'` up to the closing quote. Returns how many characters were used.
-fn read_ansi_quote(rest: &[char], text: &mut String) -> usize {
-    let mut chars = rest.iter().peekable();
-    while let Some(&ch) = chars.next() {
-        match ch {
-            '\'' => break,
-            '\\' => text.extend(read_ansi_escape(&mut chars)),
-            _ => text.push(ch),
-        }
-    }
-    rest.len() - chars.len()
+/// Result of decoding one escape sequence inside `$'…'`.
+enum AnsiEscape {
+    Char(char),
+    /// An unrecognized or incomplete escape (such as `\z` or `\x` without digits) stands for
+    /// itself in bash, keeping its backslash.
+    Literal(char),
+    /// A decoded NUL byte (`\0`, `\x00`, `\u0000`, `\400`, `\c@`, …), which truncates the `$'…'`
+    /// string in bash and C `argv` strings in other shells.
+    Nul,
 }
 
-/// Decode the escape after a backslash.
-fn read_ansi_escape(chars: &mut Peekable<slice::Iter<'_, char>>) -> Option<char> {
-    let escape = *chars.next()?;
-    let (radix, max_digits, mut value) = match escape {
-        'x' => (16, 2, 0),
-        'u' => (16, 4, 0),
-        'U' => (16, 8, 0),
-        '0'..='7' => (8, 2, escape.to_digit(8)?),
-        'n' => return Some('\n'),
-        't' => return Some('\t'),
-        other => return Some(other),
-    };
-    for _ in 0..max_digits {
-        let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(radix)) else {
-            break;
+/// Find the body of `$'…'` before its closing quote and how many characters were consumed
+/// (including the closing `'`).
+fn split_ansi_quote(rest: &[char]) -> (&[char], usize) {
+    let mut index = 0usize;
+    while let Some(&ch) = rest.get(index) {
+        if ch == '\'' {
+            let body = rest.get(..index).unwrap_or_default();
+            return (body, index.saturating_add(1));
+        }
+        let step = if ch == '\\' && rest.get(index.saturating_add(1)).is_some() {
+            2
+        } else {
+            1
         };
-        chars.next();
-        value = value * radix + digit;
+        index = index.saturating_add(step);
     }
-    char::from_u32(value)
+    (rest, rest.len())
+}
+
+/// Decode the text of `$'…'` up to the closing quote (or first decoded NUL byte). Returns how many
+/// characters were consumed and whether an ambiguous escape was seen.
+fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool) {
+    let (body, consumed) = split_ansi_quote(rest);
+    let mut chars = body.iter().peekable();
+    let mut has_ambiguous = false;
+    while let Some(&ch) = chars.next() {
+        if ch != '\\' {
+            text.push(ch);
+            continue;
+        }
+        match read_ansi_escape(&mut chars, &mut has_ambiguous) {
+            Some(AnsiEscape::Char(decoded)) => text.push(decoded),
+            Some(AnsiEscape::Literal(escaped)) => {
+                text.push('\\');
+                text.push(escaped);
+            }
+            Some(AnsiEscape::Nul) => break,
+            None => text.push('\\'),
+        }
+    }
+    (consumed, has_ambiguous)
+}
+
+/// Decode the escape after a backslash inside `$'…'`.
+fn read_ansi_escape(
+    chars: &mut Peekable<slice::Iter<'_, char>>,
+    has_ambiguous: &mut bool,
+) -> Option<AnsiEscape> {
+    let escape = *chars.next()?;
+    let decoded = match escape {
+        'a' => '\x07',
+        'b' => '\x08',
+        'e' | 'E' => '\x1b',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        '\\' | '\'' | '"' | '?' => escape,
+        'c' => {
+            let Some(&next) = chars.next() else {
+                return Some(AnsiEscape::Literal('c'));
+            };
+            // In bash, `\c\\` consumes both backslashes for control-backslash (0x1C).
+            if next == '\\' && chars.peek() == Some(&&'\\') {
+                chars.next();
+            }
+            if !next.is_ascii() {
+                *has_ambiguous = true;
+            }
+            let mut utf8 = [0u8; 4];
+            let first_byte = next
+                .encode_utf8(&mut utf8)
+                .as_bytes()
+                .first()
+                .copied()
+                .unwrap_or(0);
+            let control = if first_byte == b'?' {
+                0x7F
+            } else {
+                first_byte & 0x1F
+            };
+            if control == 0 {
+                *has_ambiguous = true;
+                return Some(AnsiEscape::Nul);
+            }
+            char::from(control)
+        }
+        '0'..='7' => {
+            let mut value = escape.to_digit(8)?;
+            for _ in 0..2 {
+                let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(8)) else {
+                    break;
+                };
+                chars.next();
+                value = value.checked_mul(8)?.checked_add(digit)?;
+            }
+            if value > 0xFF {
+                *has_ambiguous = true;
+            }
+            let byte = u8::try_from(value & 0xFF).ok()?;
+            if byte == 0 {
+                *has_ambiguous = true;
+                return Some(AnsiEscape::Nul);
+            }
+            char::from(byte)
+        }
+        'x' | 'u' | 'U' => {
+            let max_digits = match escape {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let mut value = 0u32;
+            let mut digits = 0usize;
+            for _ in 0..max_digits {
+                let Some(digit) = chars.peek().and_then(|ch| ch.to_digit(16)) else {
+                    break;
+                };
+                chars.next();
+                value = value.checked_mul(16)?.checked_add(digit)?;
+                digits = digits.saturating_add(1);
+            }
+            if digits == 0 {
+                return Some(AnsiEscape::Literal(escape));
+            }
+            if value == 0 {
+                *has_ambiguous = true;
+                return Some(AnsiEscape::Nul);
+            }
+            if let Some(decoded) = char::from_u32(value) {
+                decoded
+            } else {
+                *has_ambiguous = true;
+                '\u{FFFD}'
+            }
+        }
+        other => return Some(AnsiEscape::Literal(other)),
+    };
+    Some(AnsiEscape::Char(decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_c_escapes_match_bash_decoding() {
+        for (input, expected_text, expected_ambiguous) in [
+            (
+                r#"$'\a\b\e\E\f\n\r\t\v\\\'\"\?'"#,
+                "\x07\x08\x1b\x1b\x0c\n\r\t\x0b\\'\"?",
+                false,
+            ),
+            (
+                r"$'\cA\ca\c?\c\\\c\\x\c\''",
+                "\x01\x01\x7f\x1c\x1cx\x1c'",
+                false,
+            ),
+            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", false),
+            (r"$'\562\555'", "rm", true),
+            (r"$'rm\x00safe'", "rm", true),
+            (r"$'rm\0safe'", "rm", true),
+            (r"$'rm\400safe'", "rm", true),
+            (r"$'rm\c@safe'", "rm", true),
+            (r"$'rm\c safe'", "rm", true),
+            (r"$'r\x00junk'm", "rm", true),
+        ] {
+            let stage = tokenize_command(input);
+            assert_eq!(stage.tokens.len(), 1, "{input}");
+            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
+            assert_eq!(
+                stage.has_ambiguous_ansi_escape, expected_ambiguous,
+                "{input}"
+            );
+        }
+    }
 }

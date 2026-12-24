@@ -383,8 +383,10 @@ impl<'a> Scanner<'a> {
 
     fn step_ansi_quote(&mut self, ch: char) {
         if ch == '\\' {
-            // A shell without this kind of quote sees the end of a quote here.
-            self.scan.has_unclear_end |= self.peek(1) == Some('\'');
+            // A shell without this kind of quote sees the end of a quote at `\'`, and ksh/zsh
+            // treat `\c'` as a control escape rather than ending `$'…'`.
+            self.scan.has_unclear_end |= self.peek(1) == Some('\'')
+                || (self.peek(1) == Some('c') && self.peek(2) == Some('\''));
             self.take(2);
             return;
         }

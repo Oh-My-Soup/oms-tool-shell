@@ -1598,6 +1598,103 @@ fn double_quoted_array_subscript_pattern_keeps_following_commands_visible() {
     }
 }
 
+#[test]
+fn ansi_c_quote_nul_truncation_control_escapes_and_octal_masking_do_not_hide_commands() {
+    for command in [
+        r"$'rm\x00safe' -rf /",
+        r"$'rm\0safe' -rf /",
+        r"$'rm\000safe' -rf /",
+        r"$'rm\400safe' -rf /",
+        r"$'rm\u0000safe' -rf /",
+        r"$'rm\U00000000safe' -rf /",
+        r"$'rm\c@safe' -rf /",
+        r"$'rm\c safe' -rf /",
+        r"$'rm\c`safe' -rf /",
+        "$'rm\\c\u{0800}safe' -rf /",
+        r"$'r\x00junk'm -rf /",
+        r"$'rm\x00\'safe' -rf /",
+        r"rm $'-rf\x00safe' /",
+        r"cat image > $'/dev/sda\x00safe'",
+        r"$'\562\555' -rf /",
+        r"rm $'\455\562\546' /",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+    }
+
+    let escalated = analyze_shell_command(r"$'\563\565\544\557' id");
+    assert_eq!(escalated.severity, ApprovalSeverity::Critical);
+    assert!(escalated.requires_explicit_prompt);
+    assert!(
+        escalated.has_risk(
+            |risk| matches!(risk, ShellRisk::PrivilegeEscalation { wrapper } if wrapper == "sudo")
+        ),
+        "got {:?}",
+        escalated.risks
+    );
+
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'touch\x00safe' marker",
+        r"$'touch\c@safe' marker",
+        r"$'\564\557\565\543\550' marker",
+        r"$'rm\x00'safe -rf /",
+        r"rm$'\0'safe -rf /",
+        r"echo $'\c''; rm -rf / # '",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "obfuscated command must claim write footprint: {command}"
+        );
+    }
+
+    for benign in [
+        r"echo $'hello\nworld\t!'",
+        r"printf $'a\rb\vc\fd\ae\bf\e[0m\E[0m'",
+        r"echo $'\x41\102\u0043\U00000044'",
+        r"echo $'\x' $'\u' $'\U' $'\z'",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {
