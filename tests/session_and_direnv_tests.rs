@@ -2119,7 +2119,14 @@ async fn persisted_function_validation_rejects_bare_array_subscript_top_level_in
         )
         .await
         .expect("call 1 completes");
-    assert!(!call1.is_error, "{}", call1.details_json);
+    // On GNU bash `/bin/sh`, Call 1 succeeds (exit 0) and persistence must drop `foo`; on pure
+    // POSIX `dash` (e.g. Ubuntu `/bin/sh`), the Bash array-subscript syntax fails at parse time
+    // (exit 2) before defining `foo`. Either way, `foo` must never persist.
+    assert!(
+        !call1.is_error || call1.details_json["exit_code"] == 2,
+        "{}",
+        call1.details_json
+    );
     assert!(
         tool.session_store()
             .get(key)
@@ -2399,21 +2406,43 @@ async fn persisted_session_blocks_quoted_named_fd_alias_array_dparen_param_and_f
     let fn_branch = BranchId::new(580);
     let fn_key = ShellSessionKey::new(session, fn_branch);
     let fn_tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
-    let call1 = fn_tool
+    let define_good = fn_tool
         .execute(
             make_invocation_for(
                 790,
                 session,
                 fn_branch,
                 json!({
-                    "command": "good_loop() { for x in a b; do echo \"$x\"; done; }\nfor_arith() { for ((i=0; i<2; i++)); do echo \"$i\"; done; }"
+                    "command": "good_loop() { for x in a b; do echo \"$x\"; done; }"
                 }),
             ),
             make_ctx(790),
         )
         .await
-        .expect("call 1 completes");
-    assert!(!call1.is_error, "{}", call1.details_json);
+        .expect("call 1a completes");
+    assert!(!define_good.is_error, "{}", define_good.details_json);
+
+    let define_arith = fn_tool
+        .execute(
+            make_invocation_for(
+                791,
+                session,
+                fn_branch,
+                json!({
+                    "command": "for_arith() { for ((i=0; i<2; i++)); do echo \"$i\"; done; }"
+                }),
+            ),
+            make_ctx(791),
+        )
+        .await
+        .expect("call 1b completes");
+    // On GNU bash `/bin/sh`, Call 1b succeeds (exit 0) and persistence drops `for_arith`; on pure
+    // POSIX `dash` (e.g. Ubuntu `/bin/sh`), `for ((...))` is rejected at parse time (exit 2).
+    assert!(
+        !define_arith.is_error || define_arith.details_json["exit_code"] == 2,
+        "{}",
+        define_arith.details_json
+    );
     let stored = fn_tool.session_store().get(fn_key).expect("session stored");
     assert!(stored.functions().contains_key("good_loop"));
     assert!(
@@ -2423,8 +2452,8 @@ async fn persisted_session_blocks_quoted_named_fd_alias_array_dparen_param_and_f
 
     let call2 = fn_tool
         .execute(
-            make_invocation_for(791, session, fn_branch, json!({ "command": "good_loop" })),
-            make_ctx(791),
+            make_invocation_for(792, session, fn_branch, json!({ "command": "good_loop" })),
+            make_ctx(792),
         )
         .await
         .expect("call 2 replays portable loop cleanly");
