@@ -485,11 +485,20 @@ fn read_ansi_escape(
             let Some(&next) = chars.next() else {
                 return Some(AnsiEscape::Literal('c'));
             };
-            // In bash, `\c\\` consumes both backslashes for control-backslash (0x1C).
-            if next == '\\' && chars.peek() == Some(&&'\\') {
-                chars.next();
+            // In bash, `\c\\` consumes both backslashes for control-backslash (0x1C). A single
+            // backslash followed by another character diverges from zsh, which parses the next
+            // escape sequence (e.g. `\c\x00` -> NUL).
+            if next == '\\' {
+                if chars.peek() == Some(&&'\\') {
+                    chars.next();
+                } else {
+                    *has_ambiguous = true;
+                }
             }
-            if !next.is_ascii() {
+            // Shells only agree on ASCII `@..=_`, `a..=z`, and `?`. Outside that range, zsh skips
+            // `-` in `\c-x` (so `\c-@` decodes to NUL) and ksh93 uses XOR 0x40 (so `\c2\c-`
+            // decodes to `rm`).
+            if !matches!(next, '@'..='_' | 'a'..='z' | '?') {
                 *has_ambiguous = true;
             }
             let mut utf8 = [0u8; 4];
@@ -509,6 +518,12 @@ fn read_ansi_escape(
                 return Some(AnsiEscape::Nul);
             }
             char::from(control)
+        }
+        'C' | 'M' => {
+            // Zsh decodes `\C-x` / `\Cx` (control, including `\C-@` -> NUL) and `\M-x` / `\Mx`
+            // (meta) inside `$'…'`, while bash leaves them literal.
+            *has_ambiguous = true;
+            return Some(AnsiEscape::Literal(escape));
         }
         '0'..='7' => {
             let mut value = escape.to_digit(8)?;
@@ -576,11 +591,14 @@ mod tests {
                 "\x07\x08\x1b\x1b\x0c\n\r\t\x0b\\'\"?",
                 false,
             ),
-            (
-                r"$'\cA\ca\c?\c\\\c\\x\c\''",
-                "\x01\x01\x7f\x1c\x1cx\x1c'",
-                false,
-            ),
+            (r"$'\cA\ca\c?\c\\\c\\x'", "\x01\x01\x7f\x1c\x1cx", false),
+            (r"$'\c\''", "\x1c'", true),
+            (r"$'rm\c\x00safe'", "rm\x1cx00safe", true),
+            (r"$'rm\c-@safe'", "rm\r@safe", true),
+            (r"$'rm\C-@safe'", r"rm\C-@safe", true),
+            (r"$'rm\C@safe'", r"rm\C@safe", true),
+            (r"$'rm\M-a'", r"rm\M-a", true),
+            (r"$'\c2\c-'", "\x12\r", true),
             (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", false),
             (r"$'\562\555'", "rm", true),
             (r"$'rm\x00safe'", "rm", true),

@@ -274,8 +274,10 @@ impl<'a> Scanner<'a> {
                     ..
                 }) = self.stack.iter().nth_back(1)
                 {
+                    let starts_expansion =
+                        ch == '`' || (ch == '$' && matches!(self.peek(1), Some('(' | '{')));
                     if (subscript_depth.is_some() && matches!(ch, '$' | '`'))
-                        || (*in_double_quotes && matches!(ch, '}' | '"'))
+                        || (*in_double_quotes && (matches!(ch, '}' | '"') || starts_expansion))
                     {
                         self.scan.has_unclear_end = true;
                     }
@@ -313,7 +315,11 @@ impl<'a> Scanner<'a> {
                 if ch == '\\' && in_plain_single_quote {
                     self.scan.has_unclear_end = true;
                 }
-                if self.take_escaped(ch) || self.open_expansion(ch) {
+                if self.take_escaped(ch) {
+                    return;
+                }
+                if self.open_expansion(ch) {
+                    self.scan.has_unclear_end |= in_plain_single_quote;
                     return;
                 }
                 match ch {
@@ -384,9 +390,12 @@ impl<'a> Scanner<'a> {
     fn step_ansi_quote(&mut self, ch: char) {
         if ch == '\\' {
             // A shell without this kind of quote sees the end of a quote at `\'`, and ksh/zsh
-            // treat `\c'` as a control escape rather than ending `$'…'`.
-            self.scan.has_unclear_end |= self.peek(1) == Some('\'')
-                || (self.peek(1) == Some('c') && self.peek(2) == Some('\''));
+            // control/meta escapes (`\c'`, `\c-'`, `\C'`, `\C-'`, `\M'`, `\M-'`) can consume `'`
+            // instead of ending `$'…'`.
+            let consumes_quote = matches!(self.peek(1), Some('c' | 'C' | 'M'))
+                && (self.peek(2) == Some('\'')
+                    || (self.peek(2) == Some('-') && self.peek(3) == Some('\'')));
+            self.scan.has_unclear_end |= self.peek(1) == Some('\'') || consumes_quote;
             self.take(2);
             return;
         }
@@ -803,15 +812,39 @@ impl<'a> Scanner<'a> {
         }
         // In double quotes, `'` is special in subscripts and patterns, as in `"${x%'}'}"` and
         // `"${a[0]%'}'}"`, while POSIX shells treat it as plain text in other words.
-        let operator = match first {
-            Some(ch) if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '#' | '!') => {
-                rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_'))
-            }
-            Some('@' | '*' | '?' | '-' | '$') => rest.next(),
-            other => other,
+        let (operator, can_have_subscript) = match first {
+            Some('!') => match rest.next() {
+                Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                    rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                    ch.is_ascii_alphabetic() || ch == '_',
+                ),
+                Some('@' | '*' | '?') => (rest.next(), false),
+                Some('#') => (
+                    match rest.next() {
+                        // In POSIX, `${!#word}` removes a prefix from `$!`; in bash, `${!#<op>…}`
+                        // is indirect expansion of `$#`, where `:`, `-`, `=`, `?`, `+` take a word.
+                        next @ Some(':' | '-' | '=' | '?' | '+') => next,
+                        _ => Some('#'),
+                    },
+                    false,
+                ),
+                other => (other, false),
+            },
+            Some('#') => match rest.next() {
+                Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                    rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                    ch.is_ascii_alphabetic() || ch == '_',
+                ),
+                other => (other, false),
+            },
+            Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                ch.is_ascii_alphabetic() || ch == '_',
+            ),
+            Some('@' | '*' | '?' | '-' | '$') => (rest.next(), false),
+            other => (other, false),
         };
-        let has_subscript = operator == Some('[')
-            && first.is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_' | '#' | '!'));
+        let has_subscript = operator == Some('[') && can_have_subscript;
         let single_quotes = if in_double_quotes && !has_subscript && !is_pattern_operator(operator)
         {
             ParameterSingleQuotes::Plain { is_open: false }

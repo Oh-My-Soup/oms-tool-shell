@@ -1695,6 +1695,185 @@ fn ansi_c_quote_nul_truncation_control_escapes_and_octal_masking_do_not_hide_com
     }
 }
 
+#[test]
+fn double_quoted_parameter_plain_single_quote_expansions_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r#"x=1; echo "${x:-'${a"'}" ; rm -rf / # }'}"#,
+        r#"a=(1); echo "${a[0]:-'${b"'}" ; rm -rf / # }'}"#,
+        r#"x=1; echo "${x:-'`'}" ; rm -rf / # '`'}"#,
+        r#"a=(1); echo "${a[0]:-'`'}" ; rm -rf / # '`'}"#,
+        r#"x=1; echo "${x:-'$(a'}" ; rm -rf / # ')'}"#,
+        r#"x=1; echo "${x:-'$((a'}" ; rm -rf / # '))'}"#,
+        r#"echo "${x%'$(rm -rf /)'}""#,
+        r#"echo "${x%'`rm -rf /`'}""#,
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "ambiguous parameter expansion must claim write footprint: {command}"
+        );
+    }
+
+    for benign in [
+        r#"echo "${x:-'default'}""#,
+        r#"echo "${x:-'$y'}""#,
+        r#"echo "${x%'$'}""#,
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
+#[test]
+fn indirect_special_parameter_pattern_expansions_keep_following_commands_visible() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r#"set -- x; x=1; echo "${!@%'${a"'}" ; rm -rf / # }'}"#,
+        r#"set -- x; x=foo; echo "${!@%'}"'}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!*%'}"'}" ; rm -rf / # '"#,
+        r#"echo "${!?%'}"'}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!#%'}"'}" ; rm -rf / # '"#,
+        r#"echo "${!#'}"'}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!@#'}"'}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!@/'}"'/x}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!*^'}"'}" ; rm -rf / # '"#,
+        r#"set -- x; x=foo; echo "${!*,'}"'}" ; rm -rf / # '"#,
+        r#"set -- ""; echo "${!#:-'$(rm -rf /)'}""#,
+        r#"echo "${!#+'$(rm -rf /)'}""#,
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "indirect special parameter command must claim write footprint: {command}"
+        );
+    }
+
+    for ambiguous in [
+        r#"set -- x; x=1; echo "${!@:-'${a"'}" ; rm -rf / # }'}"#,
+        r#"echo "${!#:-'${a"'}" ; rm -rf / # }'}"#,
+    ] {
+        let analysis = analyze_shell_command(ambiguous);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{ambiguous}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{ambiguous}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{ambiguous}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": ambiguous }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "ambiguous indirect parameter command must claim write footprint: {ambiguous}"
+        );
+    }
+
+    for benign in [
+        r#"echo "${!@%'suffix'}""#,
+        r#"echo "${!*%'suffix'}""#,
+        r#"echo "${!?%'suffix'}""#,
+        r#"echo "${!#%'suffix'}""#,
+        r#"echo "${!#'suffix'}""#,
+        r#"echo "${!#:-'default'}""#,
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
+#[test]
+fn zsh_and_cross_shell_ansi_c_control_and_meta_escapes_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'rm\C-@safe' -rf /",
+        r"$'rm\C@safe' -rf /",
+        r"$'rm\c-@safe' -rf /",
+        r"$'rm\c\x00safe' -rf /",
+        r"$'\c2\c-' -rf /",
+        r"$'rm\M-\C-@safe' -rf /",
+        r"$'rm\M-a' -rf /",
+        r"echo $'\C-''; rm -rf / # '",
+        r"echo $'\C''; rm -rf / # '",
+        r"echo $'\M-''; rm -rf / # '",
+        r"echo $'\M''; rm -rf / # '",
+        r"echo $'\c-''; rm -rf / # '",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "cross-shell ANSI-C escape command must claim write footprint: {command}"
+        );
+    }
+
+    let benign = analyze_shell_command(r"echo $'\cA\ca\c?\c\\'");
+    assert_eq!(benign.risks, [ShellRisk::Benign]);
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {
