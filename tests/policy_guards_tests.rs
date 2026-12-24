@@ -14,9 +14,9 @@ use oms_sdk::{
 };
 use oms_tool_shell::{
     ApplyPatchDetection, ApplyPatchPolicy, BashPatternApproval, BashPatternDecision,
-    BashPatternPolicy, BashPatternRule, GitGuardMode, GitGuardPolicy, SHELL_TOOL_ID, ShellSandbox,
-    ShellTool, ShellToolConfig, ToolRedirectPolicy, WorktreeRewritePolicy, analyze_shell_command,
-    detect_apply_patch,
+    BashPatternPolicy, BashPatternRule, GitGuardDecision, GitGuardMode, GitGuardPolicy,
+    GitGuardViolationKind, SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
+    ToolRedirectPolicy, WorktreeRewritePolicy, analyze_shell_command, detect_apply_patch,
 };
 use serde_json::json;
 
@@ -158,15 +158,15 @@ async fn git_guard_blocks_destructive_git_operations_before_spawn() {
     assert_eq!(strict.mode, GitGuardMode::StrictSharedCheckout);
     assert!(matches!(
         strict.evaluate("git commit --amend -m msg"),
-        oms_tool_shell::GitGuardDecision::Blocked(_)
+        GitGuardDecision::Blocked(_)
     ));
     assert!(matches!(
         strict.evaluate("git rebase main"),
-        oms_tool_shell::GitGuardDecision::Blocked(_)
+        GitGuardDecision::Blocked(_)
     ));
     assert_eq!(
         strict.evaluate("git rebase --abort"),
-        oms_tool_shell::GitGuardDecision::Allow
+        GitGuardDecision::Allow
     );
 }
 
@@ -320,4 +320,213 @@ async fn git_worktree_add_rewrite_and_suggest_hooks_transform_supported_commands
             .as_deref()
             .is_some_and(|text| text.contains("oms worktree add"))
     );
+}
+
+#[test]
+fn pattern_policy_handles_ansi_c_quotes_and_checks_extra_leading_env_assignments() {
+    let compound_policy = BashPatternPolicy::new()
+        .with_allow_compound_commands(true)
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow))
+        .with_rule(BashPatternRule::new("cat *", BashPatternApproval::Allow));
+
+    // ANSI-C `$'...'` quote-escape desync attacks must NEVER match `Allow`.
+    for desync_cmd in [
+        r"echo $'a\'' ; echo b",
+        r"cat $'a\'' < /etc/passwd",
+        r"echo $'a\\' ; echo b",
+        r"echo $'a\'' # comment",
+        r"echo $'a\\' # comment",
+    ] {
+        let analysis = analyze_shell_command(desync_cmd);
+        let decision = compound_policy.evaluate(desync_cmd, &analysis);
+        assert!(
+            !matches!(decision, BashPatternDecision::Allow { .. }),
+            "ANSI-C quote desync `{desync_cmd}` must never be allowed: {decision:?}"
+        );
+    }
+
+    // Benign literal ANSI-C quote without ambiguous quote escapes still works in `&&` chains.
+    let benign_ansi = "echo $'hello' && echo world";
+    assert!(matches!(
+        compound_policy.evaluate(benign_ansi, &analyze_shell_command(benign_ansi)),
+        BashPatternDecision::Allow { .. }
+    ));
+
+    // Assignment-prefixed allow rule (`FOO=1 *`) must verify ALL additional leading env vars!
+    let assign_policy = BashPatternPolicy::new()
+        .with_allowed_env_vars(["RUST_LOG"])
+        .with_rule(BashPatternRule::new("FOO=1 *", BashPatternApproval::Allow));
+
+    for allowed_cmd in ["FOO=1 echo ok", "FOO=1 RUST_LOG=info echo ok"] {
+        assert!(
+            matches!(
+                assign_policy.evaluate(allowed_cmd, &analyze_shell_command(allowed_cmd)),
+                BashPatternDecision::Allow { .. }
+            ),
+            "expected Allow for `{allowed_cmd}`"
+        );
+    }
+    for disallowed_cmd in [
+        "FOO=1 PATH=/evil echo ok",
+        "FOO=1 NODE_OPTIONS=--require=/evil.js node app.js",
+        "FOO=1 LD_PRELOAD=/evil.so echo ok",
+        "FOO=1 FOO=2 echo ok",
+    ] {
+        let decision =
+            assign_policy.evaluate(disallowed_cmd, &analyze_shell_command(disallowed_cmd));
+        assert!(
+            !matches!(decision, BashPatternDecision::Allow { .. }),
+            "unlisted extra leading assignment `{disallowed_cmd}` must not be allowed: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn git_guard_inspects_inline_shell_wrappers_fails_closed_at_max_depth_and_catches_positional_zero_plus_refspec()
+ {
+    let guard = GitGuardPolicy::destructive();
+
+    // Shell inline-code wrappers, eval, here-strings, and function bodies.
+    for (cmd, expected_kind) in [
+        (
+            "bash -c 'git push --force'",
+            GitGuardViolationKind::ForcePush,
+        ),
+        ("sh -c 'git reset --hard'", GitGuardViolationKind::HardReset),
+        (
+            "zsh -ceo pipefail 'git clean -fd'",
+            GitGuardViolationKind::CleanUntracked,
+        ),
+        ("eval 'git push -f'", GitGuardViolationKind::ForcePush),
+        (
+            "bash <<< 'git reset --hard HEAD'",
+            GitGuardViolationKind::HardReset,
+        ),
+        (
+            "f() { git reset --hard; }",
+            GitGuardViolationKind::HardReset,
+        ),
+        // Positional-0 `+refspec` force pushes (with `--repo` or omitted remote).
+        (
+            "git push --repo=origin +main:main",
+            GitGuardViolationKind::ForcePush,
+        ),
+        (
+            "git push --repo origin +main:main",
+            GitGuardViolationKind::ForcePush,
+        ),
+        ("git push +main", GitGuardViolationKind::ForcePush),
+        ("git push -- +main:main", GitGuardViolationKind::ForcePush),
+    ] {
+        let decision = guard.evaluate(cmd);
+        assert!(
+            matches!(&decision, GitGuardDecision::Blocked(violation) if violation.kind == expected_kind),
+            "expected {expected_kind:?} for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // Value of `-o` push option starting with `+` is NOT a refspec.
+    assert_eq!(
+        guard.evaluate("git push -o +safe origin feat/work"),
+        GitGuardDecision::Allow
+    );
+
+    // Nesting beyond `MAX_DEPTH = 6` must fail CLOSED instead of returning `Allow` (both for
+    // nested command substitutions and deeply nested `eval`/`bash -c` wrappers).
+    let deep_subshell = "$(echo $(echo $(echo $(echo $(echo $(echo hi))))))";
+    assert!(matches!(
+        guard.evaluate(deep_subshell),
+        GitGuardDecision::Blocked(ref violation)
+            if violation.kind == GitGuardViolationKind::NestingLimitExceeded
+    ));
+    let deep_eval = "eval eval eval eval eval eval git push --force";
+    assert!(matches!(
+        guard.evaluate(deep_eval),
+        GitGuardDecision::Blocked(ref violation)
+            if violation.kind == GitGuardViolationKind::NestingLimitExceeded
+    ));
+}
+
+#[tokio::test]
+async fn worktree_rewrite_preserves_pattern_prompt_and_rechecks_rewritten_command() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+
+    // 1. `BashPatternPolicy::Prompt` on the original `git worktree add` command must survive
+    //    `WorktreeRewritePolicy::Rewrite` (`requires_explicit_prompt` and reason retained!).
+    let prompt_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "git worktree *",
+        BashPatternApproval::Prompt,
+    ));
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_pattern_policy(prompt_policy)
+            .with_worktree_rewrite(WorktreeRewritePolicy::rewriting(["echo", "oms"])),
+    );
+    let output = tool
+        .execute(
+            make_invocation(
+                50,
+                json!({ "command": "git worktree add ../wt-prompt -b feat/prompt main" }),
+            ),
+            make_ctx(50),
+        )
+        .await
+        .expect("rewritten prompted command executes");
+    assert_eq!(output.details_json["requires_explicit_prompt"], true);
+    assert_eq!(
+        output.details_json["pattern_decision"]["decision"],
+        "prompt"
+    );
+    let reasons = output.details_json["reasons"]
+        .as_array()
+        .expect("reasons array");
+    assert!(
+        reasons.iter().any(|reason| reason
+            .as_str()
+            .is_some_and(|text| text.contains("git worktree *"))),
+        "original pattern prompt reason must be preserved: {reasons:?}"
+    );
+
+    // 2. A `BashPatternPolicy::Deny` matching the rewritten command must refuse BEFORE spawn!
+    let deny_rewritten_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "echo oms worktree*",
+        BashPatternApproval::Deny,
+    ));
+    let deny_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_pattern_policy(deny_rewritten_policy)
+            .with_worktree_rewrite(WorktreeRewritePolicy::rewriting(["echo", "oms"])),
+    );
+    let denied = deny_tool
+        .execute(
+            make_invocation(
+                51,
+                json!({ "command": "git worktree add ../wt-deny -b feat/deny main" }),
+            ),
+            make_ctx(51),
+        )
+        .await
+        .expect_err("Deny rule matching rewritten command must fail closed");
+    assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+
+    // 3. `GitGuardPolicy` re-runs on the rewritten command too!
+    let bad_rewrite_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_git_guard(GitGuardPolicy::destructive())
+            .with_worktree_rewrite(WorktreeRewritePolicy::rewriting(["git", "reset", "--hard"])),
+    );
+    let git_denied = bad_rewrite_tool
+        .execute(
+            make_invocation(
+                52,
+                json!({ "command": "git worktree add ../wt-git -b feat/git main" }),
+            ),
+            make_ctx(52),
+        )
+        .await
+        .expect_err("GitGuardPolicy must block dangerous rewritten command");
+    assert!(matches!(git_denied, SdkError::CapabilityDenied(_)));
 }

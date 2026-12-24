@@ -1,9 +1,6 @@
 //! Process spawning and environment overlay helpers for [`super::ShellTool`].
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 
 use oms_confinement::{StdioConfig, spawn_clean_env, spawn_confined_with_stdio};
 use oms_contracts::ToolInvocation;
@@ -17,7 +14,10 @@ use super::{
 use crate::{
     jobs::ManagedProcess,
     sandbox::{prepare_sandbox, sandbox_error, unsandboxed_env},
-    session::ShellSessionState,
+    session::{
+        SessionStateCapture, ShellSessionState,
+        env_guard::{is_code_loading_env_var, is_sandbox_protected_env_var},
+    },
     shell_program::ShellInvocation,
 };
 
@@ -32,10 +32,17 @@ pub(super) async fn spawn_managed_process(
     cwd: &Path,
     extra_env: Option<&[(String, String)]>,
     session_state: Option<&ShellSessionState>,
+    capture_session_state: bool,
     invocation: &ToolInvocation,
     ctx: &ToolExecutionContext,
-) -> Result<(ManagedProcess, Vec<(String, String)>, Option<PathBuf>), SdkError> {
-    let sandboxed = matches!(checked.authority, CallAuthority::Sandboxed { .. });
+) -> Result<
+    (
+        ManagedProcess,
+        Vec<(String, String)>,
+        Option<SessionStateCapture>,
+    ),
+    SdkError,
+> {
     match checked.authority {
         CallAuthority::Sandboxed { network } => {
             let domain = format!(
@@ -46,16 +53,25 @@ pub(super) async fn spawn_managed_process(
             let mut sandbox = prepare_sandbox(config, &checked.shell, cwd, domain, network).await?;
             let base_env = sandbox.policy.allowed_env.clone();
             if let Some(overlay) = extra_env {
-                merge_env_overlay(&mut sandbox.policy.allowed_env, overlay, true);
+                merge_env_overlay(&mut sandbox.policy.allowed_env, overlay);
             }
             if let Some(state) = session_state {
                 sandbox.policy.allowed_env =
                     state.merge_into_env(&sandbox.policy.allowed_env, true);
             }
-            let state_file =
-                session_state.map(|_| sandbox.private_dir().join(".oms-session-state"));
-            let wrapped_command = match (session_state, &state_file) {
-                (Some(state), Some(path)) => state.wrap_command_for_persistence(command_text, path),
+            let state_capture = if capture_session_state {
+                session_state.map(|_| {
+                    SessionStateCapture::sandboxed(sandbox.private_dir().join(".oms-session-state"))
+                })
+            } else {
+                None
+            };
+            let wrapped_command = match (session_state, &state_capture) {
+                (Some(state), Some(capture)) => state.wrap_command_for_persistence_with_nonce(
+                    command_text,
+                    capture.path(),
+                    capture.nonce(),
+                ),
                 _ => command_text.to_owned(),
             };
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
@@ -78,7 +94,7 @@ pub(super) async fn spawn_managed_process(
                     sandbox: Box::new(sandbox),
                 },
                 base_env,
-                state_file,
+                state_capture,
             ))
         }
         CallAuthority::Unsandboxed => {
@@ -86,31 +102,22 @@ pub(super) async fn spawn_managed_process(
             let base_env = unsandboxed_env(config, &checked.shell);
             let mut env = base_env.clone();
             if let Some(overlay) = extra_env {
-                merge_env_overlay(&mut env, overlay, sandboxed);
+                merge_env_overlay(&mut env, overlay);
             }
             if let Some(state) = session_state {
                 env = state.merge_into_env(&env, false);
             }
-            let state_file = if session_state.is_some() {
-                let temp = tempfile::Builder::new()
-                    .prefix("oms-session-state-")
-                    .tempfile()
-                    .map_err(|err| {
-                        SdkError::Internal(format!(
-                            "failed creating session state capture file: {err}"
-                        ))
-                    })?;
-                let (_, path) = temp.keep().map_err(|err| {
-                    SdkError::Internal(format!(
-                        "failed persisting session state capture file: {err}"
-                    ))
-                })?;
-                Some(path)
+            let state_capture = if capture_session_state && session_state.is_some() {
+                Some(SessionStateCapture::unsandboxed_temp()?)
             } else {
                 None
             };
-            let wrapped_command = match (session_state, &state_file) {
-                (Some(state), Some(path)) => state.wrap_command_for_persistence(command_text, path),
+            let wrapped_command = match (session_state, &state_capture) {
+                (Some(state), Some(capture)) => state.wrap_command_for_persistence_with_nonce(
+                    command_text,
+                    capture.path(),
+                    capture.nonce(),
+                ),
                 _ => command_text.to_owned(),
             };
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
@@ -125,37 +132,24 @@ pub(super) async fn spawn_managed_process(
             .map_err(|error| {
                 SdkError::Internal(format!("failed to spawn shell command: {error}"))
             })?;
-            Ok((ManagedProcess::Unsandboxed { tree }, base_env, state_file))
+            Ok((
+                ManagedProcess::Unsandboxed { tree },
+                base_env,
+                state_capture,
+            ))
         }
     }
 }
 
-pub(super) fn merge_env_overlay(
-    target: &mut Vec<(String, String)>,
-    overlay: &[(String, String)],
-    sandboxed: bool,
-) {
+/// Overlay `direnv` environment additions onto `target`, refusing sandbox-protected and
+/// code-loading variables fail-closed.
+pub(super) fn merge_env_overlay(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
     let mut map: BTreeMap<String, String> = target.drain(..).collect();
     for (key, val) in overlay {
-        if sandboxed
-            && matches!(
-                key.as_str(),
-                "TMPDIR" | "TMP" | "TEMP" | "GIT_CONFIG_GLOBAL"
-            )
-        {
+        if is_sandbox_protected_env_var(key) || is_code_loading_env_var(key) {
             continue;
         }
         map.insert(key.clone(), val.clone());
     }
     target.extend(map);
-}
-
-pub(super) fn copy_state_file_to_temp(src: &Path) -> std::io::Result<PathBuf> {
-    let bytes = std::fs::read(src)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix("oms-session-state-copy-")
-        .tempfile()?;
-    std::io::Write::write_all(&mut temp, &bytes)?;
-    let (_, path) = temp.keep().map_err(|err| err.error)?;
-    Ok(path)
 }

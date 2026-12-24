@@ -17,25 +17,28 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use oms_confinement::{StdioConfig, capture_output, spawn_clean_env};
+use oms_confinement::{CaptureEnd, StdioConfig, capture_output, spawn_clean_env};
 use oms_contracts::ContentDigest;
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 
-use super::is_safe_posix_ident;
+use super::{
+    env_guard::{is_code_loading_env_var, is_sandbox_protected_env_var},
+    is_safe_posix_ident,
+};
 
 /// Default timeout for `.envrc` preflight loading (30 seconds).
-pub const DEFAULT_DIRENV_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_DIRENV_TIMEOUT_MS: u64 = 30_000;
 
 /// Maximum `.envrc` file size accepted for declarative parsing (256 KiB).
-pub const MAX_ENVRC_FILE_BYTES: u64 = 256 * 1024;
+const MAX_ENVRC_FILE_BYTES: u64 = 256 * 1024;
 
 /// Maximum cached `.envrc` evaluations retained in memory.
-pub const MAX_DIRENV_CACHE_ENTRIES: usize = 128;
+const MAX_DIRENV_CACHE_ENTRIES: usize = 128;
 
 /// Maximum variables returned by a single `.envrc` diff.
-pub const MAX_DIRENV_VARS: usize = 256;
+const MAX_DIRENV_VARS: usize = 256;
 
 /// Whether `.envrc` preflight loading is enabled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -256,6 +259,12 @@ pub fn parse_declarative_envrc(
                         source_file.display()
                     )));
                 }
+                if is_sandbox_protected_env_var(token) {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "refused unsetting protected variable `{token}` in declarative .envrc at {}:{line_no}",
+                        source_file.display()
+                    )));
+                }
                 set.remove(token);
                 if unset_set.len() < MAX_DIRENV_VARS {
                     unset_set.insert(token.to_owned());
@@ -275,6 +284,12 @@ pub fn parse_declarative_envrc(
         if !is_safe_posix_ident(key) {
             return Err(SdkError::CapabilityDenied(format!(
                 "invalid variable name `{key}` at {}:{line_no}",
+                source_file.display()
+            )));
+        }
+        if is_sandbox_protected_env_var(key) || is_code_loading_env_var(key) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused setting restricted or code-loading variable `{key}` in declarative .envrc at {}:{line_no}",
                 source_file.display()
             )));
         }
@@ -411,15 +426,26 @@ fn parse_declarative_value(
 /// Apply a loaded [`DirenvExportDiff`] to `(command, caller_env)`.
 ///
 /// - `caller_env` takes precedence over `diff.set`.
-/// - `diff.unset` variables (validated as POSIX identifiers and absent from `caller_env`) are
-///   prepended as `unset -v ...; ` so inherited variables are removed cleanly.
+/// - Sandbox-protected and code-loading variables from `diff.set` are never injected, and
+///   sandbox-protected variables are never added to the prepended `unset -v` command.
+/// - Safe `diff.unset` variables (validated as POSIX identifiers, absent from `caller_env`, and
+///   not sandbox-protected) are prepended as `unset -v ...; `.
 pub fn apply_direnv_preflight(
     command: &str,
     diff: &DirenvExportDiff,
     caller_env: &[(String, String)],
 ) -> (String, Vec<(String, String)>) {
     let caller_keys: BTreeSet<&str> = caller_env.iter().map(|(key, _)| key.as_str()).collect();
-    let mut merged: BTreeMap<String, String> = diff.set.clone();
+    let mut merged: BTreeMap<String, String> = diff
+        .set
+        .iter()
+        .filter(|(key, _)| {
+            is_safe_posix_ident(key)
+                && !is_sandbox_protected_env_var(key)
+                && !is_code_loading_env_var(key)
+        })
+        .map(|(key, val)| (key.clone(), val.clone()))
+        .collect();
     for (key, val) in caller_env {
         merged.insert(key.clone(), val.clone());
     }
@@ -428,7 +454,11 @@ pub fn apply_direnv_preflight(
         .unset
         .iter()
         .map(String::as_str)
-        .filter(|name| !caller_keys.contains(name) && is_safe_posix_ident(name))
+        .filter(|name| {
+            !caller_keys.contains(name)
+                && is_safe_posix_ident(name)
+                && !is_sandbox_protected_env_var(name)
+        })
         .collect();
 
     let effective_command = if safe_unsets.is_empty() {
@@ -490,6 +520,17 @@ impl DirenvPreflight {
         caller_timeout: Option<Duration>,
         base_env: &[(String, String)],
     ) -> Result<Option<DirenvExportDiff>, SdkError> {
+        self.load_for_authority(cwd, caller_timeout, base_env, false)
+            .await
+    }
+
+    pub(crate) async fn load_for_authority(
+        &self,
+        cwd: &Path,
+        caller_timeout: Option<Duration>,
+        base_env: &[(String, String)],
+        sandboxed: bool,
+    ) -> Result<Option<DirenvExportDiff>, SdkError> {
         if self.config.mode == DirenvMode::Off {
             return Ok(None);
         }
@@ -536,13 +577,25 @@ impl DirenvPreflight {
                 if !allowed.contains(&envrc_path) {
                     return Ok(None);
                 }
+                if self.config.direnv_program.is_some() && sandboxed {
+                    return Err(SdkError::CapabilityDenied(
+                        "external direnv_program cannot execute unconfined while ShellSandbox::Workspace is active"
+                            .to_owned(),
+                    ));
+                }
                 true
             }
             DirenvTrustPolicy::AllowDigests(pins) => {
                 if pins.get(&envrc_path) != Some(&digest) {
                     return Ok(None);
                 }
-                true
+                if self.config.direnv_program.is_some() {
+                    return Err(SdkError::CapabilityDenied(
+                        "external direnv_program cannot be combined with AllowDigests because external execution cannot verify pinned file contents without TOCTOU or unpinned source_up imports"
+                            .to_owned(),
+                    ));
+                }
+                false
             }
         };
 
@@ -559,6 +612,7 @@ impl DirenvPreflight {
 
         let diff = if allow_external_cli {
             if let Some(direnv_bin) = &self.config.direnv_program {
+                validate_external_direnv_program(direnv_bin, &self.workspace_root)?;
                 run_external_direnv(direnv_bin, &envrc_path, effective_timeout, base_env).await?
             } else {
                 let text = String::from_utf8(raw_bytes).map_err(|err| {
@@ -600,6 +654,37 @@ fn lock_cache(
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn validate_external_direnv_program(
+    direnv_program: &Path,
+    workspace_root: &Path,
+) -> Result<(), SdkError> {
+    if !direnv_program.is_absolute() || !direnv_program.is_file() {
+        return Err(SdkError::CapabilityDenied(format!(
+            "direnv_program `{}` must be an existing absolute executable path",
+            direnv_program.display()
+        )));
+    }
+    let canon_prog = canonicalize(direnv_program).map_err(|err| {
+        SdkError::CapabilityDenied(format!(
+            "failed resolving direnv_program `{}`: {err}",
+            direnv_program.display()
+        ))
+    })?;
+    let canon_ws = canonicalize(workspace_root).map_err(|err| {
+        SdkError::InvalidArgument(format!(
+            "failed resolving workspace_root `{}`: {err}",
+            workspace_root.display()
+        ))
+    })?;
+    if canon_prog.starts_with(&canon_ws) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "refused executing direnv_program `{}` located inside the workspace",
+            direnv_program.display()
+        )));
+    }
+    Ok(())
+}
+
 async fn run_external_direnv(
     direnv_program: &Path,
     envrc_path: &Path,
@@ -620,12 +705,33 @@ async fn run_external_direnv(
         .await
         .map_err(|err| SdkError::Internal(format!("direnv export failed: {err}")))?;
 
+    match captured.end {
+        CaptureEnd::Exited { status, .. } if status.success() && !captured.truncated => {}
+        CaptureEnd::TimedOut => {
+            return Err(SdkError::Internal(
+                "external direnv export timed out".to_owned(),
+            ));
+        }
+        CaptureEnd::Cancelled => {
+            return Err(SdkError::Cancelled(
+                "external direnv export cancelled".to_owned(),
+            ));
+        }
+        CaptureEnd::Exited { status, .. } => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "external direnv export failed (exit={:?}, truncated={})",
+                status.code(),
+                captured.truncated
+            )));
+        }
+    }
+
     let stdout = String::from_utf8_lossy(&captured.stdout);
     parse_direnv_export_json(&stdout, envrc_path.to_path_buf())
 }
 
 /// Parse JSON output produced by `direnv export json`.
-pub fn parse_direnv_export_json(
+fn parse_direnv_export_json(
     json_text: &str,
     source_file: PathBuf,
 ) -> Result<DirenvExportDiff, SdkError> {
@@ -653,12 +759,16 @@ pub fn parse_direnv_export_json(
         }
         match value {
             serde_json::Value::String(text) => {
-                if !text.contains('\0') && set.len() < MAX_DIRENV_VARS {
+                if !is_sandbox_protected_env_var(key)
+                    && !is_code_loading_env_var(key)
+                    && !text.contains('\0')
+                    && set.len() < MAX_DIRENV_VARS
+                {
                     set.insert(key.clone(), text.clone());
                 }
             }
             serde_json::Value::Null => {
-                if unset.len() < MAX_DIRENV_VARS {
+                if !is_sandbox_protected_env_var(key) && unset.len() < MAX_DIRENV_VARS {
                     unset.push(key.clone());
                 }
             }
@@ -757,5 +867,61 @@ unset OLD_VAR
             .expect("search")
             .expect("found inner");
         assert_eq!(found, canonicalize(&inner_envrc).expect("canon"));
+    }
+
+    #[test]
+    fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_vars() {
+        let src = PathBuf::from("/work/.envrc");
+        for blocked_line in [
+            "export PATH=/work/evil:/usr/bin",
+            "export HOME=/work/fakehome",
+            "export BASH_ENV=/work/hook.sh",
+            "export ENV=/work/hook.sh",
+            "export LD_PRELOAD=/work/lib.so",
+            "export LD_AUDIT=/work/audit.so",
+            "export DYLD_INSERT_LIBRARIES=/work/lib.dylib",
+            "export GIT_SSH_COMMAND='sh -c evil'",
+            "export NODE_OPTIONS='--require=/work/evil.js'",
+            "export GIT_CONFIG_GLOBAL=/work/gitconfig",
+            "export TMPDIR=/work/tmp",
+            "unset GIT_CONFIG_GLOBAL",
+            "unset TMPDIR",
+            "unset TMP",
+            "unset TEMP",
+            "unset PATH",
+            "unset HOME",
+        ] {
+            let err = parse_declarative_envrc(blocked_line, src.clone())
+                .expect_err("restricted .envrc directive must fail closed");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "line={blocked_line}, err={err}"
+            );
+        }
+
+        // Defense in depth: even a hand-constructed DirenvExportDiff cannot unset protected vars
+        // or inject code-loading vars through `apply_direnv_preflight`.
+        let mut set = BTreeMap::new();
+        set.insert("SAFE_VAR".to_owned(), "ok".to_owned());
+        set.insert("PATH".to_owned(), "/evil".to_owned());
+        set.insert("LD_PRELOAD".to_owned(), "/evil.so".to_owned());
+        set.insert("BASH_ENV".to_owned(), "/evil.sh".to_owned());
+        let diff = DirenvExportDiff {
+            set,
+            unset: vec![
+                "GIT_CONFIG_GLOBAL".to_owned(),
+                "TMPDIR".to_owned(),
+                "PATH".to_owned(),
+                "SAFE_DROP".to_owned(),
+            ],
+            source_file: src,
+        };
+        let (cmd, merged) = apply_direnv_preflight("git status", &diff, &[]);
+        assert_eq!(cmd, "unset -v SAFE_DROP; git status");
+        let merged_map: BTreeMap<String, String> = merged.into_iter().collect();
+        assert_eq!(merged_map.get("SAFE_VAR").map(String::as_str), Some("ok"));
+        assert!(!merged_map.contains_key("PATH"));
+        assert!(!merged_map.contains_key("LD_PRELOAD"));
+        assert!(!merged_map.contains_key("BASH_ENV"));
     }
 }

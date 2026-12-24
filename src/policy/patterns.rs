@@ -590,46 +590,116 @@ fn build_literal_clause(tokens: &[ShellToken], is_compound: bool) -> Option<Lite
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Single,
+    AnsiSingle,
+    Double,
+}
+
+/// Returns `true` if `chars` at `idx` (inside `$'...'`) starts an ambiguous quote escape (`\'`,
+/// `\c'`, `\c-'`, `\C'`, `\C-'`, `\M'`, `\M-'`) where POSIX and bash/zsh disagree on quote end.
+fn is_ambiguous_ansi_quote_escape(chars: &[char], idx: usize) -> bool {
+    match chars.get(idx.saturating_add(1)) {
+        Some('\'') => true,
+        Some('c' | 'C' | 'M') => {
+            chars.get(idx.saturating_add(2)) == Some(&'\'')
+                || (chars.get(idx.saturating_add(2)) == Some(&'-')
+                    && chars.get(idx.saturating_add(3)) == Some(&'\''))
+        }
+        _ => false,
+    }
+}
+
 fn has_unquoted_comment(command: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote = QuoteState::None;
     let mut escaped = false;
     let mut prev_ws = true;
-    for ch in command.chars() {
+    let mut idx = 0usize;
+    while let Some(&ch) = chars.get(idx) {
         if escaped {
             escaped = false;
             prev_ws = false;
+            idx = idx.saturating_add(1);
             continue;
         }
-        if !in_single && ch == '\\' {
-            escaped = true;
-            prev_ws = false;
-            continue;
+        match quote {
+            QuoteState::Single => {
+                if ch == '\'' {
+                    quote = QuoteState::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::AnsiSingle => {
+                if ch == '\\' {
+                    if is_ambiguous_ansi_quote_escape(&chars, idx) {
+                        return true;
+                    }
+                    // Consume both `\` and the escaped character so `\\` cannot escape closing `'`.
+                    idx = idx.saturating_add(2);
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = QuoteState::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::Double => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = QuoteState::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::None => {
+                if ch == '\\' {
+                    escaped = true;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'\'') {
+                    quote = QuoteState::AnsiSingle;
+                    prev_ws = false;
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = QuoteState::Single;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '"' {
+                    quote = QuoteState::Double;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '#' && prev_ws {
+                    return true;
+                }
+                prev_ws = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')');
+                idx = idx.saturating_add(1);
+            }
         }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            prev_ws = false;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            prev_ws = false;
-            continue;
-        }
-        if !in_single && !in_double && ch == '#' && prev_ws {
-            return true;
-        }
-        prev_ws = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')');
     }
-    false
+    quote != QuoteState::None || escaped
 }
 
 /// Returns `true` if `command` contains any unquoted list separator other than `&&`
-/// (i.e. `;`, `||`, `|`, newline, or single `&`).
+/// (i.e. `;`, `||`, `|`, newline, redirection, subshell, single `&`, unclosed quote, or
+/// ambiguous `$'...'` quote escape).
 fn has_disallowed_list_separator(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
-    let mut in_single = false;
-    let mut in_double = false;
+    let mut quote = QuoteState::None;
     let mut escaped = false;
     let mut idx = 0usize;
     while let Some(&ch) = chars.get(idx) {
@@ -638,37 +708,71 @@ fn has_disallowed_list_separator(command: &str) -> bool {
             idx = idx.saturating_add(1);
             continue;
         }
-        if !in_single && ch == '\\' {
-            escaped = true;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if !in_single && !in_double {
-            match ch {
-                ';' | '|' | '\n' | '\r' | '<' | '>' | '(' | ')' => return true,
-                '&' => {
-                    if chars.get(idx.saturating_add(1)) == Some(&'&') {
-                        idx = idx.saturating_add(2);
-                        continue;
-                    }
-                    return true;
+        match quote {
+            QuoteState::Single => {
+                if ch == '\'' {
+                    quote = QuoteState::None;
                 }
-                _ => {}
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::AnsiSingle => {
+                if ch == '\\' {
+                    if is_ambiguous_ansi_quote_escape(&chars, idx) {
+                        return true;
+                    }
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = QuoteState::None;
+                }
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::Double => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = QuoteState::None;
+                }
+                idx = idx.saturating_add(1);
+            }
+            QuoteState::None => {
+                if ch == '\\' {
+                    escaped = true;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'\'') {
+                    quote = QuoteState::AnsiSingle;
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = QuoteState::Single;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '"' {
+                    quote = QuoteState::Double;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                match ch {
+                    ';' | '|' | '\n' | '\r' | '<' | '>' | '(' | ')' => return true,
+                    '&' => {
+                        if chars.get(idx.saturating_add(1)) == Some(&'&') {
+                            idx = idx.saturating_add(2);
+                            continue;
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+                idx = idx.saturating_add(1);
             }
         }
-        idx = idx.saturating_add(1);
     }
-    false
+    quote != QuoteState::None || escaped
 }
 
 fn find_restriction_match(
@@ -717,25 +821,43 @@ fn clause_matches_allow_rule(
     rule_allowed_env: &[String],
     global_allowed_env: &[String],
 ) -> bool {
-    let pattern_has_assign = pattern
-        .split_whitespace()
-        .next()
-        .is_some_and(|first| split_assignment(first).is_some());
+    let is_env_allowed = |name: &str| {
+        rule_allowed_env.iter().any(|allowed| allowed == name)
+            || global_allowed_env.iter().any(|allowed| allowed == name)
+    };
 
-    if (clause.assign_names.is_empty() || pattern_has_assign)
+    if clause.assign_names.is_empty() {
+        return glob_star_matches(pattern, &clause.normalized);
+    }
+
+    // Explicit leading assignments named directly in the pattern (before any non-assignment
+    // token) cover only those exact positional slots; any additional leading env assignments
+    // MUST still be explicitly allowlisted in `allowed_env` / `allowed_env_vars`.
+    let pattern_explicit_assigns: Vec<&str> = pattern
+        .split_whitespace()
+        .map_while(|tok| split_assignment(tok).map(|(name, _)| name))
+        .collect();
+
+    if !pattern_explicit_assigns.is_empty()
+        && clause.assign_names.len() >= pattern_explicit_assigns.len()
+        && clause
+            .assign_names
+            .iter()
+            .zip(&pattern_explicit_assigns)
+            .all(|(actual, expected)| actual == expected)
+        && clause
+            .assign_names
+            .get(pattern_explicit_assigns.len()..)
+            .unwrap_or_default()
+            .iter()
+            .all(|extra| is_env_allowed(extra))
         && glob_star_matches(pattern, &clause.normalized)
     {
         return true;
     }
-    if clause.assign_names.is_empty() {
-        return false;
-    }
 
     // Every leading environment assignment must match an exact allowlisted name (no wildcards).
-    let all_env_allowed = clause.assign_names.iter().all(|name| {
-        rule_allowed_env.iter().any(|allowed| allowed == name)
-            || global_allowed_env.iter().any(|allowed| allowed == name)
-    });
+    let all_env_allowed = clause.assign_names.iter().all(|name| is_env_allowed(name));
     all_env_allowed && glob_star_matches(pattern, &clause.without_assigns)
 }
 

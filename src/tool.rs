@@ -11,7 +11,7 @@ mod output;
 mod spawn;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -34,14 +34,14 @@ pub use self::config::{
     SHELL_TOOL_ID, ShellExecutionMode, ShellToolConfig,
 };
 use self::{
-    checks::{CheckedCommand, check_command, default_authority},
+    checks::{CheckedCommand, check_command, check_session_replay, default_authority},
     config::ShellInput,
     description::{COMMAND_ARGUMENT, tool_description},
     output::{
         ProcessOutcome, build_background_promoted_output, build_classic_output, build_pty_output,
         build_service_started_output, build_streaming_output, finalize_outcome,
     },
-    spawn::{copy_state_file_to_temp, merge_env_overlay, spawn_managed_process},
+    spawn::{merge_env_overlay, spawn_managed_process},
 };
 use crate::{
     jobs::{ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, ShellJobController},
@@ -50,8 +50,8 @@ use crate::{
     pty::{ActivePtySession, PtyControlHandle, PtyExecutionConfig},
     sandbox::unsandboxed_env,
     session::{
-        DirenvMode, DirenvPreflight, ShellSessionKey, ShellSessionState, ShellSessionStore,
-        apply_direnv_preflight,
+        CapturedSessionState, DirenvMode, DirenvPreflight, ShellSessionKey, ShellSessionState,
+        ShellSessionStore, apply_direnv_preflight,
     },
     shell_program::ShellInvocation,
 };
@@ -248,18 +248,26 @@ impl ShellTool {
         session_state: Option<&ShellSessionState>,
         invocation: &ToolInvocation,
         ctx: &mut ToolExecutionContext,
-    ) -> Result<(ProcessOutcome, Vec<(String, String)>, Option<PathBuf>), SdkError> {
+    ) -> Result<
+        (
+            ProcessOutcome,
+            Vec<(String, String)>,
+            Option<CapturedSessionState>,
+        ),
+        SdkError,
+    > {
         let CaptureLimits {
             timeout,
             max_output_bytes,
         } = limits;
-        let (process, base_env, state_file) = spawn_managed_process(
+        let (process, base_env, state_capture) = spawn_managed_process(
             &self.config,
             command_text,
             checked,
             cwd,
             extra_env,
             session_state,
+            session_state.is_some(),
             invocation,
             ctx,
         )
@@ -272,11 +280,20 @@ impl ShellTool {
                     .map_err(|error| {
                         SdkError::Internal(format!("failed waiting on shell child: {error}"))
                     })?;
-                let persisted_copy = state_file
-                    .as_deref()
-                    .and_then(|src| copy_state_file_to_temp(src).ok());
+                let outcome = finalize_outcome(&cap);
+                let captured_state = if outcome.cancelled || outcome.timed_out {
+                    None
+                } else {
+                    state_capture.as_ref().and_then(|capture| {
+                        capture.read_bounded().map(|raw| CapturedSessionState {
+                            raw,
+                            nonce: capture.nonce().to_owned(),
+                        })
+                    })
+                };
                 drop(sandbox);
-                return Ok((finalize_outcome(&cap), base_env, persisted_copy));
+                drop(state_capture);
+                return Ok((outcome, base_env, captured_state));
             }
             ManagedProcess::Unsandboxed { tree } => {
                 capture_output(tree, timeout, max_output_bytes, ctx.cancel.cancelled())
@@ -286,7 +303,19 @@ impl ShellTool {
                     })?
             }
         };
-        Ok((finalize_outcome(&captured), base_env, state_file))
+        let outcome = finalize_outcome(&captured);
+        let captured_state = if outcome.cancelled || outcome.timed_out {
+            None
+        } else {
+            state_capture.as_ref().and_then(|capture| {
+                capture.read_bounded().map(|raw| CapturedSessionState {
+                    raw,
+                    nonce: capture.nonce().to_owned(),
+                })
+            })
+        };
+        drop(state_capture);
+        Ok((outcome, base_env, captured_state))
     }
 
     #[expect(
@@ -307,7 +336,7 @@ impl ShellTool {
     ) -> Result<ToolOutput, SdkError> {
         let mut env = unsandboxed_env(&self.config, &checked.shell);
         if let Some(overlay) = extra_env {
-            merge_env_overlay(&mut env, overlay, false);
+            merge_env_overlay(&mut env, overlay);
         }
         if let Some(state) = session_state {
             env = state.merge_into_env(&env, false);
@@ -483,10 +512,14 @@ impl Tool for ShellTool {
                     "ready": {
                         "type": "object",
                         "additionalProperties": false,
-                        "description": "Optional readiness probe for a named service (`port` TCP probe and/or `log` stdout regex).",
+                        "description": "Optional readiness probe for a named service (`port` loopback TCP probe requiring network access and/or `log` stdout regex).",
                         "properties": {
                             "port": { "type": "integer", "minimum": 1, "maximum": 65_535 },
-                            "host": { "type": "string", "minLength": 1 },
+                            "host": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Loopback address to probe (`localhost`, `127.0.0.1`, or `::1`)."
+                            },
                             "log": { "type": "string", "minLength": 1 },
                             "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300_000 }
                         }
@@ -569,13 +602,17 @@ impl Tool for ShellTool {
             Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
         };
 
-        // 3. Load optional persistent shell session state and resolve confined `cwd`.
+        // 3. Load optional persistent shell session state, re-evaluate policies over any
+        //    persisted aliases/functions, and resolve confined `cwd`.
         let session_key = ShellSessionKey::new(invocation.session_id, invocation.branch_id);
         let mut session_state = if self.config.persistent_session {
             Some(self.sessions.get_or_create(session_key)?)
         } else {
             None
         };
+        if let Some(state) = session_state.as_ref() {
+            check_session_replay(&self.config, &mut checked, state)?;
+        }
         let cwd = self.resolve_cwd(
             input.working_subdir.as_deref(),
             session_state.as_ref().map(ShellSessionState::cwd),
@@ -586,28 +623,36 @@ impl Tool for ShellTool {
         let mut direnv_overlay: Option<Vec<(String, String)>> = None;
         if self.config.direnv.mode == DirenvMode::Auto {
             let preflight_env = self.config.allowed_env.clone();
+            let sandboxed = matches!(authority, checks::CallAuthority::Sandboxed { .. });
             if let Some(diff) = self
                 .direnv
-                .load(
+                .load_for_authority(
                     &cwd,
                     Some(Duration::from_millis(timeout_ms)),
                     &preflight_env,
+                    sandboxed,
                 )
                 .await?
             {
                 checked.extra.direnv_source = Some(diff.source_file.to_string_lossy().into_owned());
-                let session_overrides: Vec<(String, String)> =
-                    session_state.as_ref().map_or_default(|state| {
-                        state
-                            .exported_env()
-                            .iter()
-                            .map(|(key, val)| (key.clone(), val.clone()))
-                            .collect()
-                    });
+                // Include configured `allowed_env` and session overrides so direnv cannot unset or
+                // override configured/session variables, while only overlaying net-new safe keys.
+                let mut caller_env = self.config.allowed_env.clone();
+                if let Some(state) = session_state.as_ref() {
+                    for (key, val) in state.exported_env() {
+                        caller_env.push((key.clone(), val.clone()));
+                    }
+                }
                 let (prefixed_cmd, merged_diff_env) =
-                    apply_direnv_preflight(&command_to_run, &diff, &session_overrides);
+                    apply_direnv_preflight(&command_to_run, &diff, &caller_env);
                 command_to_run = prefixed_cmd;
-                direnv_overlay = Some(merged_diff_env);
+                let caller_keys: BTreeSet<&str> =
+                    caller_env.iter().map(|(key, _)| key.as_str()).collect();
+                let overlay_only: Vec<(String, String)> = merged_diff_env
+                    .into_iter()
+                    .filter(|(key, _)| !caller_keys.contains(key.as_str()))
+                    .collect();
+                direnv_overlay = Some(overlay_only);
             }
         }
 
@@ -626,13 +671,21 @@ impl Tool for ShellTool {
 
         // 5. Route to Named Service / PTY / Streaming+Auto-Background / Classic path.
         if let Some(service_name) = checked.service_name.clone() {
-            let (process, _base_env, _state_file) = spawn_managed_process(
+            self.jobs.ensure_service_can_start(
+                invocation.session_id,
+                invocation.branch_id,
+                &service_name,
+            )?;
+            // Named services do NOT capture foreground session state (avoids wrapping long-lived
+            // services in persistence traps or creating leaked state temp files).
+            let (process, _base_env, _state_capture) = spawn_managed_process(
                 &self.config,
                 &command_to_run,
                 &checked,
                 &cwd,
                 direnv_overlay.as_deref(),
                 session_state.as_ref(),
+                false,
                 &invocation,
                 &ctx,
             )
@@ -640,8 +693,7 @@ impl Tool for ShellTool {
             let max_lifetime = input
                 .timeout_ms
                 .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)));
-            let sink_config =
-                self.build_sink_config(max_output_bytes, Some(format!("svc-{service_name}")));
+            let sink_config = self.build_sink_config(max_output_bytes, None);
             let snapshot = self
                 .jobs
                 .start_named_service(
@@ -686,13 +738,14 @@ impl Tool for ShellTool {
                 .auto_background_ms
                 .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)))
                 .or(self.config.auto_background_after);
-            let (process, base_env, state_file) = spawn_managed_process(
+            let (process, base_env, state_capture) = spawn_managed_process(
                 &self.config,
                 &command_to_run,
                 &checked,
                 &cwd,
                 direnv_overlay.as_deref(),
                 session_state.as_ref(),
+                session_state.is_some(),
                 &invocation,
                 &ctx,
             )
@@ -713,6 +766,7 @@ impl Tool for ShellTool {
                 .run_or_background(
                     process,
                     spec,
+                    state_capture,
                     ctx.cancel.clone(),
                     Some(ctx.progress.clone()),
                 )
@@ -720,9 +774,6 @@ impl Tool for ShellTool {
 
             match result {
                 ForegroundOrBackground::Backgrounded(snapshot) => {
-                    if let Some(path) = state_file {
-                        drop(std::fs::remove_file(path));
-                    }
                     return Ok(build_background_promoted_output(
                         &snapshot,
                         &checked.analysis,
@@ -732,21 +783,23 @@ impl Tool for ShellTool {
                 }
                 ForegroundOrBackground::Completed(outcome) => {
                     if outcome.cancelled {
-                        if let Some(path) = state_file {
-                            drop(std::fs::remove_file(path));
-                        }
                         return Err(SdkError::Cancelled(
                             "shell command cancelled and terminated".into(),
                         ));
                     }
-                    if let (Some(state), Some(path)) = (session_state.as_mut(), state_file) {
+                    if let (Some(state), Some(captured)) =
+                        (session_state.as_mut(), outcome.captured_state.as_ref())
+                    {
                         if !outcome.timed_out {
-                            let report =
-                                state.apply_captured_state_file(&path, &base_env, &command_to_run);
+                            let report = state.apply_captured_state_str(
+                                &captured.raw,
+                                &captured.nonce,
+                                &base_env,
+                                &command_to_run,
+                            );
                             checked.extra.session_report = Some(report);
                             self.sessions.save(session_key, state.clone());
                         }
-                        drop(std::fs::remove_file(path));
                     }
                     let total_bytes = outcome.stdout_bytes.saturating_add(outcome.stderr_bytes);
                     ctx.progress
@@ -777,7 +830,7 @@ impl Tool for ShellTool {
         }
 
         // Classic fast path preserving 100% existing behavior for all baseline tests.
-        let (outcome, base_env, state_file) = self
+        let (outcome, base_env, captured_state) = self
             .run_classic_process(
                 &command_to_run,
                 &checked,
@@ -791,21 +844,22 @@ impl Tool for ShellTool {
             .await?;
 
         if outcome.cancelled {
-            if let Some(path) = state_file {
-                drop(std::fs::remove_file(path));
-            }
             return Err(SdkError::Cancelled(
                 "shell command cancelled and terminated".into(),
             ));
         }
 
-        if let (Some(state), Some(path)) = (session_state.as_mut(), state_file) {
+        if let (Some(state), Some(captured)) = (session_state.as_mut(), captured_state.as_ref()) {
             if !outcome.timed_out {
-                let report = state.apply_captured_state_file(&path, &base_env, &command_to_run);
+                let report = state.apply_captured_state_str(
+                    &captured.raw,
+                    &captured.nonce,
+                    &base_env,
+                    &command_to_run,
+                );
                 checked.extra.session_report = Some(report);
                 self.sessions.save(session_key, state.clone());
             }
-            drop(std::fs::remove_file(path));
         }
 
         let total_bytes = outcome.stdout_bytes.saturating_add(outcome.stderr_bytes);

@@ -1,11 +1,16 @@
 //! Named background service validation and readiness probes (TCP port & stdout regex).
 
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use oms_sdk::SdkError;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+
+use crate::output_sink::is_windows_reserved_device_name;
 
 /// Maximum compiled regex NFA size for service readiness probes (explicit `DoS` bound).
 const MAX_PROBE_REGEX_SIZE_BYTES: usize = 512 * 1024;
@@ -22,7 +27,8 @@ pub const MAX_READINESS_TIMEOUT_MS: u64 = 300_000;
 /// Default TCP readiness poll interval (50 ms).
 pub const DEFAULT_READINESS_POLL_MS: u64 = 50;
 
-/// Validate a named background service identifier (`1..=48` of `[A-Za-z0-9._-]`, leading alnum).
+/// Validate a named background service identifier (`1..=48` of `[A-Za-z0-9._-]`, leading alnum,
+/// no `..`, no trailing `.`, and no Windows reserved device name).
 pub fn validate_service_name(name: &str) -> Result<(), SdkError> {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
@@ -40,6 +46,21 @@ pub fn validate_service_name(name: &str) -> Result<(), SdkError> {
     {
         return Err(SdkError::InvalidArgument(format!(
             "service name `{name}` must start with an ASCII letter or digit and contain only [A-Za-z0-9._-]"
+        )));
+    }
+    if name.contains("..") {
+        return Err(SdkError::InvalidArgument(format!(
+            "service name `{name}` must not contain `..`"
+        )));
+    }
+    if name.ends_with('.') {
+        return Err(SdkError::InvalidArgument(format!(
+            "service name `{name}` must not end with `.`"
+        )));
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(SdkError::InvalidArgument(format!(
+            "service name `{name}` uses a reserved Windows device name"
         )));
     }
     Ok(())
@@ -65,26 +86,50 @@ impl TcpReadinessProbe {
         Self::new("localhost", port)
     }
 
-    /// Construct a validated [`TcpReadinessProbe`] for `host:port`.
+    /// Construct a validated loopback [`TcpReadinessProbe`] for `host:port`.
+    ///
+    /// Only loopback targets (`"localhost"`, literal IPv4 `127.0.0.0/8`, or literal IPv6 `::1`)
+    /// are permitted to prevent host-side SSRF and DNS exfiltration.
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, SdkError> {
-        let host = host.into().trim().to_owned();
+        let raw_host = host.into();
+        let trimmed = raw_host.trim();
         if port == 0 {
             return Err(SdkError::InvalidArgument(
                 "TCP readiness probe port must be in 1..=65535".to_owned(),
             ));
         }
-        if host.is_empty()
-            || host.len() > 253
-            || host
+        if trimmed.is_empty()
+            || trimmed.len() > 253
+            || trimmed
                 .chars()
                 .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/')
         {
             return Err(SdkError::InvalidArgument(format!(
-                "invalid TCP readiness probe host `{host}`"
+                "invalid TCP readiness probe host `{trimmed}`"
             )));
         }
+        let host = validate_loopback_host(trimmed)?;
         Ok(Self { host, port })
     }
+}
+
+fn validate_loopback_host(host: &str) -> Result<String, SdkError> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok("localhost".to_owned());
+    }
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| inner.contains(':'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(ip.to_string());
+        }
+    }
+    Err(SdkError::CapabilityDenied(format!(
+        "TCP readiness probe host `{host}` must be a loopback address (localhost, 127.0.0.1, or ::1)"
+    )))
 }
 
 /// Readiness probe specification for a named background service.
@@ -200,27 +245,37 @@ pub enum ServiceReadinessStatus {
     FailedBeforeReady { reason: String },
 }
 
-/// Probe whether `probe.host:probe.port` accepts a TCP connection within `connect_timeout`.
-pub async fn probe_tcp_once(probe: &TcpReadinessProbe, connect_timeout: Duration) -> bool {
+/// Probe whether a validated loopback `probe.host:probe.port` accepts a TCP connection within
+/// `connect_timeout`. Never performs DNS lookups or connects to non-loopback addresses.
+pub(super) async fn probe_tcp_once(probe: &TcpReadinessProbe, connect_timeout: Duration) -> bool {
+    if probe.port == 0 {
+        return false;
+    }
     if probe.host.eq_ignore_ascii_case("localhost") {
-        let v4 = tokio::time::timeout(
-            connect_timeout,
-            TcpStream::connect(("127.0.0.1", probe.port)),
-        )
-        .await;
+        let v4_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, probe.port));
+        let v4 = tokio::time::timeout(connect_timeout, TcpStream::connect(v4_addr)).await;
         if matches!(v4, Ok(Ok(_))) {
             return true;
         }
-        let v6 =
-            tokio::time::timeout(connect_timeout, TcpStream::connect(("::1", probe.port))).await;
+        let v6_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, probe.port));
+        let v6 = tokio::time::timeout(connect_timeout, TcpStream::connect(v6_addr)).await;
         return matches!(v6, Ok(Ok(_)));
     }
+    let unbracketed = probe
+        .host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| inner.contains(':'))
+        .unwrap_or(probe.host.as_str());
+    let Ok(ip) = unbracketed.parse::<IpAddr>() else {
+        return false;
+    };
+    if !ip.is_loopback() {
+        return false;
+    }
+    let addr = SocketAddr::new(ip, probe.port);
     matches!(
-        tokio::time::timeout(
-            connect_timeout,
-            TcpStream::connect((probe.host.as_str(), probe.port))
-        )
-        .await,
+        tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await,
         Ok(Ok(_))
     )
 }
@@ -288,6 +343,11 @@ mod tests {
         assert!(validate_service_name("").is_err());
         assert!(validate_service_name("-bad").is_err());
         assert!(validate_service_name("../escape").is_err());
+        assert!(validate_service_name("svc..bad").is_err());
+        assert!(validate_service_name("trailing.").is_err());
+        assert!(validate_service_name("CON").is_err());
+        assert!(validate_service_name("nul.1").is_err());
+        assert!(validate_service_name("LPT9").is_err());
         assert!(validate_service_name(&"a".repeat(49)).is_err());
 
         let regex = Regex::new(r"listening on port \d+").expect("regex");
@@ -297,5 +357,50 @@ mod tests {
             matcher.push_text("ing on port 8080\n"),
             Some("listening on port 8080")
         );
+    }
+
+    #[test]
+    fn tcp_readiness_probe_accepts_only_loopback_targets() {
+        assert_eq!(
+            TcpReadinessProbe::new("localhost", 8080)
+                .expect("localhost")
+                .host,
+            "localhost"
+        );
+        assert_eq!(
+            TcpReadinessProbe::new("127.0.0.1", 8080)
+                .expect("ipv4 loopback")
+                .host,
+            "127.0.0.1"
+        );
+        assert_eq!(
+            TcpReadinessProbe::new("::1", 8080)
+                .expect("ipv6 loopback")
+                .host,
+            "::1"
+        );
+        assert_eq!(
+            TcpReadinessProbe::new("[::1]", 8080)
+                .expect("bracketed ipv6 loopback")
+                .host,
+            "::1"
+        );
+
+        for rejected in [
+            "169.254.169.254",
+            "10.0.0.1",
+            "0.0.0.0",
+            "::",
+            "::ffff:127.0.0.1",
+            "example.com",
+            "exfil.attacker.test",
+        ] {
+            let err = TcpReadinessProbe::new(rejected, 80)
+                .expect_err("non-loopback host must be refused");
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "host={rejected}, err={err}"
+            );
+        }
     }
 }

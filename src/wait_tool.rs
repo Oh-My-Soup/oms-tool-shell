@@ -18,8 +18,8 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ContentBlock, MountMode, SchedulingClass, SessionId, SpeculationClass,
-    ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, BranchId, ContentBlock, MountMode, SchedulingClass, SessionId,
+    SpeculationClass, ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
@@ -254,14 +254,18 @@ impl WaitTool {
         lock_streaks(&self.streaks).remove(&session_id);
     }
 
-    fn collect_watched(&self, session_id: SessionId, job_ids: &[String]) -> Vec<ShellJobSnapshot> {
+    fn collect_watched(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        job_ids: &[String],
+    ) -> Vec<ShellJobSnapshot> {
         if job_ids.is_empty() {
-            return self.jobs.list_jobs(session_id);
+            return self.jobs.list_jobs_for(session_id, branch_id);
         }
         job_ids
             .iter()
-            .filter_map(|id| self.jobs.get_job(id))
-            .filter(|snap| snap.session_id == session_id)
+            .filter_map(|id| self.jobs.get_job_for(session_id, branch_id, id))
             .collect()
     }
 }
@@ -341,16 +345,17 @@ impl Tool for WaitTool {
             ));
         }
 
-        // Validate explicit job IDs belong to this session.
+        // Validate explicit job IDs belong to this (session_id, branch_id).
         if !input.job_ids.is_empty() {
             for id in &input.job_ids {
-                match self.jobs.get_job(id) {
-                    Some(snap) if snap.session_id == invocation.session_id => {}
-                    _ => {
-                        return Err(SdkError::NotFound(format!(
-                            "background job or service `{id}` not found for this session"
-                        )));
-                    }
+                if self
+                    .jobs
+                    .get_job_for(invocation.session_id, invocation.branch_id, id)
+                    .is_none()
+                {
+                    return Err(SdkError::NotFound(format!(
+                        "background job or service `{id}` not found for this session"
+                    )));
                 }
             }
         }
@@ -368,7 +373,8 @@ impl Tool for WaitTool {
         progress_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Quick check before blocking.
-        let initial_watched = self.collect_watched(invocation.session_id, &input.job_ids);
+        let initial_watched =
+            self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
         if initial_watched.is_empty() {
             self.clear_idle_streak(invocation.session_id);
             return Ok(build_wait_output(
@@ -405,7 +411,8 @@ impl Tool for WaitTool {
         let mut first_settled_at: Option<tokio::time::Instant> = None;
 
         loop {
-            let watched = self.collect_watched(invocation.session_id, &input.job_ids);
+            let watched =
+                self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
             let any_matched = watched
                 .iter()
                 .any(|snap| satisfies_target(snap, input.wait_for));
@@ -457,7 +464,8 @@ impl Tool for WaitTool {
             }
         }
 
-        let final_watched = self.collect_watched(invocation.session_id, &input.job_ids);
+        let final_watched =
+            self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
         let idle_streak = if timed_out {
             self.record_idle_timeout(invocation.session_id)
         } else {

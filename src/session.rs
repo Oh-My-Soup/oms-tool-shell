@@ -2,7 +2,9 @@
 //! shell functions) across sequential tool calls, with strict workspace-root `cwd` confinement
 //! and optional `direnv` `.envrc` preflight loading.
 
-pub mod direnv;
+mod direnv;
+pub(crate) mod env_guard;
+pub(crate) mod replay;
 mod snapshot;
 
 use std::{
@@ -21,9 +23,15 @@ pub use self::direnv::{
     DirenvConfig, DirenvExportDiff, DirenvMode, DirenvPreflight, DirenvTrustPolicy,
     apply_direnv_preflight, find_envrc, parse_declarative_envrc,
 };
-use self::snapshot::{
-    extract_posix_function_definitions, extract_unset_function_names, parse_state_snapshot,
+use self::{
+    env_guard::{is_code_loading_env_var, is_ephemeral_env_var, is_sandbox_protected_env_var},
+    replay::validate_function_definition,
+    snapshot::{
+        extract_posix_function_definitions, extract_unset_function_names, generate_snapshot_nonce,
+        parse_state_snapshot,
+    },
 };
+use crate::policy::detect_blocked_control_chars;
 
 /// Typed session identity key for [`ShellSessionStore`] (`CS-27`, `CS-82`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -87,33 +95,72 @@ pub struct StateUpdateReport {
     pub function_count: usize,
 }
 
-/// Environment variables managed by the shell runtime or sandbox that must never be persisted
-/// across calls as user session exports.
-const EPHEMERAL_ENV_VARS: &[&str] = &[
-    "PWD",
-    "OLDPWD",
-    "SHLVL",
-    "_",
-    "PPID",
-    "IFS",
-    "OPTIND",
-    "OPTARG",
-    "PS1",
-    "PS2",
-    "PS4",
-    "LINENO",
-    "RANDOM",
-    "SECONDS",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "GIT_CONFIG_GLOBAL",
-    "OMS_SHELL_COMMAND",
-    "BASH_EXECUTION_STRING",
-    "FUNCNAME",
-];
-
 const MAX_STATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// RAII handle to a single invocation's session state capture file and per-invocation marker nonce.
+///
+/// In sandboxed mode the file lives inside the sandbox's private `TempDir` and is removed when the
+/// sandbox drops; in unsandboxed mode it uses [`tempfile::TempPath`] (closed handle, deleted on
+/// `Drop`) so error, cancel, timeout, and background-promotion paths never leak temporary files.
+pub(crate) struct SessionStateCapture {
+    kind: SessionStateCaptureKind,
+    nonce: String,
+}
+
+enum SessionStateCaptureKind {
+    SandboxedPath(PathBuf),
+    UnsandboxedTemp(tempfile::TempPath),
+}
+
+impl SessionStateCapture {
+    pub(crate) fn sandboxed(path: PathBuf) -> Self {
+        Self {
+            kind: SessionStateCaptureKind::SandboxedPath(path),
+            nonce: generate_snapshot_nonce(),
+        }
+    }
+
+    pub(crate) fn unsandboxed_temp() -> Result<Self, SdkError> {
+        let temp = tempfile::Builder::new()
+            .prefix("oms-session-state-")
+            .tempfile()
+            .map_err(|err| {
+                SdkError::Internal(format!("failed creating session state capture file: {err}"))
+            })?;
+        Ok(Self {
+            kind: SessionStateCaptureKind::UnsandboxedTemp(temp.into_temp_path()),
+            nonce: generate_snapshot_nonce(),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match &self.kind {
+            SessionStateCaptureKind::SandboxedPath(path) => path.as_path(),
+            SessionStateCaptureKind::UnsandboxedTemp(temp) => temp.as_ref(),
+        }
+    }
+
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    /// Read the captured state file into memory (bounded to `MAX_STATE_FILE_BYTES`) before its
+    /// backing `TempDir` or `TempPath` is dropped.
+    pub(crate) fn read_bounded(&self) -> Option<String> {
+        let path = self.path();
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > MAX_STATE_FILE_BYTES {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    }
+}
+
+/// Captured raw state snapshot plus the exact per-invocation marker nonce expected by the parser.
+pub(crate) struct CapturedSessionState {
+    pub(crate) raw: String,
+    pub(crate) nonce: String,
+}
 
 /// Persistent POSIX shell session state confined strictly to a workspace root directory.
 ///
@@ -131,6 +178,7 @@ pub struct ShellSessionState {
     aliases: BTreeMap<String, String>,
     functions: BTreeMap<String, String>,
     limits: ShellSessionLimits,
+    capture_nonce: String,
 }
 
 impl fmt::Debug for ShellSessionState {
@@ -186,6 +234,7 @@ impl ShellSessionState {
             aliases: BTreeMap::new(),
             functions: BTreeMap::new(),
             limits,
+            capture_nonce: generate_snapshot_nonce(),
         })
     }
 
@@ -278,6 +327,11 @@ impl ShellSessionState {
                 "invalid POSIX environment variable name `{key}`"
             )));
         }
+        if is_code_loading_env_var(&key) || is_sandbox_protected_env_var(&key) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused persisting restricted or code-loading environment variable `{key}`"
+            )));
+        }
         if val.contains('\0') {
             return Err(SdkError::InvalidArgument(format!(
                 "environment variable `{key}` value must not contain NUL bytes"
@@ -309,6 +363,11 @@ impl ShellSessionState {
                 "invalid POSIX environment variable name `{name}`"
             )));
         }
+        if is_sandbox_protected_env_var(name) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused unsetting protected environment variable `{name}`"
+            )));
+        }
         self.exported_env.remove(name);
         if self.unset_env.len() < self.limits.max_env_vars {
             self.unset_env.insert(name.to_owned());
@@ -329,6 +388,11 @@ impl ShellSessionState {
                 "invalid shell alias definition `{key}`"
             )));
         }
+        if let Some(desc) = detect_blocked_control_chars(&val) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "shell alias `{key}` contains blocked control characters: {desc}"
+            )));
+        }
         if !self.aliases.contains_key(&key) && self.aliases.len() >= self.limits.max_aliases {
             return Err(SdkError::InvalidArgument(format!(
                 "session alias limit ({}) exceeded",
@@ -344,25 +408,21 @@ impl ShellSessionState {
         self.aliases.remove(name);
     }
 
-    /// Persist a shell function definition (`name -> full POSIX definition`).
+    /// Persist a validated POSIX shell function definition (`name -> full POSIX definition`).
     pub fn define_function(
         &mut self,
         name: impl Into<String>,
         definition: impl Into<String>,
     ) -> Result<(), SdkError> {
         let key = name.into();
-        let body = definition.into();
-        if !is_safe_posix_ident(&key) || body.contains('\0') {
-            return Err(SdkError::InvalidArgument(format!(
-                "invalid shell function name `{key}`"
-            )));
-        }
-        if body.len() > self.limits.max_function_body_bytes {
+        let raw_body = definition.into();
+        if raw_body.len() > self.limits.max_function_body_bytes {
             return Err(SdkError::InvalidArgument(format!(
                 "shell function `{key}` exceeds body limit of {} bytes",
                 self.limits.max_function_body_bytes
             )));
         }
+        let body = validate_function_definition(&key, &raw_body)?;
         if !self.functions.contains_key(&key) && self.functions.len() >= self.limits.max_functions {
             return Err(SdkError::InvalidArgument(format!(
                 "session function limit ({}) exceeded",
@@ -389,8 +449,9 @@ impl ShellSessionState {
 
     /// Merge persisted session environment variables onto `base_env`.
     ///
-    /// When `sandboxed` is `true`, sandbox-critical variables (`TMPDIR`, `TMP`, `TEMP`,
-    /// `GIT_CONFIG_GLOBAL`) are protected from being overridden or unset by session state.
+    /// Code-loading variables are never injected; when `sandboxed` is `true`, sandbox-protected
+    /// variables (`TMPDIR`, `TMP`, `TEMP`, `PATH`, `HOME`, `GIT_CONFIG_GLOBAL`, etc.) are
+    /// protected from being overridden or unset by session state.
     pub fn merge_into_env(
         &self,
         base_env: &[(String, String)],
@@ -398,13 +459,13 @@ impl ShellSessionState {
     ) -> Vec<(String, String)> {
         let mut merged: BTreeMap<String, String> = base_env.iter().cloned().collect();
         for removed in &self.unset_env {
-            if sandboxed && is_sandbox_protected_var(removed) {
+            if sandboxed && is_sandbox_protected_env_var(removed) {
                 continue;
             }
             merged.remove(removed);
         }
         for (key, val) in &self.exported_env {
-            if sandboxed && is_sandbox_protected_var(key) {
+            if is_code_loading_env_var(key) || (sandboxed && is_sandbox_protected_env_var(key)) {
                 continue;
             }
             merged.insert(key.clone(), val.clone());
@@ -412,41 +473,96 @@ impl ShellSessionState {
         merged.into_iter().collect()
     }
 
+    /// Render the alias and validated function restoration preamble replayed before user commands.
+    pub(crate) fn replay_preamble(&self) -> String {
+        let mut preamble = String::new();
+        for (name, body) in &self.aliases {
+            if is_safe_alias_name(name)
+                && !body.contains('\0')
+                && detect_blocked_control_chars(body).is_none()
+            {
+                preamble.push_str("alias ");
+                preamble.push_str(name);
+                preamble.push('=');
+                preamble.push_str(&posix_single_quote(body));
+                preamble.push('\n');
+            }
+        }
+        for (name, definition) in &self.functions {
+            if let Ok(valid) = validate_function_definition(name, definition) {
+                preamble.push_str(&valid);
+                if !valid.ends_with('\n') {
+                    preamble.push('\n');
+                }
+            }
+        }
+        preamble
+    }
+
     /// Wrap `user_command` with session alias/function restoration and an `EXIT`-trap state
     /// capture epilogue that writes updated `cwd`, exports, aliases, and functions to
     /// `state_file` without polluting `stdout` or `stderr`.
     pub fn wrap_command_for_persistence(&self, user_command: &str, state_file: &Path) -> String {
-        let mut script = String::with_capacity(user_command.len().saturating_add(512));
+        self.wrap_command_for_persistence_with_nonce(user_command, state_file, &self.capture_nonce)
+    }
+
+    pub(crate) fn wrap_command_for_persistence_with_nonce(
+        &self,
+        user_command: &str,
+        state_file: &Path,
+        nonce: &str,
+    ) -> String {
+        let mid = nonce.len() / 2;
+        let (nonce_head, nonce_tail) = nonce.split_at(mid);
+        let pwd_cmd = if cfg!(windows) {
+            "pwd -W 2>/dev/null || pwd -P"
+        } else {
+            "pwd -P"
+        };
+
+        let mut script = String::with_capacity(user_command.len().saturating_add(640));
         // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
         script.push_str("shopt -s expand_aliases 2>/dev/null || true\n");
-        for (name, body) in &self.aliases {
-            script.push_str("alias ");
-            script.push_str(name);
-            script.push('=');
-            script.push_str(&posix_single_quote(body));
-            script.push('\n');
-        }
-        for definition in self.functions.values() {
-            script.push_str(definition);
-            if !definition.ends_with('\n') {
-                script.push('\n');
-            }
-        }
+        script.push_str(&self.replay_preamble());
         script.push_str("__oms_state_file=");
         script.push_str(&posix_single_quote(&state_file.to_string_lossy()));
         script.push('\n');
         script.push_str("__oms_capture_state() {\n");
         script.push_str("  __oms_ec=$?\n");
         script.push_str("  {\n");
-        script.push_str("    printf '===OMS_STATE_%s===\\n' 'CWD_7F3A'\n");
-        script.push_str("    pwd -P\n");
-        script.push_str("    printf '===OMS_STATE_%s===\\n' 'ENV_7F3A'\n");
+        // Split the per-invocation nonce across two printf arguments so `declare -f` never emits
+        // a literal marker line inside the `FUNCS` block.
+        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'CWD' '");
+        script.push_str(nonce_head);
+        script.push_str("' '");
+        script.push_str(nonce_tail);
+        script.push_str("'\n");
+        script.push_str("    ");
+        script.push_str(pwd_cmd);
+        script.push('\n');
+        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'ENV' '");
+        script.push_str(nonce_head);
+        script.push_str("' '");
+        script.push_str(nonce_tail);
+        script.push_str("'\n");
         script.push_str("    export -p\n");
-        script.push_str("    printf '===OMS_STATE_%s===\\n' 'ALIAS_7F3A'\n");
+        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'ALIAS' '");
+        script.push_str(nonce_head);
+        script.push_str("' '");
+        script.push_str(nonce_tail);
+        script.push_str("'\n");
         script.push_str("    alias 2>/dev/null || true\n");
-        script.push_str("    printf '===OMS_STATE_%s===\\n' 'FUNCS_7F3A'\n");
+        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'FUNCS' '");
+        script.push_str(nonce_head);
+        script.push_str("' '");
+        script.push_str(nonce_tail);
+        script.push_str("'\n");
         script.push_str("    (declare -f 2>/dev/null || typeset -f 2>/dev/null || true)\n");
-        script.push_str("    printf '===OMS_STATE_%s===\\n' 'END_7F3A'\n");
+        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'END' '");
+        script.push_str(nonce_head);
+        script.push_str("' '");
+        script.push_str(nonce_tail);
+        script.push_str("'\n");
         script.push_str("  } > \"$__oms_state_file\" 2>/dev/null || true\n");
         script.push_str("  exit \"$__oms_ec\"\n");
         script.push_str("}\n");
@@ -466,24 +582,37 @@ impl ShellSessionState {
         base_env: &[(String, String)],
         executed_command: &str,
     ) -> StateUpdateReport {
-        let mut report = StateUpdateReport::default();
+        let nonce = self.capture_nonce.clone();
+        self.capture_nonce = generate_snapshot_nonce();
         let Ok(meta) = fs::metadata(state_file) else {
-            return self.finish_report(report);
+            return self.finish_report(StateUpdateReport::default());
         };
         if meta.len() > MAX_STATE_FILE_BYTES {
-            return self.finish_report(report);
+            return self.finish_report(StateUpdateReport::default());
         }
         let Ok(raw) = fs::read_to_string(state_file) else {
-            return self.finish_report(report);
+            return self.finish_report(StateUpdateReport::default());
         };
-        let Some(parsed) = parse_state_snapshot(&raw) else {
+        self.apply_captured_state_str(&raw, &nonce, base_env, executed_command)
+    }
+
+    pub(crate) fn apply_captured_state_str(
+        &mut self,
+        raw: &str,
+        nonce: &str,
+        base_env: &[(String, String)],
+        executed_command: &str,
+    ) -> StateUpdateReport {
+        let mut report = StateUpdateReport::default();
+        self.capture_nonce = generate_snapshot_nonce();
+        let Some(parsed) = parse_state_snapshot(raw, nonce) else {
             return self.finish_report(report);
         };
 
         // 1. Confine captured `cwd` strictly within `workspace_root` (fail closed!).
         let prev_cwd = self.cwd.clone();
         if !parsed.cwd.is_empty() {
-            let candidate = PathBuf::from(&parsed.cwd);
+            let candidate = parse_captured_cwd_for_platform(&parsed.cwd, cfg!(windows));
             match self.set_cwd(&candidate) {
                 Ok(new_cwd) => {
                     report.cwd_changed = new_cwd != prev_cwd;
@@ -505,6 +634,7 @@ impl ShellSessionState {
             if !parsed.env.contains_key(&key) {
                 self.exported_env.remove(&key);
                 if base_map.contains_key(key.as_str())
+                    && !is_sandbox_protected_env_var(&key)
                     && self.unset_env.len() < self.limits.max_env_vars
                 {
                     self.unset_env.insert(key);
@@ -513,7 +643,8 @@ impl ShellSessionState {
         }
         for &base_key in base_map.keys() {
             if !is_ephemeral_env_var(base_key)
-                && !is_sandbox_protected_var(base_key)
+                && !is_sandbox_protected_env_var(base_key)
+                && !is_code_loading_env_var(base_key)
                 && !parsed.env.contains_key(base_key)
                 && self.unset_env.len() < self.limits.max_env_vars
             {
@@ -521,7 +652,11 @@ impl ShellSessionState {
             }
         }
         for (key, val) in parsed.env {
-            if is_ephemeral_env_var(&key) || key.starts_with("__oms_") {
+            if is_ephemeral_env_var(&key)
+                || is_sandbox_protected_env_var(&key)
+                || is_code_loading_env_var(&key)
+                || key.starts_with("__oms_")
+            {
                 continue;
             }
             let unchanged_from_base = base_map
@@ -547,7 +682,10 @@ impl ShellSessionState {
             if self.aliases.len() >= self.limits.max_aliases {
                 break;
             }
-            if is_safe_alias_name(&name) && !body.contains('\0') {
+            if is_safe_alias_name(&name)
+                && !body.contains('\0')
+                && detect_blocked_control_chars(&body).is_none()
+            {
                 self.aliases.insert(name, body);
             }
         }
@@ -560,11 +698,10 @@ impl ShellSessionState {
                 if name.starts_with("__oms_") || self.functions.len() >= self.limits.max_functions {
                     continue;
                 }
-                if is_safe_posix_ident(&name)
-                    && definition.len() <= self.limits.max_function_body_bytes
-                    && !definition.contains('\0')
-                {
-                    self.functions.insert(name, definition);
+                if definition.len() <= self.limits.max_function_body_bytes {
+                    if let Ok(valid) = validate_function_definition(&name, &definition) {
+                        self.functions.insert(name, valid);
+                    }
                 }
             }
         } else {
@@ -572,12 +709,13 @@ impl ShellSessionState {
                 if name.starts_with("__oms_") {
                     continue;
                 }
-                if is_safe_posix_ident(&name)
-                    && definition.len() <= self.limits.max_function_body_bytes
+                if definition.len() <= self.limits.max_function_body_bytes
                     && (self.functions.contains_key(&name)
                         || self.functions.len() < self.limits.max_functions)
                 {
-                    self.functions.insert(name, definition);
+                    if let Ok(valid) = validate_function_definition(&name, &definition) {
+                        self.functions.insert(name, valid);
+                    }
                 }
             }
             for unset_fn in extract_unset_function_names(executed_command) {
@@ -698,7 +836,7 @@ pub fn is_safe_posix_ident(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-pub(super) fn is_safe_alias_name(name: &str) -> bool {
+pub(crate) fn is_safe_alias_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -706,12 +844,38 @@ pub(super) fn is_safe_alias_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-fn is_ephemeral_env_var(name: &str) -> bool {
-    EPHEMERAL_ENV_VARS.contains(&name)
-}
-
-fn is_sandbox_protected_var(name: &str) -> bool {
-    matches!(name, "TMPDIR" | "TMP" | "TEMP" | "GIT_CONFIG_GLOBAL")
+/// Convert a captured `pwd` line into a native [`PathBuf`], translating MSYS2 (`/c/...`) and
+/// Cygwin (`/cygdrive/c/...`) drive paths on Windows so `fs::symlink_metadata` resolves them.
+fn parse_captured_cwd_for_platform(raw_cwd: &str, windows: bool) -> PathBuf {
+    let trimmed = raw_cwd.trim().trim_end_matches('\r');
+    if !windows {
+        return PathBuf::from(trimmed);
+    }
+    let drive_rest = if let Some(after) = trimmed
+        .strip_prefix("/cygdrive/")
+        .or_else(|| trimmed.strip_prefix("/CYGDRIVE/"))
+    {
+        Some(after)
+    } else {
+        trimmed.strip_prefix('/')
+    };
+    if let Some(after_slash) = drive_rest {
+        let mut chars = after_slash.chars();
+        if let Some(drive) = chars.next().filter(char::is_ascii_alphabetic) {
+            let remainder = chars.as_str();
+            if remainder.is_empty() {
+                return PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()));
+            }
+            if let Some(sub) = remainder.strip_prefix('/') {
+                return PathBuf::from(format!(
+                    "{}:\\{}",
+                    drive.to_ascii_uppercase(),
+                    sub.replace('/', "\\")
+                ));
+            }
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 pub(crate) fn posix_single_quote(value: &str) -> String {
@@ -758,5 +922,29 @@ mod tests {
         assert!(rendered.contains("API_SECRET"));
         assert!(rendered.contains("<redacted>"));
         assert!(!rendered.contains("top-secret-token-value"));
+    }
+
+    #[test]
+    fn captured_cwd_parser_translates_msys_and_cygwin_drive_paths_on_windows() {
+        assert_eq!(
+            parse_captured_cwd_for_platform("/c/Users/dev/project", true),
+            PathBuf::from(r"C:\Users\dev\project")
+        );
+        assert_eq!(
+            parse_captured_cwd_for_platform("/d", true),
+            PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            parse_captured_cwd_for_platform("/cygdrive/e/work/repo", true),
+            PathBuf::from(r"E:\work\repo")
+        );
+        assert_eq!(
+            parse_captured_cwd_for_platform("C:/Users/dev/project", true),
+            PathBuf::from("C:/Users/dev/project")
+        );
+        assert_eq!(
+            parse_captured_cwd_for_platform("/c/Users/dev/project", false),
+            PathBuf::from("/c/Users/dev/project")
+        );
     }
 }

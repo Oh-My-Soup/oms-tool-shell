@@ -21,7 +21,40 @@ pub enum OutputArtifactError {
     End,
 }
 
-/// Validate a spill artifact identifier (no slashes, traversal, or control chars).
+/// Returns `true` if `name`'s stem before the first `.` is a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), which Windows treats as a special
+/// device even when an extension such as `.log` is appended.
+pub(crate) fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate a spill artifact identifier (no slashes, traversal, Windows reserved names, or
+/// control chars).
 pub fn validate_artifact_id(artifact_id: &str) -> Result<(), SdkError> {
     let mut bytes = artifact_id.bytes();
     let Some(first) = bytes.next() else {
@@ -44,6 +77,16 @@ pub fn validate_artifact_id(artifact_id: &str) -> Result<(), SdkError> {
     if artifact_id.contains("..") {
         return Err(SdkError::InvalidArgument(format!(
             "artifact_id `{artifact_id}` must not contain `..`"
+        )));
+    }
+    if artifact_id.ends_with('.') {
+        return Err(SdkError::InvalidArgument(format!(
+            "artifact_id `{artifact_id}` must not end with `.`"
+        )));
+    }
+    if is_windows_reserved_device_name(artifact_id) {
+        return Err(SdkError::InvalidArgument(format!(
+            "artifact_id `{artifact_id}` uses a reserved Windows device name"
         )));
     }
     Ok(())

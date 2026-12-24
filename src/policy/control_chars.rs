@@ -4,7 +4,7 @@ use oms_sdk::is_bidi_control;
 
 /// Detect forbidden control characters: NUL, raw ESC, non-whitespace C0/C1 controls,
 /// and Unicode bidirectional override/isolate/embedding characters.
-pub(super) fn detect_blocked_control_chars(cmd: &str) -> Option<String> {
+pub(crate) fn detect_blocked_control_chars(cmd: &str) -> Option<String> {
     for ch in cmd.chars() {
         let cp = ch as u32;
         if ch == '\0' {

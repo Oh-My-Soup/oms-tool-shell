@@ -1,7 +1,7 @@
 //! Async process stream readers, draining helpers, and background/service event loops.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use super::{
-    JobStatus, ManagedProcess, ShellJobController, lock_str,
+    JobKey, JobStatus, ManagedProcess, ShellJobController, lock_str,
     probes::{
         DEFAULT_READINESS_POLL_MS, RegexLineMatcher, ServiceReadinessSpec, ServiceReadinessStatus,
         probe_tcp_once,
@@ -22,6 +22,7 @@ use super::{
 use crate::{
     output_sink::{OutputSink, OutputSinkConfig},
     pipe_streams::PipeStreams,
+    session::SessionStateCapture,
 };
 
 /// Maximum bytes read per single stdout/stderr chunk in streaming capture.
@@ -41,18 +42,16 @@ pub(super) struct StreamChunkMsg {
     pub(super) bytes: Vec<u8>,
 }
 
-/// Wait until a `watch::Receiver<bool>` becomes `true`; stays pending forever if sender drops
-/// while still `false`. Does NOT hold `watch::Ref` across any `.await` so the future stays `Send`.
+/// Wait until a `watch::Receiver<bool>` becomes `true` or the sender is dropped (for example,
+/// when [`ShellJobController`] drops). Does NOT hold `watch::Ref` across any `.await` so the
+/// future stays `Send`.
 pub(super) async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
             return;
         }
         if rx.changed().await.is_err() {
-            if *rx.borrow() {
-                return;
-            }
-            std::future::pending::<()>().await;
+            return;
         }
     }
 }
@@ -222,9 +221,11 @@ pub(super) async fn emit_throttled_progress(
     reason = "transfers ownership of the live process, readers, sinks, and cancellation channel"
 )]
 pub(super) fn spawn_promoted_background_task(
-    controller: Arc<ShellJobController>,
-    job_id: String,
+    controller: Weak<ShellJobController>,
+    job_key: JobKey,
+    instance_id: u64,
     mut process: ManagedProcess,
+    state_capture: Option<SessionStateCapture>,
     handles: StreamHandles,
     mut buffers: StreamBuffers,
     mut chunk_rx: mpsc::Receiver<StreamChunkMsg>,
@@ -275,10 +276,16 @@ pub(super) fn spawn_promoted_background_task(
             let _drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
             let _readers = wait_readers(stdout_reader, stderr_reader).await;
         }
+        // Drop the child/sandbox BEFORE cleaning up any unsandboxed state file so the child's
+        // EXIT trap cannot recreate the temp file after cleanup.
+        drop(process);
+        drop(state_capture);
         handles.streams.close_all();
         let summary = buffers.combined.finish();
         let artifact = summary.to_tool_artifact();
-        controller.complete_job(&job_id, stop_status, summary, artifact);
+        if let Some(ctrl) = controller.upgrade() {
+            ctrl.complete_job(&job_key, instance_id, stop_status, summary, artifact);
+        }
     });
 }
 
@@ -288,8 +295,9 @@ pub(super) fn spawn_promoted_background_task(
     reason = "transfers ownership of the live service process, readiness probe spec, and sinks"
 )]
 pub(super) fn spawn_named_service_task(
-    controller: Arc<ShellJobController>,
-    service_id: String,
+    controller: Weak<ShellJobController>,
+    job_key: JobKey,
+    instance_id: u64,
     mut process: ManagedProcess,
     handles: StreamHandles,
     sink_config: OutputSinkConfig,
@@ -350,11 +358,14 @@ pub(super) fn spawn_named_service_task(
                     std::future::pending::<()>().await;
                 } => {
                     readiness_resolved = true;
-                    controller.set_readiness(
-                        &service_id,
-                        ServiceReadinessStatus::TimedOut,
-                        JobStatus::Running,
-                    );
+                    if let Some(ctrl) = controller.upgrade() {
+                        ctrl.set_readiness(
+                            &job_key,
+                            instance_id,
+                            ServiceReadinessStatus::TimedOut,
+                            JobStatus::Running,
+                        );
+                    }
                     readiness_notify.notify_waiters();
                 }
                 _ = tcp_ticker.tick(), if !readiness_resolved && !tcp_ready => {
@@ -367,13 +378,16 @@ pub(super) fn spawn_named_service_task(
                             ));
                             if regex_ready {
                                 readiness_resolved = true;
-                                controller.set_readiness(
-                                    &service_id,
-                                    ServiceReadinessStatus::Ready {
-                                        detail: readiness_details.join("; "),
-                                    },
-                                    JobStatus::Ready,
-                                );
+                                if let Some(ctrl) = controller.upgrade() {
+                                    ctrl.set_readiness(
+                                        &job_key,
+                                        instance_id,
+                                        ServiceReadinessStatus::Ready {
+                                            detail: readiness_details.join("; "),
+                                        },
+                                        JobStatus::Ready,
+                                    );
+                                }
                                 readiness_notify.notify_waiters();
                             }
                         }
@@ -396,13 +410,16 @@ pub(super) fn spawn_named_service_task(
                                         ));
                                         if tcp_ready {
                                             readiness_resolved = true;
-                                            controller.set_readiness(
-                                                &service_id,
-                                                ServiceReadinessStatus::Ready {
-                                                    detail: readiness_details.join("; "),
-                                                },
-                                                JobStatus::Ready,
-                                            );
+                                            if let Some(ctrl) = controller.upgrade() {
+                                                ctrl.set_readiness(
+                                                    &job_key,
+                                                    instance_id,
+                                                    ServiceReadinessStatus::Ready {
+                                                        detail: readiness_details.join("; "),
+                                                    },
+                                                    JobStatus::Ready,
+                                                );
+                                            }
                                             readiness_notify.notify_waiters();
                                         }
                                     }
@@ -432,19 +449,24 @@ pub(super) fn spawn_named_service_task(
             let _drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
             let _readers = wait_readers(stdout_reader, stderr_reader).await;
         }
+        // Drop the process and any sandbox `TempDir` before finalizing records.
+        drop(process);
         handles.streams.close_all();
-        if !readiness_resolved {
-            controller.set_readiness(
-                &service_id,
-                ServiceReadinessStatus::FailedBeforeReady {
-                    reason: format!("service ended before readiness: {final_status:?}"),
-                },
-                final_status.clone(),
-            );
+        if let Some(ctrl) = controller.upgrade() {
+            if !readiness_resolved {
+                ctrl.set_readiness(
+                    &job_key,
+                    instance_id,
+                    ServiceReadinessStatus::FailedBeforeReady {
+                        reason: format!("service ended before readiness: {final_status:?}"),
+                    },
+                    final_status.clone(),
+                );
+            }
+            let summary = buffers.combined.finish();
+            let artifact = summary.to_tool_artifact();
+            ctrl.complete_job(&job_key, instance_id, final_status, summary, artifact);
         }
-        let summary = buffers.combined.finish();
-        let artifact = summary.to_tool_artifact();
-        controller.complete_job(&service_id, final_status, summary, artifact);
         readiness_notify.notify_waiters();
     });
 }

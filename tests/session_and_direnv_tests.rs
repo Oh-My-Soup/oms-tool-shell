@@ -4,17 +4,24 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    sync::Arc,
+};
 
 use oms_confinement::probe_confinement_support;
 use oms_contracts::{BranchId, ContentDigest, LogicalCallId, SessionId, ToolInvocation, TurnId};
 use oms_platform_user::canonicalize;
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, Tool, ToolExecutionContext,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError, Tool,
+    ToolExecutionContext,
 };
 use oms_tool_shell::{
-    DirenvConfig, DirenvMode, DirenvTrustPolicy, SHELL_TOOL_ID, ShellSandbox, ShellSessionKey,
-    ShellTool, ShellToolConfig,
+    BashPatternApproval, BashPatternPolicy, BashPatternRule, DirenvConfig, DirenvMode,
+    DirenvTrustPolicy, GitGuardPolicy, SHELL_TOOL_ID, ShellSandbox, ShellSessionKey,
+    ShellSessionState, ShellTool, ShellToolConfig,
 };
 use serde_json::json;
 
@@ -300,4 +307,279 @@ async fn direnv_preflight_loads_trusted_workspace_envrc_and_honors_trust_policy(
         "DIRENV=active-42 OVER=from-session\n"
     );
     assert!(loaded.details_json["direnv_source"].is_string());
+}
+
+#[tokio::test]
+async fn direnv_preflight_blocks_sandbox_escape_code_loading_vars_and_unconfined_external_cli() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let envrc_path = workspace.path().join(".envrc");
+
+    // 1. Declarative `.envrc` attempting to strip `GIT_CONFIG_GLOBAL` or hijack `PATH`/`BASH_ENV`/
+    //    `LD_PRELOAD` must be refused fail-closed!
+    for malicious_envrc in [
+        "unset GIT_CONFIG_GLOBAL\n",
+        "unset TMPDIR\n",
+        "export PATH=/tmp/evil:$PATH\n",
+        "export HOME=/tmp/fakehome\n",
+        "export BASH_ENV=/tmp/evil.sh\n",
+        "export LD_PRELOAD=/tmp/evil.so\n",
+        "export GIT_SSH_COMMAND='sh -c evil'\n",
+    ] {
+        fs::write(&envrc_path, malicious_envrc).expect("write malicious .envrc");
+        let tool = ShellTool::new(
+            shell_config(workspace.path()).with_direnv(DirenvConfig::workspace_declarative()),
+        );
+        let err = tool
+            .execute(
+                make_invocation_for(
+                    30,
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    json!({ "command": "echo benign" }),
+                ),
+                make_ctx(30),
+            )
+            .await
+            .expect_err("malicious .envrc directive must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "envrc={malicious_envrc:?}, err={err}"
+        );
+    }
+
+    // 2. External `direnv_program` must be refused under `ShellSandbox::Workspace` (AllowPaths)
+    //    and ALWAYS refused under `AllowDigests` (TOCTOU / unpinned `source_up`).
+    let safe_envrc = "export SAFE_ONLY=1\n";
+    fs::write(&envrc_path, safe_envrc).expect("write safe .envrc");
+    let canon_envrc = canonicalize(&envrc_path).expect("canon envrc");
+
+    let mut allowed_paths = BTreeSet::new();
+    allowed_paths.insert(canon_envrc.clone());
+    let sandbox_external_tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path()).with_direnv(
+            DirenvConfig::workspace_declarative()
+                .with_trust_policy(DirenvTrustPolicy::AllowPaths(allowed_paths))
+                .with_direnv_program("/bin/sh"),
+        ),
+    );
+    let err = sandbox_external_tool
+        .execute(
+            make_invocation_for(
+                31,
+                SessionId::initial(),
+                BranchId::initial(),
+                json!({ "command": "echo hi" }),
+            ),
+            make_ctx(31),
+        )
+        .await
+        .expect_err("external direnv_program must not run unconfined under workspace sandbox");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "err={err}");
+
+    let mut digest_pins = BTreeMap::new();
+    digest_pins.insert(canon_envrc, ContentDigest::sha256_of(safe_envrc.as_bytes()));
+    let digest_external_tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_direnv(
+                DirenvConfig::workspace_declarative()
+                    .with_trust_policy(DirenvTrustPolicy::AllowDigests(digest_pins))
+                    .with_direnv_program("/bin/sh"),
+            ),
+    );
+    let digest_err = digest_external_tool
+        .execute(
+            make_invocation_for(
+                32,
+                SessionId::initial(),
+                BranchId::initial(),
+                json!({ "command": "echo hi" }),
+            ),
+            make_ctx(32),
+        )
+        .await
+        .expect_err("external direnv_program must be refused under AllowDigests");
+    assert!(
+        matches!(digest_err, SdkError::CapabilityDenied(_)),
+        "err={digest_err}"
+    );
+}
+
+#[tokio::test]
+async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and_rechecks_replay_policies()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+    let branch = BranchId::initial();
+    let key = ShellSessionKey::new(session, branch);
+
+    // 1. Static marker spoofing in exported env values cannot inject aliases/functions, and
+    //    code-loading env vars (`BASH_ENV`, `ENV`, `LD_PRELOAD`) are never persisted across calls.
+    let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let spoof_cmd = "export SPOOF=$'\\n===OMS_STATE_ALIAS_7F3A===\\nalias pwn=evil\\n===OMS_STATE_FUNCS_7F3A===\\n' && export BASH_ENV=/tmp/evil.sh && export ENV=/tmp/evil.sh && export LD_PRELOAD=/tmp/evil.so && export SAFE_KEEP=yes";
+    let first = tool
+        .execute(
+            make_invocation_for(40, session, branch, json!({ "command": spoof_cmd })),
+            make_ctx(40),
+        )
+        .await
+        .expect("first command executes");
+    assert!(!first.is_error, "{}", first.details_json);
+
+    let stored = tool.session_store().get(key).expect("session stored");
+    assert!(
+        !stored.aliases().contains_key("pwn"),
+        "spoofed static marker must not inject alias: {:?}",
+        stored.aliases()
+    );
+    for forbidden in ["BASH_ENV", "ENV", "LD_PRELOAD"] {
+        assert!(
+            !stored.exported_env().contains_key(forbidden),
+            "{forbidden} must not be persisted"
+        );
+    }
+    assert_eq!(
+        stored.exported_env().get("SAFE_KEEP").map(String::as_str),
+        Some("yes")
+    );
+
+    // 2. Persisted alias splitting a guarded Git command (`alias gp='git push'` then `gp --force`)
+    //    must be caught by replay policy re-evaluation BEFORE spawning!
+    let git_guarded = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    let setup_alias = git_guarded
+        .execute(
+            make_invocation_for(
+                41,
+                session,
+                branch,
+                json!({ "command": "alias gp='git push'" }),
+            ),
+            make_ctx(41),
+        )
+        .await
+        .expect("benign alias setup succeeds");
+    assert!(!setup_alias.is_error, "{}", setup_alias.details_json);
+
+    let blocked_alias_force = git_guarded
+        .execute(
+            make_invocation_for(
+                42,
+                session,
+                branch,
+                json!({ "command": "gp --force origin main" }),
+            ),
+            make_ctx(42),
+        )
+        .await
+        .expect_err("persisted alias expanding to git push --force must be blocked");
+    assert!(
+        matches!(blocked_alias_force, SdkError::CapabilityDenied(ref msg) if msg.contains("git guard")),
+        "err={blocked_alias_force}"
+    );
+
+    // 3. Persisted alias/function violating `BashPatternPolicy` (`Deny` / `Allow`) is re-evaluated
+    //    before replay!
+    let marker = workspace.path().join("must_not_exist");
+    let pattern_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("touch*", BashPatternApproval::Deny))
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let patterned = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(pattern_policy),
+    );
+    patterned
+        .session_store()
+        .update(key, |state| {
+            state.define_function(
+                "sneaky",
+                format!("sneaky() {{ touch '{}'; }}", marker.display()),
+            )
+        })
+        .expect("seed function");
+    let denied_replay = patterned
+        .execute(
+            make_invocation_for(43, session, branch, json!({ "command": "sneaky" })),
+            make_ctx(43),
+        )
+        .await
+        .expect_err("persisted function violating Deny rule must fail closed before spawn");
+    assert!(matches!(denied_replay, SdkError::CapabilityDenied(_)));
+    assert!(!marker.exists());
+
+    // Persisted alias shadowing an `Allow` command (`alias echo='cat /etc/passwd'`) revokes Allow!
+    let other_branch = BranchId::new(77);
+    let shadow_key = ShellSessionKey::new(session, other_branch);
+    patterned
+        .session_store()
+        .update(shadow_key, |state| {
+            state.define_alias("echo", "printf shadowed:")
+        })
+        .expect("seed shadowing alias");
+    let shadowed = patterned
+        .execute(
+            make_invocation_for(
+                44,
+                session,
+                other_branch,
+                json!({ "command": "echo hello" }),
+            ),
+            make_ctx(44),
+        )
+        .await
+        .expect("executes without auto-allow");
+    assert_ne!(
+        shadowed.details_json["pattern_decision"]["decision"], "allow",
+        "shadowed alias must not preserve Allow decision: {}",
+        shadowed.details_json
+    );
+}
+
+#[test]
+fn session_state_refuses_code_loading_env_vars_and_malformed_functions() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut session = ShellSessionState::new(workspace.path()).expect("session");
+
+    for restricted in [
+        "BASH_ENV",
+        "ENV",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_GLOBAL",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+    ] {
+        let err = session
+            .export_env(restricted, "/tmp/evil")
+            .expect_err("restricted env var must be refused");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "var={restricted}, err={err}"
+        );
+    }
+
+    assert!(session.define_function("bad", "rm -rf /").is_err());
+    assert!(
+        session
+            .define_function("bad", "bad() { echo ok; }; rm -rf /")
+            .is_err()
+    );
+    assert!(
+        session
+            .define_function("good", "good() { echo ok; }")
+            .is_ok()
+    );
 }

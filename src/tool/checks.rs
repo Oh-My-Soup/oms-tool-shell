@@ -19,10 +19,14 @@ use crate::{
     },
     policy::{
         ApplyPatchPolicy, BashPatternDecision, GitGuardDecision, POSIX_SHELL_PROGRAM_HANDLE,
-        ShellCommandAnalysis, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE, analyze_shell_command,
-        detect_apply_patch,
+        ShellCommandAnalysis, ShellRisk, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE,
+        analyze_shell_command, detect_apply_patch, detect_blocked_control_chars,
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
+    session::{
+        DirenvMode, DirenvTrustPolicy, ShellSessionState, is_safe_alias_name, posix_single_quote,
+        replay::{expand_session_aliases, extract_function_body, validate_function_definition},
+    },
     shell_program,
 };
 
@@ -290,7 +294,38 @@ pub(super) fn check_command(
                     rewritten_analysis.reasons.join("; ")
                 )));
             }
-            analysis = rewritten_analysis;
+            // Monotonically merge rewritten analysis so prior prompt flags/reasons are never lost!
+            merge_shell_analysis(&mut analysis, &rewritten_analysis, Some(&cmd));
+
+            // Re-run BashPatternPolicy, GitGuardPolicy, and ApplyPatchPolicy on the rewritten cmd.
+            if let Some(policy) = &config.pattern_policy {
+                let rewritten_decision = policy.evaluate(&cmd, &rewritten_analysis);
+                apply_stricter_pattern_decision(&mut analysis, &mut extra, rewritten_decision)?;
+            }
+            if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(&cmd) {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "git guard blocked rewritten command: {} ({})",
+                    violation.reason, violation.suggestion
+                )));
+            }
+            let rewritten_patch = detect_apply_patch(&cmd);
+            if rewritten_patch.is_apply_patch() {
+                match config.apply_patch_policy {
+                    ApplyPatchPolicy::Allow => {}
+                    ApplyPatchPolicy::InterceptAdvisory => {
+                        return Err(SdkError::InvalidArgument(
+                            "detected Codex-style `apply_patch` shell invocation after rewrite; use the dedicated structured file edit/patch tool instead"
+                                .to_owned(),
+                        ));
+                    }
+                    ApplyPatchPolicy::Reject => {
+                        return Err(SdkError::CapabilityDenied(
+                            "refused `apply_patch` shell invocation after rewrite under configured apply_patch policy"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
         }
         extra.worktree_rewrite = Some(rewrite);
         cmd
@@ -312,11 +347,9 @@ pub(super) fn check_command(
         },
         CallAuthority::Unsandboxed => CallAuthority::Unsandboxed,
     };
-    if !SANDBOX_AVAILABLE && matches!(authority, CallAuthority::Sandboxed { .. }) {
-        return Err(no_sandbox_on_this_system());
-    }
 
-    // 8. Interactive PTY validation (fail closed if sandbox is active!).
+    // 8. Interactive PTY validation (fail closed whenever sandbox authority is active, across all
+    //    platforms including Windows before the platform-availability check).
     let pty_size = if input.pty {
         if service_name.is_some() {
             return Err(SdkError::InvalidArgument(
@@ -335,6 +368,47 @@ pub(super) fn check_command(
         None
     };
 
+    // 9. TCP readiness probes execute from the host process and require network authority
+    //    (in addition to being restricted to loopback targets).
+    if readiness
+        .as_ref()
+        .is_some_and(|spec| spec.tcp_port.is_some())
+        && !authority.has_network()
+    {
+        return Err(SdkError::CapabilityDenied(
+            "TCP readiness probes require network access; set `\"network\": true` or use a `log` readiness probe"
+                .to_owned(),
+        ));
+    }
+
+    // 10. External `direnv_program` must never execute unconfined under `ShellSandbox::Workspace`
+    //     and cannot be combined with `AllowDigests` (TOCTOU / unpinned `source_up`).
+    if config.direnv.mode == DirenvMode::Auto && config.direnv.direnv_program.is_some() {
+        match config.direnv.trust_policy {
+            DirenvTrustPolicy::AllowDigests(_) => {
+                return Err(SdkError::CapabilityDenied(
+                    "external direnv_program cannot be combined with AllowDigests because external execution cannot verify pinned file contents without TOCTOU or unpinned source_up imports"
+                        .to_owned(),
+                ));
+            }
+            DirenvTrustPolicy::AllowPaths(_)
+                if matches!(authority, CallAuthority::Sandboxed { .. }) =>
+            {
+                return Err(SdkError::CapabilityDenied(
+                    "external direnv_program cannot execute unconfined while ShellSandbox::Workspace is active"
+                        .to_owned(),
+                ));
+            }
+            DirenvTrustPolicy::DenyAll
+            | DirenvTrustPolicy::WorkspaceDeclarativeOnly
+            | DirenvTrustPolicy::AllowPaths(_) => {}
+        }
+    }
+
+    if !SANDBOX_AVAILABLE && matches!(authority, CallAuthority::Sandboxed { .. }) {
+        return Err(no_sandbox_on_this_system());
+    }
+
     shell_program::check_length(&effective_command).map_err(SdkError::InvalidArgument)?;
     let shell = config.check_shell().map_err(SdkError::NotFound)?;
 
@@ -348,4 +422,308 @@ pub(super) fn check_command(
         readiness,
         extra,
     })
+}
+
+/// Re-evaluate all security & policy guards against persisted session aliases and functions that
+/// will replay before `checked.effective_command` (fail closed!).
+pub(super) fn check_session_replay(
+    config: &ShellToolConfig,
+    checked: &mut CheckedCommand,
+    session: &ShellSessionState,
+) -> Result<(), SdkError> {
+    if session.aliases().is_empty() && session.functions().is_empty() {
+        return Ok(());
+    }
+
+    // 1. Validate every persisted alias and function structurally.
+    let mut snippets: Vec<String> = Vec::new();
+    let mut function_bodies: Vec<(String, String)> = Vec::new();
+    for (name, body) in session.aliases() {
+        if !is_safe_alias_name(name) || body.contains('\0') {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused replaying invalid persisted shell alias `{name}`"
+            )));
+        }
+        if let Some(desc) = detect_blocked_control_chars(body) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused replaying persisted shell alias `{name}` with blocked control characters: {desc}"
+            )));
+        }
+        snippets.push(format!("alias {name}={}", posix_single_quote(body)));
+        snippets.push(body.clone());
+    }
+    for (name, def) in session.functions() {
+        let valid_def = validate_function_definition(name, def).map_err(|err| {
+            SdkError::CapabilityDenied(format!(
+                "refused replaying invalid persisted shell function `{name}`: {err}"
+            ))
+        })?;
+        let inner_body = extract_function_body(name, &valid_def).map_err(|err| {
+            SdkError::CapabilityDenied(format!(
+                "refused extracting body of persisted shell function `{name}`: {err}"
+            ))
+        })?;
+        snippets.push(valid_def);
+        if !inner_body.is_empty() {
+            snippets.push(inner_body.clone());
+        }
+        function_bodies.push((name.clone(), inner_body));
+    }
+
+    // 2. Expand persisted aliases at command-head positions so split alias+arg attacks
+    //    (e.g. `alias gp='git push'` followed by `gp --force`) are caught!
+    let expanded_command = expand_session_aliases(&checked.effective_command, session.aliases())?;
+    let preamble = session.replay_preamble();
+    let combined_replay = format!("{preamble}\n{}", checked.effective_command);
+    snippets.push(expanded_command.clone());
+    snippets.push(combined_replay);
+
+    // 3. Re-run built-in security analysis, GitGuardPolicy, ApplyPatchPolicy, and
+    //    BashPatternPolicy across every snippet.
+    for snippet in &snippets {
+        let snippet_analysis = analyze_shell_command(snippet);
+        if snippet_analysis.is_blocked() {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refused persisted session replay due to blocked control characters: {}",
+                snippet_analysis.reasons.join("; ")
+            )));
+        }
+        merge_shell_analysis(&mut checked.analysis, &snippet_analysis, None);
+
+        if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(snippet) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "git guard blocked persisted session replay: {} ({})",
+                violation.reason, violation.suggestion
+            )));
+        }
+
+        let patch = detect_apply_patch(snippet);
+        if patch.is_apply_patch() {
+            match config.apply_patch_policy {
+                ApplyPatchPolicy::Allow => {}
+                ApplyPatchPolicy::InterceptAdvisory => {
+                    return Err(SdkError::InvalidArgument(
+                        "detected Codex-style `apply_patch` inside persisted session replay; use the dedicated structured file edit/patch tool instead"
+                            .to_owned(),
+                    ));
+                }
+                ApplyPatchPolicy::Reject => {
+                    return Err(SdkError::CapabilityDenied(
+                        "refused `apply_patch` inside persisted session replay under configured apply_patch policy"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if let Some(policy) = &config.pattern_policy {
+            let decision = policy.evaluate(snippet, &snippet_analysis);
+            match decision {
+                BashPatternDecision::Deny {
+                    rule_pattern,
+                    matched_segment,
+                } => {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "persisted session replay denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
+                    )));
+                }
+                BashPatternDecision::Prompt {
+                    rule_pattern,
+                    matched_segment,
+                } => {
+                    apply_stricter_pattern_decision(
+                        &mut checked.analysis,
+                        &mut checked.extra,
+                        BashPatternDecision::Prompt {
+                            rule_pattern,
+                            matched_segment,
+                        },
+                    )?;
+                }
+                BashPatternDecision::Allow { .. } | BashPatternDecision::Unmatched => {}
+            }
+        }
+    }
+
+    // 4. If `effective_command` previously matched a `BashPatternPolicy::Allow` rule, verify
+    //    that persisted aliases/functions cannot weaken or sidestep that allowlist.
+    if let Some(policy) = &config.pattern_policy {
+        if matches!(
+            checked.extra.pattern_decision,
+            Some(BashPatternDecision::Allow { .. })
+        ) {
+            let merged_benign = !checked.analysis.is_blocked()
+                && checked.analysis.primary_risk == ShellRisk::Benign
+                && !checked.analysis.requires_explicit_prompt;
+            if merged_benign {
+                if expanded_command != checked.effective_command {
+                    let expanded_analysis = analyze_shell_command(&expanded_command);
+                    let expanded_decision = policy.evaluate(&expanded_command, &expanded_analysis);
+                    if !matches!(expanded_decision, BashPatternDecision::Allow { .. }) {
+                        apply_stricter_pattern_decision(
+                            &mut checked.analysis,
+                            &mut checked.extra,
+                            expanded_decision,
+                        )?;
+                    }
+                }
+                for (fn_name, fn_body) in &function_bodies {
+                    if command_references_ident(&expanded_command, fn_name) && !fn_body.is_empty() {
+                        let body_analysis = analyze_shell_command(fn_body);
+                        let body_decision = policy.evaluate(fn_body, &body_analysis);
+                        if !matches!(body_decision, BashPatternDecision::Allow { .. }) {
+                            apply_stricter_pattern_decision(
+                                &mut checked.analysis,
+                                &mut checked.extra,
+                                body_decision,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                checked.extra.pattern_decision = Some(BashPatternDecision::Unmatched);
+            }
+        }
+    }
+
+    // 5. Re-run tool-redirection interceptor if alias expansion changed the command.
+    if expanded_command != checked.effective_command {
+        match config
+            .interceptor
+            .evaluate(&expanded_command, checked.service_name.is_some())
+        {
+            ToolRedirectDecision::Pass => {}
+            ToolRedirectDecision::Advise(matched) => {
+                let note = format!(
+                    "[advisory: {} (prefer `{}`)]",
+                    matched.message, matched.suggested_tool
+                );
+                if !checked.extra.advisories.contains(&note) {
+                    checked.extra.advisories.push(note);
+                }
+            }
+            ToolRedirectDecision::Block(matched) => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "Blocked: {} (use `{}` instead)",
+                    matched.message, matched.suggested_tool
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Monotonically merge `incoming` analysis into `target` so elevated severities, risks,
+/// `requires_explicit_prompt`, and diagnostic reasons are never dropped.
+fn merge_shell_analysis(
+    target: &mut ShellCommandAnalysis,
+    incoming: &ShellCommandAnalysis,
+    updated_command: Option<&str>,
+) {
+    if let Some(cmd) = updated_command {
+        cmd.clone_into(&mut target.command);
+    }
+    target.blocked_control_chars |= incoming.blocked_control_chars;
+    target.requires_explicit_prompt |= incoming.requires_explicit_prompt;
+    if incoming.severity > target.severity
+        || (incoming.severity == target.severity && target.primary_risk == ShellRisk::Benign)
+    {
+        target.severity = incoming.severity;
+        target.primary_risk = incoming.primary_risk.clone();
+    }
+    for risk in &incoming.risks {
+        if *risk != ShellRisk::Benign && !target.risks.contains(risk) {
+            if target.risks.len() == 1 && target.risks.first() == Some(&ShellRisk::Benign) {
+                target.risks.clear();
+            }
+            target.risks.push(risk.clone());
+        }
+    }
+    for reason in &incoming.reasons {
+        if !target.reasons.contains(reason) {
+            target.reasons.push(reason.clone());
+        }
+    }
+    for cap in &incoming.derived_capabilities {
+        if !target.derived_capabilities.contains(cap) {
+            target.derived_capabilities.push(cap.clone());
+        }
+    }
+    if target.network_program.is_none() {
+        target.network_program.clone_from(&incoming.network_program);
+    }
+}
+
+/// Apply `incoming` [`BashPatternDecision`] monotonically on top of `extra.pattern_decision`:
+/// `Deny > Prompt > Unmatched > Allow` (a prior `Prompt` is never weakened).
+fn apply_stricter_pattern_decision(
+    analysis: &mut ShellCommandAnalysis,
+    extra: &mut ExtraOutputContext,
+    incoming: BashPatternDecision,
+) -> Result<(), SdkError> {
+    match incoming {
+        BashPatternDecision::Deny {
+            rule_pattern,
+            matched_segment,
+        } => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "shell command denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
+            )));
+        }
+        BashPatternDecision::Prompt {
+            rule_pattern,
+            matched_segment,
+        } => {
+            analysis.requires_explicit_prompt = true;
+            let reason = format!("matched pattern prompt rule `{rule_pattern}`");
+            if !analysis.reasons.contains(&reason) {
+                analysis.reasons.push(reason);
+            }
+            if !matches!(
+                extra.pattern_decision,
+                Some(BashPatternDecision::Prompt { .. })
+            ) {
+                extra.pattern_decision = Some(BashPatternDecision::Prompt {
+                    rule_pattern,
+                    matched_segment,
+                });
+            }
+        }
+        BashPatternDecision::Unmatched => {
+            if matches!(
+                extra.pattern_decision,
+                Some(BashPatternDecision::Allow { .. })
+            ) {
+                extra.pattern_decision = Some(BashPatternDecision::Unmatched);
+            }
+        }
+        BashPatternDecision::Allow { .. } => {}
+    }
+    Ok(())
+}
+
+fn command_references_ident(command: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = command.as_bytes();
+    let needle = ident.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = command.get(start..).and_then(|tail| tail.find(ident)) {
+        let abs = start.saturating_add(rel);
+        let end = abs.saturating_add(needle.len());
+        let left_ok = abs == 0
+            || bytes
+                .get(abs.saturating_sub(1))
+                .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
+        let right_ok = bytes
+            .get(end)
+            .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs.saturating_add(1);
+    }
+    false
 }

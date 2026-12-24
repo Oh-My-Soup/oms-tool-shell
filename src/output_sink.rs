@@ -21,6 +21,7 @@ use oms_contracts::ContentDigest;
 use oms_sdk::sanitize_terminal_text;
 
 use self::spill::SpillWriter;
+pub(crate) use self::spill::is_windows_reserved_device_name;
 pub use self::{
     spill::{OutputArtifactError, spill_artifact_uri, validate_artifact_id},
     types::{
@@ -853,5 +854,30 @@ mod tests {
         assert!(disk_text.contains("[ARTIFACT TRUNCATED:"));
         assert!(disk_text.contains("entry-01-"));
         assert!(disk_text.contains("entry-50-"));
+    }
+
+    #[test]
+    fn validate_artifact_id_rejects_windows_reserved_device_names_and_trailing_dots() {
+        assert!(validate_artifact_id("job-1").is_ok());
+        assert!(validate_artifact_id("svc-1-api.v1").is_ok());
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.anything",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.part",
+            "bad..id",
+            "trailing.",
+        ] {
+            assert!(
+                validate_artifact_id(bad).is_err(),
+                "artifact id `{bad}` must be rejected"
+            );
+        }
     }
 }

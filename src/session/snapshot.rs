@@ -1,14 +1,65 @@
-//! Snapshot serialization markers and parsers for persistent shell session capture.
+//! Snapshot serialization markers, per-invocation nonce generation, and parsers for
+//! persistent shell session capture.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, hash_map::RandomState},
+    hash::{BuildHasher as _, Hasher as _},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
-use super::{is_safe_alias_name, is_safe_posix_ident};
+use sha2::{Digest as _, Sha256};
 
-const STATE_MARKER_CWD: &str = "===OMS_STATE_CWD_7F3A===";
-const STATE_MARKER_ENV: &str = "===OMS_STATE_ENV_7F3A===";
-const STATE_MARKER_ALIAS: &str = "===OMS_STATE_ALIAS_7F3A===";
-const STATE_MARKER_FUNCS: &str = "===OMS_STATE_FUNCS_7F3A===";
-const STATE_MARKER_END: &str = "===OMS_STATE_END_7F3A===";
+use super::{
+    is_safe_alias_name, is_safe_posix_ident,
+    replay::{ScanQuote, validate_function_definition},
+};
+use crate::policy::detect_blocked_control_chars;
+
+static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a fresh 128-bit (32 hex char) per-invocation snapshot nonce so workspace data or
+/// exported environment variables cannot spoof state snapshot section delimiters.
+pub(crate) fn generate_snapshot_nonce() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(NONCE_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let epoch_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    hasher.update(epoch_ns.to_le_bytes());
+    hasher.update(Instant::now().elapsed().as_nanos().to_le_bytes());
+    for _ in 0..4 {
+        let state = RandomState::new();
+        hasher.update(state.build_hasher().finish().to_le_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+            let mut entropy = [0_u8; 16];
+            if urandom.read_exact(&mut entropy).is_ok() {
+                hasher.update(entropy);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for byte in digest.get(..16).unwrap_or_default() {
+        use std::fmt::Write as _;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "writing into a String cannot fail"
+        )]
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn state_marker(section: &str, nonce: &str) -> String {
+    format!("===OMS_STATE_{section}_{nonce}===")
+}
 
 pub(super) struct ParsedStateSnapshot {
     pub(super) cwd: String,
@@ -18,19 +69,64 @@ pub(super) struct ParsedStateSnapshot {
     pub(super) saw_function_dump: bool,
 }
 
-pub(super) fn parse_state_snapshot(raw: &str) -> Option<ParsedStateSnapshot> {
-    let (_, after_cwd) = raw.split_once(STATE_MARKER_CWD)?;
-    let (cwd_block, after_env) = after_cwd.split_once(STATE_MARKER_ENV)?;
-    let (env_block, after_alias) = after_env.split_once(STATE_MARKER_ALIAS)?;
-    let (alias_block, after_funcs) = after_alias.split_once(STATE_MARKER_FUNCS)?;
-    let (funcs_block, _) = after_funcs.rsplit_once(STATE_MARKER_END)?;
+/// Parse a captured session state snapshot using exact whole-line matching against the
+/// per-invocation `nonce`. Fails closed (`None`) if any marker is missing, out of order, or
+/// duplicated (preventing section spoofing via exported env values).
+pub(super) fn parse_state_snapshot(raw: &str, nonce: &str) -> Option<ParsedStateSnapshot> {
+    if nonce.is_empty() || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cwd_marker = state_marker("CWD", nonce);
+    let env_marker = state_marker("ENV", nonce);
+    let alias_marker = state_marker("ALIAS", nonce);
+    let funcs_marker = state_marker("FUNCS", nonce);
+    let footer_marker = state_marker("END", nonce);
 
-    let cwd = cwd_block.trim().to_owned();
-    let env = parse_export_p_block(env_block);
-    let aliases = parse_alias_block(alias_block);
-    let functions = parse_declare_f_block(funcs_block);
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let find_unique_line = |target: &str| -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            if *line == target {
+                if found.is_some() {
+                    // Duplicate marker line -> possible spoofing attempt; fail closed!
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        found
+    };
+
+    let cwd_idx = find_unique_line(&cwd_marker)?;
+    let env_idx = find_unique_line(&env_marker)?;
+    let alias_idx = find_unique_line(&alias_marker)?;
+    let funcs_idx = find_unique_line(&funcs_marker)?;
+    let footer_idx = find_unique_line(&footer_marker)?;
+
+    if !(cwd_idx < env_idx
+        && env_idx < alias_idx
+        && alias_idx < funcs_idx
+        && funcs_idx < footer_idx)
+    {
+        return None;
+    }
+
+    let cwd_lines = lines.get(cwd_idx.saturating_add(1)..env_idx)?;
+    let env_lines = lines.get(env_idx.saturating_add(1)..alias_idx)?;
+    let alias_lines = lines.get(alias_idx.saturating_add(1)..funcs_idx)?;
+    let funcs_lines = lines.get(funcs_idx.saturating_add(1)..footer_idx)?;
+
+    let cwd = cwd_lines.join("\n").trim().to_owned();
+    let env = parse_export_p_lines(env_lines);
+    let aliases = parse_alias_lines(alias_lines);
+    let functions = parse_declare_f_lines(funcs_lines);
     // `declare -f` always prints at least `__oms_capture_state` when supported by the shell.
-    let saw_function_dump = funcs_block.contains("__oms_capture_state");
+    let saw_function_dump = funcs_lines
+        .iter()
+        .any(|line| line.contains("__oms_capture_state"));
 
     Some(ParsedStateSnapshot {
         cwd,
@@ -42,10 +138,10 @@ pub(super) fn parse_state_snapshot(raw: &str) -> Option<ParsedStateSnapshot> {
 }
 
 /// Parse `export -p` output (supporting dash, bash, zsh, and multiline single-quoted values).
-fn parse_export_p_block(block: &str) -> BTreeMap<String, String> {
+fn parse_export_p_lines(lines: &[&str]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mut lines = block.lines().peekable();
-    while let Some(line) = lines.next() {
+    let mut iter = lines.iter().copied().peekable();
+    while let Some(line) = iter.next() {
         let trimmed = line.trim_start();
         let rest = if let Some(after) = trimmed.strip_prefix("export ") {
             after.trim_start()
@@ -64,11 +160,14 @@ fn parse_export_p_block(block: &str) -> BTreeMap<String, String> {
         }
         let mut combined = raw_val.to_owned();
         while !is_balanced_shell_quoted_value(&combined) {
-            let Some(next_line) = lines.next() else {
+            let Some(next_line) = iter.next() else {
                 break;
             };
             combined.push('\n');
             combined.push_str(next_line);
+        }
+        if !is_balanced_shell_quoted_value(&combined) {
+            continue;
         }
         let decoded = unquote_shell_export_value(&combined);
         env.insert(name.to_owned(), decoded);
@@ -76,10 +175,11 @@ fn parse_export_p_block(block: &str) -> BTreeMap<String, String> {
     env
 }
 
-/// Parse `alias` output lines (`alias name='body'` or `name='body'`).
-fn parse_alias_block(block: &str) -> BTreeMap<String, String> {
+/// Parse `alias` output lines (`alias name='body'` or `name='body'`), handling multiline values.
+fn parse_alias_lines(lines: &[&str]) -> BTreeMap<String, String> {
     let mut aliases = BTreeMap::new();
-    for line in block.lines() {
+    let mut iter = lines.iter().copied();
+    while let Some(line) = iter.next() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -91,21 +191,36 @@ fn parse_alias_block(block: &str) -> BTreeMap<String, String> {
         let Some((name, raw_val)) = rest.split_once('=') else {
             continue;
         };
-        if is_safe_alias_name(name) {
-            aliases.insert(name.to_owned(), unquote_shell_export_value(raw_val));
+        if !is_safe_alias_name(name) {
+            continue;
+        }
+        let mut combined = raw_val.to_owned();
+        while !is_balanced_shell_quoted_value(&combined) {
+            let Some(next_line) = iter.next() else {
+                break;
+            };
+            combined.push('\n');
+            combined.push_str(next_line);
+        }
+        if !is_balanced_shell_quoted_value(&combined) {
+            continue;
+        }
+        let decoded = unquote_shell_export_value(&combined);
+        if !decoded.contains('\0') && detect_blocked_control_chars(&decoded).is_none() {
+            aliases.insert(name.to_owned(), decoded);
         }
     }
     aliases
 }
 
-/// Parse `declare -f` / `typeset -f` output into `(name, definition)` pairs.
-fn parse_declare_f_block(block: &str) -> BTreeMap<String, String> {
+/// Parse `declare -f` / `typeset -f` output into validated `(name, definition)` pairs.
+fn parse_declare_f_lines(lines: &[&str]) -> BTreeMap<String, String> {
     let mut funcs = BTreeMap::new();
     let mut current_name: Option<String> = None;
     let mut current_body = String::new();
     let mut brace_depth: usize = 0;
 
-    for line in block.lines() {
+    for &line in lines {
         if current_name.is_none() {
             let trimmed = line.trim();
             if let Some(name) = parse_function_header_name(trimmed) {
@@ -115,7 +230,9 @@ fn parse_declare_f_block(block: &str) -> BTreeMap<String, String> {
                 current_body.push('\n');
                 brace_depth = count_brace_delta(line, 0);
                 if brace_depth == 0 && trimmed.contains('{') && trimmed.ends_with('}') {
-                    funcs.insert(name.to_owned(), current_body.clone());
+                    if let Ok(valid) = validate_function_definition(name, &current_body) {
+                        funcs.insert(name.to_owned(), valid);
+                    }
                     current_name = None;
                 }
             }
@@ -126,7 +243,9 @@ fn parse_declare_f_block(block: &str) -> BTreeMap<String, String> {
         brace_depth = count_brace_delta(line, brace_depth);
         if brace_depth == 0 && line.trim() == "}" {
             if let Some(name) = current_name.take() {
-                funcs.insert(name, current_body.clone());
+                if let Ok(valid) = validate_function_definition(&name, &current_body) {
+                    funcs.insert(name, valid);
+                }
             }
         }
     }
@@ -149,31 +268,82 @@ fn parse_function_header_name(line: &str) -> Option<&str> {
 }
 
 fn count_brace_delta(line: &str, mut depth: usize) -> usize {
-    let mut in_single = false;
-    let mut in_double = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut quote = ScanQuote::None;
     let mut escaped = false;
-    for ch in line.chars() {
+    let mut prev_ws = true;
+    let mut idx = 0usize;
+    while let Some(&ch) = chars.get(idx) {
         if escaped {
             escaped = false;
+            prev_ws = false;
+            idx = idx.saturating_add(1);
             continue;
         }
-        if !in_single && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double {
-            if ch == '{' {
-                depth = depth.saturating_add(1);
-            } else if ch == '}' {
-                depth = depth.saturating_sub(1);
+        match quote {
+            ScanQuote::Single => {
+                if ch == '\'' {
+                    quote = ScanQuote::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            ScanQuote::AnsiSingle => {
+                if ch == '\\' {
+                    idx = idx.saturating_add(2);
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = ScanQuote::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            ScanQuote::Double => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = ScanQuote::None;
+                }
+                prev_ws = false;
+                idx = idx.saturating_add(1);
+            }
+            ScanQuote::None => {
+                if ch == '\\' {
+                    escaped = true;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'\'') {
+                    quote = ScanQuote::AnsiSingle;
+                    prev_ws = false;
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if ch == '\'' {
+                    quote = ScanQuote::Single;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '"' {
+                    quote = ScanQuote::Double;
+                    prev_ws = false;
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if ch == '#' && prev_ws {
+                    break;
+                }
+                if ch == '{' {
+                    depth = depth.saturating_add(1);
+                } else if ch == '}' {
+                    depth = depth.saturating_sub(1);
+                }
+                prev_ws = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '{');
+                idx = idx.saturating_add(1);
             }
         }
     }
@@ -231,8 +401,7 @@ pub(super) fn extract_posix_function_definitions(script: &str) -> Vec<(String, S
             continue;
         }
         let mut depth = 0usize;
-        let mut in_single = false;
-        let mut in_double = false;
+        let mut quote = ScanQuote::None;
         let mut escaped = false;
         while let Some(&ch) = chars.get(idx) {
             idx = idx.saturating_add(1);
@@ -240,28 +409,48 @@ pub(super) fn extract_posix_function_definitions(script: &str) -> Vec<(String, S
                 escaped = false;
                 continue;
             }
-            if !in_single && ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if !in_double && ch == '\'' {
-                in_single = !in_single;
-                continue;
-            }
-            if !in_single && ch == '"' {
-                in_double = !in_double;
-                continue;
-            }
-            if !in_single && !in_double {
-                if ch == '{' {
-                    depth = depth.saturating_add(1);
-                } else if ch == '}' {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        let def: String =
-                            chars.get(start..idx).unwrap_or_default().iter().collect();
-                        found.push((name, def));
-                        break;
+            match quote {
+                ScanQuote::Single => {
+                    if ch == '\'' {
+                        quote = ScanQuote::None;
+                    }
+                }
+                ScanQuote::AnsiSingle => {
+                    if ch == '\\' {
+                        idx = idx.saturating_add(1);
+                    } else if ch == '\'' {
+                        quote = ScanQuote::None;
+                    }
+                }
+                ScanQuote::Double => {
+                    if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        quote = ScanQuote::None;
+                    }
+                }
+                ScanQuote::None => {
+                    if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '$' && chars.get(idx) == Some(&'\'') {
+                        quote = ScanQuote::AnsiSingle;
+                        idx = idx.saturating_add(1);
+                    } else if ch == '\'' {
+                        quote = ScanQuote::Single;
+                    } else if ch == '"' {
+                        quote = ScanQuote::Double;
+                    } else if ch == '{' {
+                        depth = depth.saturating_add(1);
+                    } else if ch == '}' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            let def: String =
+                                chars.get(start..idx).unwrap_or_default().iter().collect();
+                            if let Ok(valid) = validate_function_definition(&name, &def) {
+                                found.push((name, valid));
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -371,11 +560,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_export_alias_and_function_snapshots() {
+    fn parses_export_alias_and_function_snapshots_with_per_invocation_nonce() {
+        let nonce = generate_snapshot_nonce();
+        let cwd_m = state_marker("CWD", &nonce);
+        let env_m = state_marker("ENV", &nonce);
+        let alias_m = state_marker("ALIAS", &nonce);
+        let funcs_m = state_marker("FUNCS", &nonce);
+        let footer_m = state_marker("END", &nonce);
+
         let snapshot = format!(
-            "{STATE_MARKER_CWD}\n/tmp/work\n{STATE_MARKER_ENV}\nexport FOO='hello world'\nexport QUOTE='it'\\''s ok'\n{STATE_MARKER_ALIAS}\nalias ll='ls -la'\n{STATE_MARKER_FUNCS}\n__oms_capture_state ()\n{{\n  true\n}}\ngreet ()\n{{\n  echo \"hi $1\"\n}}\n{STATE_MARKER_END}\n"
+            "{cwd_m}\n/tmp/work\n{env_m}\nexport FOO='hello world'\nexport QUOTE='it'\\''s ok'\n{alias_m}\nalias ll='ls -la'\n{funcs_m}\n__oms_capture_state ()\n{{\n  true\n}}\ngreet ()\n{{\n  echo \"hi $1\"\n}}\n{footer_m}\n"
         );
-        let parsed = parse_state_snapshot(&snapshot).expect("parse snapshot");
+        let parsed = parse_state_snapshot(&snapshot, &nonce).expect("parse snapshot");
         assert_eq!(parsed.cwd, "/tmp/work");
         assert_eq!(
             parsed.env.get("FOO").map(String::as_str),
@@ -385,5 +581,12 @@ mod tests {
         assert_eq!(parsed.aliases.get("ll").map(String::as_str), Some("ls -la"));
         assert!(parsed.saw_function_dump);
         assert!(parsed.functions.contains_key("greet"));
+
+        // Wrong nonce or duplicated spoofed marker fails closed!
+        assert!(parse_state_snapshot(&snapshot, "00000000000000000000000000000000").is_none());
+        let spoofed = format!(
+            "{cwd_m}\n/tmp\n{env_m}\n{alias_m}\nalias pwn='evil'\n{alias_m}\n{funcs_m}\n{footer_m}\n"
+        );
+        assert!(parse_state_snapshot(&spoofed, &nonce).is_none());
     }
 }

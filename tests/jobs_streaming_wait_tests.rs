@@ -18,13 +18,14 @@ use oms_confinement::probe_confinement_support;
 use oms_contracts::{
     BranchId, ContentDigest, LogicalCallId, SessionId, ToolInvocation, ToolProgressUpdate, TurnId,
 };
+use oms_platform_user::canonicalize;
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, ProgressSink, SdkError,
     Tool, ToolExecutionContext,
 };
 use oms_tool_shell::{
-    SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig, WAIT_TOOL_ID, WaitTimeoutMode,
-    WaitTool, WaitToolConfig, build_rpc_server_with_wait,
+    SHELL_TOOL_ID, ShellSandbox, ShellSessionKey, ShellTool, ShellToolConfig, WAIT_TOOL_ID,
+    WaitTimeoutMode, WaitTool, WaitToolConfig, build_rpc_server_with_wait,
 };
 use serde_json::json;
 
@@ -499,5 +500,409 @@ async fn wait_tool_enforces_prompt_cache_aware_bounds_and_server_mounts_both_too
     let _server = build_rpc_server_with_wait(
         ShellToolConfig::new(workspace.path()),
         WaitToolConfig::default(),
+    );
+}
+
+#[tokio::test]
+async fn tcp_readiness_probe_refuses_non_loopback_ssrf_and_requires_network_capability() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let sandboxed_tool =
+        ShellTool::new(ShellToolConfig::new(workspace.path()).with_automatic_approval(true));
+
+    // 1. Non-loopback hostnames and IPs are refused fail-closed even when `network: true`.
+    for bad_host in ["169.254.169.254", "10.0.0.1", "exfil.attacker.example"] {
+        let args = json!({
+            "command": "sleep 5",
+            "name": "ssrf-svc",
+            "network": true,
+            "ready": { "host": bad_host, "port": 80, "timeout_ms": 200 }
+        });
+        let cap_err = sandboxed_tool
+            .invocation_capabilities(&args)
+            .expect_err("non-loopback host must be refused");
+        assert!(
+            matches!(cap_err, SdkError::CapabilityDenied(_)),
+            "host={bad_host}, err={cap_err}"
+        );
+    }
+
+    // 2. Even loopback TCP readiness probes are refused when `network: false` under the sandbox
+    //    (preventing unconfined host-side loopback port scanning from a `network: false` call).
+    let no_net_args = json!({
+        "command": "sleep 5",
+        "name": "scan-svc",
+        "ready": { "host": "127.0.0.1", "port": 6379, "timeout_ms": 200 }
+    });
+    assert!(matches!(
+        sandboxed_tool.invocation_capabilities(&no_net_args),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        sandboxed_tool
+            .execute(
+                make_invocation(SHELL_TOOL_ID, 40, no_net_args),
+                make_ctx(40)
+            )
+            .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 3. When `network: true` is requested on a loopback probe, `invocation_capabilities`
+    //    declares `allow_network: true` (and `execute` refuses execution without that grant!).
+    #[cfg(unix)]
+    {
+        use oms_contracts::CapabilitySpec;
+        let net_args = json!({
+            "command": "sleep 5",
+            "name": "loopback-svc",
+            "network": true,
+            "ready": { "host": "127.0.0.1", "port": 6379, "timeout_ms": 200 }
+        });
+        let caps = sandboxed_tool
+            .invocation_capabilities(&net_args)
+            .expect("loopback probe with network: true declares capabilities");
+        assert!(caps.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::ProcessSpawn {
+                allow_network: true,
+                ..
+            }
+        )));
+        // Executing with default (no-network) grants is refused before spawn.
+        let mut ungranted = make_invocation(SHELL_TOOL_ID, 41, net_args);
+        ungranted.granted_capabilities = sandboxed_tool.descriptor().required_capabilities;
+        assert!(matches!(
+            sandboxed_tool.execute(ungranted, make_ctx(41)).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_shell_tool_tears_down_active_named_service_without_arc_cycle() {
+    use std::path::PathBuf;
+
+    use oms_confinement::process_is_running;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let pid_file = workspace.path().join("svc.pid");
+    let tmpdir_file = workspace.path().join("svc.tmpdir");
+    let cfg = shell_config(workspace.path());
+    let is_sandboxed = cfg.sandbox == ShellSandbox::Workspace;
+    let shell_tool = ShellTool::new(cfg);
+
+    // Start a named service with NO `timeout_ms` (`max_lifetime: None`).
+    let cmd = format!(
+        "echo $$ > '{}'; printf '%s\\n' \"$TMPDIR\" > '{}'; echo READY; exec sleep 300",
+        pid_file.display(),
+        tmpdir_file.display()
+    );
+    let started = shell_tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                50,
+                json!({
+                    "command": cmd,
+                    "name": "long-lived-svc",
+                    "ready": { "log": "READY", "timeout_ms": 5_000 }
+                }),
+            ),
+            make_ctx(50),
+        )
+        .await
+        .expect("named service starts");
+    assert!(!started.is_error, "{}", started.details_json);
+
+    let child_pid: u32 = fs::read_to_string(&pid_file)
+        .expect("read pid")
+        .trim()
+        .parse()
+        .expect("parse pid");
+    assert!(
+        process_is_running(child_pid),
+        "service child {child_pid} must be alive before drop"
+    );
+
+    // Background supervisor task MUST NOT hold a strong `Arc<ShellJobController>`!
+    assert_eq!(
+        Arc::strong_count(shell_tool.job_controller()),
+        1,
+        "detached service task must hold Weak<ShellJobController>, not strong Arc"
+    );
+
+    let sandbox_tmpdir = if is_sandboxed {
+        let raw = fs::read_to_string(&tmpdir_file).expect("read tmpdir");
+        let path = PathBuf::from(raw.trim());
+        assert!(
+            path.exists(),
+            "sandbox private_dir should exist while alive"
+        );
+        Some(path)
+    } else {
+        None
+    };
+
+    // Drop `ShellTool` without calling `cancel_job` -> `ShellJobController::drop` MUST run and
+    // terminate the OS child process and remove the sandbox `TempDir`!
+    drop(shell_tool);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_is_running(child_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "named service child {child_pid} leaked after ShellTool drop"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    if let Some(private_dir) = sandbox_tmpdir {
+        let dir_deadline = Instant::now() + Duration::from_secs(5);
+        while private_dir.exists() {
+            assert!(
+                Instant::now() < dir_deadline,
+                "sandbox TempDir `{}` leaked after ShellTool drop",
+                private_dir.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_services_isolate_same_name_across_sessions_and_branches() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(shell_config(workspace.path()));
+    let wait_tool = WaitTool::with_config(
+        Arc::clone(shell_tool.job_controller()),
+        WaitToolConfig {
+            settle_window: Duration::from_millis(50),
+            ..WaitToolConfig::default()
+        },
+    );
+
+    let session_a = SessionId::new(101);
+    let session_b = SessionId::new(202);
+    let branch_1 = BranchId::new(1);
+    let branch_2 = BranchId::new(2);
+
+    let make_scoped =
+        |tool_id: &str, call_id: u64, session_id: SessionId, branch_id: BranchId, args| {
+            ToolInvocation {
+                logical_call_id: LogicalCallId::new(call_id),
+                tool_id: tool_id.to_owned(),
+                arguments_json: args,
+                session_id,
+                branch_id,
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            }
+        };
+
+    // Start `"api"` simultaneously in Session A / Branch 1, Session B / Branch 1, and Session A / Branch 2.
+    for (call_id, sess, br, tag) in [
+        (60, session_a, branch_1, "A1"),
+        (61, session_b, branch_1, "B1"),
+        (62, session_a, branch_2, "A2"),
+    ] {
+        let started = shell_tool
+            .execute(
+                make_scoped(
+                    SHELL_TOOL_ID,
+                    call_id,
+                    sess,
+                    br,
+                    json!({
+                        "command": format!("echo READY-{tag}; sleep 30"),
+                        "name": "api",
+                        "ready": { "log": format!("READY-{tag}"), "timeout_ms": 5_000 }
+                    }),
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect("scoped named service starts without cross-session collision");
+        assert!(!started.is_error, "{}", started.details_json);
+    }
+
+    // WaitTool resolves each `(SessionId, BranchId)`'s own `"api"` without cross-talk!
+    let first_session_wait = wait_tool
+        .execute(
+            make_scoped(
+                WAIT_TOOL_ID,
+                63,
+                session_a,
+                branch_1,
+                json!({ "job_ids": ["api"], "wait_for": "ready" }),
+            ),
+            make_ctx(63),
+        )
+        .await
+        .expect("wait A1");
+    assert_eq!(
+        first_session_wait.details_json["ready"][0]["output_preview"],
+        "READY-A1\n"
+    );
+
+    let second_session_wait = wait_tool
+        .execute(
+            make_scoped(
+                WAIT_TOOL_ID,
+                64,
+                session_b,
+                branch_1,
+                json!({ "job_ids": ["api"], "wait_for": "ready" }),
+            ),
+            make_ctx(64),
+        )
+        .await
+        .expect("wait B1");
+    assert_eq!(
+        second_session_wait.details_json["ready"][0]["output_preview"],
+        "READY-B1\n"
+    );
+
+    // Cancelling Session A / Branch 1's `"api"` leaves Session B's `"api"` running and intact;
+    // starting a completed `"api"` in Session B does not overwrite Session A's completed record.
+    assert!(
+        shell_tool
+            .job_controller()
+            .cancel_job_for(session_a, branch_1, "api")
+            .expect("cancel A1")
+    );
+    let wait_a1_done = wait_tool
+        .execute(
+            make_scoped(
+                WAIT_TOOL_ID,
+                65,
+                session_a,
+                branch_1,
+                json!({ "job_ids": ["api"], "wait_for": "completion", "timeout_ms": 5_000 }),
+            ),
+            make_ctx(65),
+        )
+        .await
+        .expect("A1 completion");
+    assert_eq!(
+        wait_a1_done.details_json["settled"][0]["status"]["state"],
+        "cancelled"
+    );
+
+    // Session B / Branch 1 and Session A / Branch 2 are STILL active!
+    assert!(
+        shell_tool
+            .job_controller()
+            .get_job_for(session_b, branch_1, "api")
+            .expect("B1 exists")
+            .status
+            .is_active()
+    );
+    assert!(
+        shell_tool
+            .job_controller()
+            .get_job_for(session_a, branch_2, "api")
+            .expect("A2 exists")
+            .status
+            .is_active()
+    );
+
+    // Clean up remaining services.
+    let _ = shell_tool.job_controller().terminate_session(session_a);
+    let _ = shell_tool.job_controller().terminate_session(session_b);
+}
+
+#[tokio::test]
+async fn sandboxed_persistent_session_preserves_state_in_streaming_mode() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let sub = workspace.path().join("sub/deep");
+    fs::create_dir_all(&sub).expect("create subdir");
+
+    // Enable streaming pipeline (`scratch_dir` + `output_head_bytes` + `stream_progress_chunks`)
+    // together with `persistent_session: true` under `ShellSandbox::Workspace` (on Unix).
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_scratch_dir(scratch.path())
+            .with_output_shaping(256, 0)
+            .with_stream_progress_chunks(true),
+    );
+    let session = SessionId::initial();
+    let branch = BranchId::initial();
+
+    let step_one = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                70,
+                json!({
+                    "command": "cd sub/deep && export STREAM_VAR='kept-in-sandbox' && alias s_hi='echo stream-alias' && s_fn() { echo \"stream-fn:$1\"; }"
+                }),
+            ),
+            make_ctx(70),
+        )
+        .await
+        .expect("streaming setup succeeds");
+    assert!(!step_one.is_error, "{}", step_one.details_json);
+    assert_eq!(step_one.details_json["session_state"]["cwd_changed"], true);
+
+    let step_two = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                71,
+                json!({
+                    "command": "echo \"V=$STREAM_VAR\" && s_hi && s_fn ok"
+                }),
+            ),
+            make_ctx(71),
+        )
+        .await
+        .expect("streaming verify succeeds");
+    assert!(!step_two.is_error, "{}", step_two.details_json);
+    let stdout = step_two.details_json["stdout"].as_str().expect("stdout");
+    assert!(stdout.contains("V=kept-in-sandbox"), "stdout={stdout}");
+    assert!(stdout.contains("stream-alias"), "stdout={stdout}");
+    assert!(stdout.contains("stream-fn:ok"), "stdout={stdout}");
+
+    let stored = tool
+        .session_store()
+        .get(ShellSessionKey::new(session, branch))
+        .expect("session persisted");
+    assert_eq!(
+        stored.cwd(),
+        canonicalize(&sub).expect("canon sub").as_path()
+    );
+
+    // Starting a named service while `persistent_session: true` must NOT wrap the service with
+    // state capture or clobber session state.
+    let svc = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                72,
+                json!({
+                    "command": "echo SVC_UP; sleep 10",
+                    "name": "session-svc",
+                    "ready": { "log": "SVC_UP", "timeout_ms": 5_000 }
+                }),
+            ),
+            make_ctx(72),
+        )
+        .await
+        .expect("named service starts cleanly under persistent session");
+    assert!(!svc.is_error, "{}", svc.details_json);
+    assert!(
+        tool.job_controller()
+            .cancel_job("session-svc")
+            .expect("cancel session-svc")
     );
 }

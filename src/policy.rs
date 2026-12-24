@@ -25,6 +25,7 @@ mod structure_scan;
 mod tokenizer;
 mod worktree_rewrite;
 
+pub(crate) use self::control_chars::detect_blocked_control_chars;
 pub use self::{
     analysis::{POSIX_SHELL_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE, analyze_shell_command},
     apply_patch::{ApplyPatchDetection, ApplyPatchPolicy, detect_apply_patch},
