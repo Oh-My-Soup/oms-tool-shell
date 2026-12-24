@@ -1,0 +1,451 @@
+//! Bounded lookahead scanners for arithmetic parentheses (`$((...))` / `((...))`) and bare
+//! Bash array-subscript assignment prefixes (`name[...]=` / `name[...]+=`) in
+//! [`super::AliasExpander`].
+
+use oms_sdk::SdkError;
+
+use super::{AliasExpander, MAX_ALIAS_EXPANSION_STEPS, MAX_ALIAS_SCAN_DEPTH, WordPos};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookaheadFrame {
+    SingleQuote,
+    AnsiSingleQuote,
+    DoubleQuote,
+    Backtick,
+    Parameter {
+        in_double_quote: bool,
+    },
+    CmdSub {
+        paren_depth: usize,
+        word_pos: WordPos,
+    },
+}
+
+impl AliasExpander<'_, '_> {
+    fn charge_lookahead_step(&mut self) -> Result<(), SdkError> {
+        *self.total_steps = self.total_steps.saturating_add(1);
+        if *self.total_steps > MAX_ALIAS_EXPANSION_STEPS {
+            return Err(SdkError::CapabilityDenied(
+                "persisted shell alias expansion exceeded maximum step budget".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn step_lookahead_frame(
+        &self,
+        frames: &mut Vec<LookaheadFrame>,
+        offset: &mut usize,
+        ch: char,
+        next: Option<char>,
+    ) -> Result<bool, SdkError> {
+        let Some(frame) = frames.last_mut() else {
+            return Ok(false);
+        };
+        match frame {
+            LookaheadFrame::SingleQuote => {
+                if ch == '\'' {
+                    frames.pop();
+                }
+                *offset = offset.saturating_add(1);
+            }
+            LookaheadFrame::AnsiSingleQuote => {
+                if ch == '\\' && next.is_some() {
+                    *offset = offset.saturating_add(2);
+                } else {
+                    if ch == '\'' {
+                        frames.pop();
+                    }
+                    *offset = offset.saturating_add(1);
+                }
+            }
+            LookaheadFrame::Backtick => {
+                if ch == '\\' && next.is_some() {
+                    *offset = offset.saturating_add(2);
+                } else {
+                    if ch == '`' {
+                        frames.pop();
+                    }
+                    *offset = offset.saturating_add(1);
+                }
+            }
+            LookaheadFrame::DoubleQuote => match (ch, next) {
+                ('\\', Some(_)) => *offset = offset.saturating_add(2),
+                ('"', _) => {
+                    frames.pop();
+                    *offset = offset.saturating_add(1);
+                }
+                ('`', _) => {
+                    push_frame(frames, LookaheadFrame::Backtick)?;
+                    *offset = offset.saturating_add(1);
+                }
+                ('$', Some('(')) => {
+                    push_frame(
+                        frames,
+                        LookaheadFrame::CmdSub {
+                            paren_depth: 0,
+                            word_pos: WordPos::Start,
+                        },
+                    )?;
+                    *offset = offset.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    push_frame(
+                        frames,
+                        LookaheadFrame::Parameter {
+                            in_double_quote: true,
+                        },
+                    )?;
+                    *offset = offset.saturating_add(2);
+                }
+                _ => *offset = offset.saturating_add(1),
+            },
+            LookaheadFrame::Parameter { in_double_quote } => {
+                let in_dq = *in_double_quote;
+                match (ch, next) {
+                    ('\\', Some(_)) => *offset = offset.saturating_add(2),
+                    ('}', _) => {
+                        frames.pop();
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('"', _) => {
+                        push_frame(frames, LookaheadFrame::DoubleQuote)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('\'', _) if !in_dq => {
+                        push_frame(frames, LookaheadFrame::SingleQuote)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('`', _) => {
+                        push_frame(frames, LookaheadFrame::Backtick)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('$', Some('\'')) if !in_dq => {
+                        push_frame(frames, LookaheadFrame::AnsiSingleQuote)?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('$', Some('(')) => {
+                        push_frame(
+                            frames,
+                            LookaheadFrame::CmdSub {
+                                paren_depth: 0,
+                                word_pos: WordPos::Start,
+                            },
+                        )?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('$', Some('{')) => {
+                        push_frame(
+                            frames,
+                            LookaheadFrame::Parameter {
+                                in_double_quote: in_dq,
+                            },
+                        )?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('<' | '>', Some('(')) if !in_dq => {
+                        push_frame(
+                            frames,
+                            LookaheadFrame::CmdSub {
+                                paren_depth: 0,
+                                word_pos: WordPos::Start,
+                            },
+                        )?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    _ => *offset = offset.saturating_add(1),
+                }
+            }
+            LookaheadFrame::CmdSub {
+                paren_depth,
+                word_pos,
+            } => {
+                let at_start = *word_pos == WordPos::Start;
+                if ch == '#' && at_start {
+                    while let Some(comment_ch) = self.peek_stream(*offset) {
+                        if comment_ch == '\n' {
+                            break;
+                        }
+                        *offset = offset.saturating_add(1);
+                    }
+                    return Ok(true);
+                }
+                match (ch, next) {
+                    ('\\', Some(_)) => {
+                        *word_pos = WordPos::Mid;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('\'', _) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(frames, LookaheadFrame::SingleQuote)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('"', _) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(frames, LookaheadFrame::DoubleQuote)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('`', _) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(frames, LookaheadFrame::Backtick)?;
+                        *offset = offset.saturating_add(1);
+                    }
+                    ('$', Some('\'')) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(frames, LookaheadFrame::AnsiSingleQuote)?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('$' | '<' | '>', Some('(')) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(
+                            frames,
+                            LookaheadFrame::CmdSub {
+                                paren_depth: 0,
+                                word_pos: WordPos::Start,
+                            },
+                        )?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('$', Some('{')) => {
+                        *word_pos = WordPos::Mid;
+                        push_frame(
+                            frames,
+                            LookaheadFrame::Parameter {
+                                in_double_quote: false,
+                            },
+                        )?;
+                        *offset = offset.saturating_add(2);
+                    }
+                    ('(', _) => {
+                        *paren_depth = paren_depth.saturating_add(1);
+                        *word_pos = WordPos::Start;
+                        *offset = offset.saturating_add(1);
+                    }
+                    (')', _) => {
+                        if *paren_depth > 0 {
+                            *paren_depth = paren_depth.saturating_sub(1);
+                            *word_pos = WordPos::Start;
+                        } else {
+                            frames.pop();
+                        }
+                        *offset = offset.saturating_add(1);
+                    }
+                    (other, _) => {
+                        *word_pos = if matches!(
+                            other,
+                            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>'
+                        ) {
+                            WordPos::Start
+                        } else {
+                            WordPos::Mid
+                        };
+                        *offset = offset.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Return `true` when the balanced expression beginning at `start_offset` (immediately after
+    /// `$((` or `((`) closes with `))` without unquoted `'`, `#`, or disallowed `;`, including
+    /// across newlines and nested quotes/substitutions.
+    pub(super) fn is_unambiguous_arithmetic(
+        &mut self,
+        start_offset: usize,
+        allow_semicolon: bool,
+    ) -> Result<bool, SdkError> {
+        let mut depth = 0usize;
+        let mut offset = start_offset;
+        let mut frames: Vec<LookaheadFrame> = Vec::new();
+        while let Some(ch) = self.peek_stream(offset) {
+            self.charge_lookahead_step()?;
+            let next = self.peek_stream(offset.saturating_add(1));
+            let keeps_continuation = matches!(
+                frames.last(),
+                Some(
+                    LookaheadFrame::SingleQuote
+                        | LookaheadFrame::AnsiSingleQuote
+                        | LookaheadFrame::Backtick
+                )
+            );
+            if !keeps_continuation && ch == '\\' && next == Some('\n') {
+                offset = offset.saturating_add(2);
+                continue;
+            }
+            if self.step_lookahead_frame(&mut frames, &mut offset, ch, next)? {
+                continue;
+            }
+            match (ch, next) {
+                ('\\', Some(_)) => offset = offset.saturating_add(2),
+                ('"', _) => {
+                    push_frame(&mut frames, LookaheadFrame::DoubleQuote)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('`', _) => {
+                    push_frame(&mut frames, LookaheadFrame::Backtick)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('$', Some('(')) => {
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::CmdSub {
+                            paren_depth: 0,
+                            word_pos: WordPos::Start,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::Parameter {
+                            in_double_quote: true,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('(', _) => {
+                    depth = depth.saturating_add(1);
+                    offset = offset.saturating_add(1);
+                }
+                (')', _) if depth > 0 => {
+                    depth = depth.saturating_sub(1);
+                    offset = offset.saturating_add(1);
+                }
+                (')', _) => {
+                    let after_close = self.skip_stream_continuations(offset.saturating_add(1));
+                    return Ok(self.peek_stream(after_close) == Some(')'));
+                }
+                ('\'' | '#', _) => return Ok(false),
+                (';', _) if !allow_semicolon => return Ok(false),
+                _ => offset = offset.saturating_add(1),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Detect a Bash array-subscript assignment prefix (`name[...]=` or `name[...]+=`) starting
+    /// at offset 0 of the stream. When matched, returns the number of stream characters to
+    /// consume through the opening `[` inclusive.
+    pub(super) fn peek_array_subscript_assignment_prefix(
+        &mut self,
+    ) -> Result<Option<usize>, SdkError> {
+        let mut offset = self.skip_stream_continuations(0);
+        let Some(first) = self.peek_stream(offset) else {
+            return Ok(None);
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return Ok(None);
+        }
+        offset = offset.saturating_add(1);
+        loop {
+            offset = self.skip_stream_continuations(offset);
+            let Some(ch) = self.peek_stream(offset) else {
+                return Ok(None);
+            };
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            if ch != '[' {
+                return Ok(None);
+            }
+            break;
+        }
+        let open_bracket_end = offset.saturating_add(1);
+        offset = open_bracket_end;
+        let mut bracket_depth = 1usize;
+        let mut frames: Vec<LookaheadFrame> = Vec::new();
+        while let Some(ch) = self.peek_stream(offset) {
+            self.charge_lookahead_step()?;
+            let next = self.peek_stream(offset.saturating_add(1));
+            let keeps_continuation = matches!(
+                frames.last(),
+                Some(
+                    LookaheadFrame::SingleQuote
+                        | LookaheadFrame::AnsiSingleQuote
+                        | LookaheadFrame::Backtick
+                )
+            );
+            if !keeps_continuation && ch == '\\' && next == Some('\n') {
+                offset = offset.saturating_add(2);
+                continue;
+            }
+            if self.step_lookahead_frame(&mut frames, &mut offset, ch, next)? {
+                continue;
+            }
+            match (ch, next) {
+                ('\\', Some(_)) => offset = offset.saturating_add(2),
+                ('\'', _) => {
+                    push_frame(&mut frames, LookaheadFrame::SingleQuote)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('"', _) => {
+                    push_frame(&mut frames, LookaheadFrame::DoubleQuote)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('`', _) => {
+                    push_frame(&mut frames, LookaheadFrame::Backtick)?;
+                    offset = offset.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    push_frame(&mut frames, LookaheadFrame::AnsiSingleQuote)?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$' | '<' | '>', Some('(')) => {
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::CmdSub {
+                            paren_depth: 0,
+                            word_pos: WordPos::Start,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('$', Some('{')) => {
+                    push_frame(
+                        &mut frames,
+                        LookaheadFrame::Parameter {
+                            in_double_quote: false,
+                        },
+                    )?;
+                    offset = offset.saturating_add(2);
+                }
+                ('[', _) => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    offset = offset.saturating_add(1);
+                }
+                (']', _) => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    offset = offset.saturating_add(1);
+                    if bracket_depth == 0 {
+                        let after_close = self.skip_stream_continuations(offset);
+                        let is_assign = match self.peek_stream(after_close) {
+                            Some('=') => true,
+                            Some('+') => {
+                                let after_plus =
+                                    self.skip_stream_continuations(after_close.saturating_add(1));
+                                self.peek_stream(after_plus) == Some('=')
+                            }
+                            _ => false,
+                        };
+                        return Ok(is_assign.then_some(open_bracket_end));
+                    }
+                }
+                _ => offset = offset.saturating_add(1),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn push_frame(frames: &mut Vec<LookaheadFrame>, frame: LookaheadFrame) -> Result<(), SdkError> {
+    if frames.len() >= MAX_ALIAS_SCAN_DEPTH {
+        return Err(SdkError::CapabilityDenied(
+            "shell command nesting exceeded alias expansion safety limit".to_owned(),
+        ));
+    }
+    frames.push(frame);
+    Ok(())
+}

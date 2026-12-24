@@ -5,7 +5,7 @@ use oms_sdk::SdkError;
 use super::{
     AliasExpander, CaseState, CmdHeadPos, CommandState, CoprocState, ExpandCtx, FnHeaderState,
     ForHeaderState, InputFrame, MAX_ALIAS_EXPANSION_DEPTH, MAX_ALIAS_SCAN_DEPTH,
-    MAX_TOTAL_ALIAS_EXPANSIONS, RedirState,
+    MAX_TOTAL_ALIAS_EXPANSIONS, RedirState, WordPos,
 };
 use crate::session::is_safe_posix_ident;
 
@@ -19,6 +19,7 @@ impl AliasExpander<'_, '_> {
             let _ = self.next_char();
             self.push_output_char(ch)?;
             if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.word_pos = WordPos::Start;
                 if state.redir_state == RedirState::InTarget {
                     state.redir_state = RedirState::None;
                 }
@@ -54,12 +55,15 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
-        if ch == '#'
-            && cmd.head_pos == CmdHeadPos::Head
-            && cmd.redir_state == RedirState::None
-            && !cmd.in_assignment_rhs
-        {
-            while let Some(comment_ch) = self.peek_top(0) {
+        if ch == '\\' && self.peek_stream(1) == Some('\n') {
+            let _ = self.next_char();
+            let _ = self.next_char();
+            self.push_output_str("\\\n")?;
+            return Ok(());
+        }
+
+        if ch == '#' && cmd.word_pos == WordPos::Start {
+            while let Some(comment_ch) = self.peek_stream(0) {
                 if comment_ch == '\n' {
                     break;
                 }
@@ -71,6 +75,34 @@ impl AliasExpander<'_, '_> {
 
         if self.try_step_command_operator(ch, cmd)? {
             return Ok(());
+        }
+
+        // Recognize Bash array-subscript assignment prefixes (`FOO[a=1]=2`, `FOO['a']=1`,
+        // `FOO[a b]=1`, `FOO[$(true)]=1`) before splitting into bare word segments.
+        if cmd.head_pos == CmdHeadPos::Head
+            && cmd.word_pos == WordPos::Start
+            && !self.in_case_header_or_pattern()
+            && cmd.fn_header == FnHeaderState::None
+            && cmd.redir_state == RedirState::None
+            && !cmd.in_assignment_rhs
+        {
+            if let Some(prefix_len) = self.peek_array_subscript_assignment_prefix()? {
+                for _ in 0..prefix_len {
+                    if let Some(item) = self.next_char() {
+                        self.push_output_char(item)?;
+                    }
+                }
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.in_assignment_rhs = true;
+                    state.word_pos = WordPos::Mid;
+                    state.after_time = false;
+                    state.coproc_state = CoprocState::None;
+                    state.for_header = ForHeaderState::None;
+                }
+                self.ctx_stack
+                    .push(ExpandCtx::ArraySubscript { bracket_depth: 1 });
+                return Ok(());
+            }
         }
 
         // Read an unquoted bare word segment (handling `\<newline>` continuations across frames).
@@ -89,6 +121,9 @@ impl AliasExpander<'_, '_> {
             && matches!(next_after, Some('<' | '>'))
         {
             self.push_output_str(&raw_word)?;
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.word_pos = WordPos::Mid;
+            }
             return Ok(());
         }
 
@@ -96,16 +131,46 @@ impl AliasExpander<'_, '_> {
             self.push_output_str(&raw_word)?;
             if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                 state.redir_state = RedirState::InTarget;
+                state.word_pos = WordPos::Mid;
             }
             return Ok(());
         }
 
         if cmd.in_assignment_rhs {
             self.push_output_str(&raw_word)?;
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.word_pos = WordPos::Mid;
+            }
+            return Ok(());
+        }
+
+        // Handle Bash compound array assignment prefixes (`FOO=(a) gp`, `FOO+=(a) gp`).
+        if cmd.head_pos == CmdHeadPos::Head
+            && cmd.word_pos == WordPos::Start
+            && !self.in_case_header_or_pattern()
+            && cmd.fn_header == FnHeaderState::None
+            && next_after == Some('(')
+            && is_compound_array_assignment_lhs(&word)
+        {
+            self.push_output_str(&raw_word)?;
+            if let Some(open) = self.next_char() {
+                self.push_output_char(open)?;
+            }
+            if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                state.in_assignment_rhs = true;
+                state.word_pos = WordPos::Mid;
+                state.after_time = false;
+                state.coproc_state = CoprocState::None;
+                state.for_header = ForHeaderState::None;
+            }
+            self.ctx_stack.push(ExpandCtx::ArrayLiteral {
+                word_pos: WordPos::Start,
+            });
             return Ok(());
         }
 
         if cmd.head_pos == CmdHeadPos::Head
+            && cmd.word_pos == WordPos::Start
             && !self.in_case_header_or_pattern()
             && cmd.fn_header == FnHeaderState::None
             && !glued_to_quote_or_expansion
@@ -136,13 +201,16 @@ impl AliasExpander<'_, '_> {
 
         self.push_output_str(&raw_word)?;
         if glued_to_quote_or_expansion {
-            let is_leading_assignment =
-                cmd.head_pos == CmdHeadPos::Head && is_assignment_word(&word);
+            let is_leading_assignment = cmd.head_pos == CmdHeadPos::Head
+                && cmd.word_pos == WordPos::Start
+                && is_assignment_word(&word);
             if is_leading_assignment {
                 if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                     state.in_assignment_rhs = true;
+                    state.word_pos = WordPos::Mid;
                     state.after_time = false;
                     state.coproc_state = CoprocState::None;
+                    state.for_header = ForHeaderState::None;
                 }
             } else {
                 self.note_word_fragment_consumed();
@@ -171,7 +239,9 @@ impl AliasExpander<'_, '_> {
                         }
                     }
                     if let Some(case_state) = self.current_case_state_mut() {
-                        *case_state = CaseState::Pattern;
+                        *case_state = CaseState::Pattern {
+                            can_close_esac: true,
+                        };
                     }
                     self.reset_after_separator(CmdHeadPos::MidCommand);
                 } else {
@@ -216,6 +286,11 @@ impl AliasExpander<'_, '_> {
                     }
                 }
                 let next_head = if in_case_pattern {
+                    if let Some(CaseState::Pattern { can_close_esac }) =
+                        self.current_case_state_mut()
+                    {
+                        *can_close_esac = false;
+                    }
                     CmdHeadPos::MidCommand
                 } else {
                     CmdHeadPos::Head
@@ -245,13 +320,50 @@ impl AliasExpander<'_, '_> {
                         return Ok(true);
                     }
                 }
+                if !in_case_pattern
+                    && (cmd.head_pos == CmdHeadPos::Head
+                        || cmd.for_header == ForHeaderState::ExpectVar
+                        || matches!(cmd.fn_header, FnHeaderState::ExpectBody { .. })
+                        || matches!(
+                            cmd.coproc_state,
+                            CoprocState::AfterKeyword | CoprocState::AfterName
+                        ))
+                {
+                    let second_off = self.skip_stream_continuations(1);
+                    if self.peek_stream(second_off) == Some('(') {
+                        let allow_semicolon = cmd.for_header == ForHeaderState::ExpectVar;
+                        if self.is_unambiguous_arithmetic(
+                            second_off.saturating_add(1),
+                            allow_semicolon,
+                        )? {
+                            for _ in 0..second_off.saturating_add(1) {
+                                if let Some(item) = self.next_char() {
+                                    self.push_output_char(item)?;
+                                }
+                            }
+                            self.ctx_stack.push(ExpandCtx::Arithmetic {
+                                paren_depth: 0,
+                                is_command: true,
+                            });
+                            return Ok(true);
+                        }
+                    }
+                }
                 let _ = self.next_char();
                 self.push_output_char('(')?;
+                if in_case_pattern {
+                    if let Some(CaseState::Pattern { can_close_esac }) =
+                        self.current_case_state_mut()
+                    {
+                        *can_close_esac = false;
+                    }
+                }
                 if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                     if cmd.is_cmd_sub && !in_case_pattern {
                         state.paren_depth = cmd.paren_depth.saturating_add(1);
                     }
                     if in_case_pattern {
+                        state.word_pos = WordPos::Start;
                         state.redir_state = RedirState::None;
                         state.in_assignment_rhs = false;
                     } else {
@@ -298,11 +410,16 @@ impl AliasExpander<'_, '_> {
                 }
                 if ch == '<' && self.peek_stream(1) == Some('<') && self.peek_stream(2) != Some('<')
                 {
-                    self.read_heredoc_op_and_emit()?;
+                    let saw_delim = self.read_heredoc_op_and_emit()?;
                     if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                         if state.head_pos == CmdHeadPos::AfterCompoundClose {
                             state.head_pos = CmdHeadPos::MidCommand;
                         }
+                        state.word_pos = if saw_delim {
+                            WordPos::Mid
+                        } else {
+                            WordPos::Start
+                        };
                         state.redir_state = RedirState::None;
                         state.in_assignment_rhs = false;
                     }
@@ -392,6 +509,7 @@ impl AliasExpander<'_, '_> {
             if state.head_pos == CmdHeadPos::AfterCompoundClose {
                 state.head_pos = CmdHeadPos::MidCommand;
             }
+            state.word_pos = WordPos::Start;
             state.redir_state = RedirState::ExpectTarget;
             state.in_assignment_rhs = false;
         }
@@ -420,7 +538,9 @@ impl AliasExpander<'_, '_> {
             Some(CaseState::ExpectIn) => {
                 if word == "in" {
                     if let Some(case_state) = self.current_case_state_mut() {
-                        *case_state = CaseState::Pattern;
+                        *case_state = CaseState::Pattern {
+                            can_close_esac: true,
+                        };
                     }
                 } else {
                     self.case_stack.pop();
@@ -428,11 +548,17 @@ impl AliasExpander<'_, '_> {
                 self.set_cmd_head(CmdHeadPos::MidCommand);
                 return Ok(());
             }
-            Some(CaseState::Pattern) => {
-                if word == "esac" {
+            Some(CaseState::Pattern { can_close_esac }) => {
+                if can_close_esac && word == "esac" {
                     self.case_stack.pop();
                     self.set_cmd_head(CmdHeadPos::AfterCompoundClose);
                 } else {
+                    if let Some(CaseState::Pattern {
+                        can_close_esac: flag,
+                    }) = self.current_case_state_mut()
+                    {
+                        *flag = false;
+                    }
                     self.set_cmd_head(CmdHeadPos::MidCommand);
                 }
                 return Ok(());
@@ -568,7 +694,7 @@ impl AliasExpander<'_, '_> {
                 }
                 _ => {}
             }
-            if is_safe_posix_ident(word) && self.peek_next_non_blank_is_empty_parens() {
+            if is_bash_function_name_word(word) && self.peek_next_non_blank_is_empty_parens() {
                 if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
                     state.set_head(CmdHeadPos::MidCommand);
                     state.fn_header = FnHeaderState::ExpectBody {
@@ -626,6 +752,7 @@ impl AliasExpander<'_, '_> {
 
     fn note_word_fragment_consumed(&mut self) {
         if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+            state.word_pos = WordPos::Mid;
             if state.redir_state != RedirState::None {
                 state.redir_state = RedirState::InTarget;
             } else if !state.in_assignment_rhs {
@@ -636,8 +763,10 @@ impl AliasExpander<'_, '_> {
             state.coproc_state = CoprocState::None;
             state.for_header = ForHeaderState::None;
         }
-        if let Some(CaseState::ExpectWord { started }) = self.current_case_state_mut() {
-            *started = true;
+        match self.current_case_state_mut() {
+            Some(CaseState::ExpectWord { started }) => *started = true,
+            Some(CaseState::Pattern { can_close_esac }) => *can_close_esac = false,
+            Some(CaseState::ExpectIn | CaseState::Body) | None => {}
         }
     }
 
@@ -713,16 +842,45 @@ impl AliasExpander<'_, '_> {
     }
 }
 
+fn is_compound_array_assignment_lhs(word: &str) -> bool {
+    word.strip_suffix("+=")
+        .or_else(|| word.strip_suffix('='))
+        .is_some_and(is_safe_posix_ident)
+}
+
+fn is_bash_function_name_word(word: &str) -> bool {
+    !word.is_empty() && !matches!(word, "!" | "in" | "]]") && !is_assignment_word(word)
+}
+
 fn is_assignment_word(word: &str) -> bool {
-    let Some((lhs, _)) = word.split_once('=') else {
+    let name_end = word
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = word.get(..name_end).unwrap_or("");
+    if !is_safe_posix_ident(name) {
         return false;
-    };
-    let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
-    if is_safe_posix_ident(lhs) {
+    }
+    let rest = word.get(name_end..).unwrap_or("");
+    if rest.starts_with('=') || rest.starts_with("+=") {
         return true;
     }
-    if let Some((name, rest)) = lhs.split_once('[') {
-        return is_safe_posix_ident(name) && rest.ends_with(']');
+    if !rest.starts_with('[') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (rel_offset, ch) in rest.char_indices() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let tail = rest.get(rel_offset.saturating_add(1)..).unwrap_or("");
+                    return tail.starts_with('=') || tail.starts_with("+=");
+                }
+            }
+            _ => {}
+        }
     }
     false
 }

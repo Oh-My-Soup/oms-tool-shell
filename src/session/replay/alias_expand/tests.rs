@@ -493,3 +493,301 @@ fn expands_aliases_in_bash_append_assignment_coproc_and_function_compound_heads(
         );
     }
 }
+
+#[test]
+fn expands_aliases_after_inline_comments_and_cross_frame_comment_aliases() {
+    let aliases = make_aliases(&[
+        ("gp", "git push"),
+        ("c", "#"),
+        ("ec", "echo #"),
+        ("lead", "echo "),
+    ]);
+
+    for (input, expected) in [
+        (
+            "echo hi # '\ngp --force origin main",
+            "echo hi # '\ngit push --force origin main",
+        ),
+        (
+            "case x # comment\nin\nx) gp --force origin main;;\nesac",
+            "case x # comment\nin\nx) git push --force origin main;;\nesac",
+        ),
+        (
+            "case x in # comment\nx) gp --force origin main;;\nesac",
+            "case x in # comment\nx) git push --force origin main;;\nesac",
+        ),
+        (
+            "c '\ngp --force origin main",
+            "# '\ngit push --force origin main",
+        ),
+        (
+            "ec '\ngp --force origin main",
+            "echo # '\ngit push --force origin main",
+        ),
+        (
+            "lead c '\ngp --force origin main",
+            "echo  # '\ngit push --force origin main",
+        ),
+        (
+            "echo a \\\n# '\ngp --force origin main",
+            "echo a \\\n# '\ngit push --force origin main",
+        ),
+        (
+            "echo \"$(echo hi # )\ngp --force origin main)\"",
+            "echo \"$(echo hi # )\ngit push --force origin main)\"",
+        ),
+        // `#` glued directly after a quoted segment is part of the word, not a comment.
+        (
+            "echo 'hi'# '\ngp --force origin main'",
+            "echo 'hi'# '\ngp --force origin main'",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand comment edge case"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn expands_aliases_when_case_pattern_contains_non_leading_esac() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    for (input, expected) in [
+        (
+            "case esac in a|esac) gp --force origin main;; esac",
+            "case esac in a|esac) git push --force origin main;; esac",
+        ),
+        (
+            "case esac in (a|esac) gp --force origin main;; esac",
+            "case esac in (a|esac) git push --force origin main;; esac",
+        ),
+        (
+            "case esac in a | esac) gp --force origin main;; esac",
+            "case esac in a | esac) git push --force origin main;; esac",
+        ),
+        (
+            "case esac in a |\nesac) gp --force origin main;; esac",
+            "case esac in a |\nesac) git push --force origin main;; esac",
+        ),
+        (
+            "case esac in ''esac) gp --force origin main;; esac",
+            "case esac in ''esac) git push --force origin main;; esac",
+        ),
+        (
+            "case esac in esac'') gp --force origin main;; esac",
+            "case esac in esac'') git push --force origin main;; esac",
+        ),
+        (
+            "if case x in esac then gp --force origin main; fi",
+            "if case x in esac then git push --force origin main; fi",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand case esac pattern"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn expands_aliases_after_multiline_arithmetic_bitwise_shifts() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+    let long_pad = " ".repeat(300);
+    let long_arith_in = format!("echo $(( {long_pad}1 << 2\n))\ngp --force origin main");
+    let long_arith_out = format!("echo $(( {long_pad}1 << 2\n))\ngit push --force origin main");
+
+    for (input, expected) in [
+        (
+            "echo $(( 1 << 2\n))\ngp --force origin main",
+            "echo $(( 1 << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( 1 << 2\n))\ngp --force origin main",
+            "(( 1 << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( 1 << 2 ))\ngp --force origin main",
+            "(( 1 << 2 ))\ngit push --force origin main",
+        ),
+        (
+            "echo $(( (1 + 2) << 2\n))\ngp --force origin main",
+            "echo $(( (1 + 2) << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( (1 + 2) << 2\n))\ngp --force origin main",
+            "(( (1 + 2) << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "for (( i = 1 << 2; i < 10;\ni++ )) do gp --force origin main; done",
+            "for (( i = 1 << 2; i < 10;\ni++ )) do git push --force origin main; done",
+        ),
+        (
+            "echo $(( $(gp --force origin main) << 2\n))\ngp --force origin main",
+            "echo $(( $(git push --force origin main) << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "(( $(gp --force origin main) << 2\n))\ngp --force origin main",
+            "(( $(git push --force origin main) << 2\n))\ngit push --force origin main",
+        ),
+        (
+            "echo $((gp --force origin main\n); true)",
+            "echo $((git push --force origin main\n); true)",
+        ),
+        (
+            "((gp --force origin main\n); true)",
+            "((git push --force origin main\n); true)",
+        ),
+        (long_arith_in.as_str(), long_arith_out.as_str()),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand multiline arithmetic"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn decodes_ansi_c_heredoc_delimiters_with_nul_braced_hex_and_control_backslash() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    for (input, expected) in [
+        (
+            "cat <<$'A\\x00B'\nhi\nA\ngp --force origin main",
+            "cat <<$'A\\x00B'\nhi\nA\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'A\\0B'\nhi\nA\ngp --force origin main",
+            "cat <<$'A\\0B'\nhi\nA\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'A\\u0000B'\nhi\nA\ngp --force origin main",
+            "cat <<$'A\\u0000B'\nhi\nA\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'A\\c@B'\nhi\nA\ngp --force origin main",
+            "cat <<$'A\\c@B'\nhi\nA\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'E\\x{4f}F'\nhi\nEOF\ngp --force origin main",
+            "cat <<$'E\\x{4f}F'\nhi\nEOF\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'E\\c\\\\'\nhi\nE\x1c\ngp --force origin main",
+            "cat <<$'E\\c\\\\'\nhi\nE\x1c\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'E\\c\\\\F'\nhi\nE\x1cF\ngp --force origin main",
+            "cat <<$'E\\c\\\\F'\nhi\nE\x1cF\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'A\\x00B'C\nhi\nAC\ngp --force origin main",
+            "cat <<$'A\\x00B'C\nhi\nAC\ngit push --force origin main",
+        ),
+        (
+            "cat <<$'E\\c\\\\'; gp --force origin main",
+            "cat <<$'E\\c\\\\'; git push --force origin main",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases).expect("expand ansi-c heredoc"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}
+
+#[test]
+fn expands_aliases_after_array_subscript_assignments_and_non_posix_function_names() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+
+    for (input, expected) in [
+        (
+            "FOO=(a) gp --force origin main",
+            "FOO=(a) git push --force origin main",
+        ),
+        (
+            "FOO+=(a) gp --force origin main",
+            "FOO+=(a) git push --force origin main",
+        ),
+        (
+            "FOO=() gp --force origin main",
+            "FOO=() git push --force origin main",
+        ),
+        (
+            "FOO=(a b\n# '\nc) gp --force origin main",
+            "FOO=(a b\n# '\nc) git push --force origin main",
+        ),
+        (
+            "FOO=($(gp --force origin main)) gp --force origin main",
+            "FOO=($(git push --force origin main)) git push --force origin main",
+        ),
+        (
+            "FOO=(a)#x gp --force origin main",
+            "FOO=(a)#x git push --force origin main",
+        ),
+        (
+            "FOO[a=1]=2 gp --force origin main",
+            "FOO[a=1]=2 git push --force origin main",
+        ),
+        (
+            "FOO['a']=1 gp --force origin main",
+            "FOO['a']=1 git push --force origin main",
+        ),
+        (
+            "FOO[a b]=1 gp --force origin main",
+            "FOO[a b]=1 git push --force origin main",
+        ),
+        (
+            "FOO[$(true)]=1 gp --force origin main",
+            "FOO[$(true)]=1 git push --force origin main",
+        ),
+        (
+            "FOO[$(gp --force origin main)]=1 gp --force origin main",
+            "FOO[$(git push --force origin main)]=1 git push --force origin main",
+        ),
+        (
+            "FOO[0]+=1 gp --force origin main",
+            "FOO[0]+=1 git push --force origin main",
+        ),
+        (
+            "FOO[0]=(a) gp --force origin main",
+            "FOO[0]=(a) git push --force origin main",
+        ),
+        (
+            "a-b() { gp --force origin main; }; a-b",
+            "a-b() { git push --force origin main; }; a-b",
+        ),
+        (
+            "a-b() while gp --force origin main; do break; done; a-b",
+            "a-b() while git push --force origin main; do break; done; a-b",
+        ),
+        (
+            "a.b() { gp --force origin main; }; a.b",
+            "a.b() { git push --force origin main; }; a.b",
+        ),
+        (
+            "a:b() { gp --force origin main; }; a:b",
+            "a:b() { git push --force origin main; }; a:b",
+        ),
+        (
+            "a/b() { gp --force origin main; }; a/b",
+            "a/b() { git push --force origin main; }; a/b",
+        ),
+        // Non-assignment bracketed command word must not expand following arguments.
+        (
+            "echo[0] gp --force origin main",
+            "echo[0] gp --force origin main",
+        ),
+    ] {
+        assert_eq!(
+            expand_session_aliases(input, &aliases)
+                .expect("expand array/subscript/non-posix function"),
+            expected,
+            "input={input:?}"
+        );
+    }
+}

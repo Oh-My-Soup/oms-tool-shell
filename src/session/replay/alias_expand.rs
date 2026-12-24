@@ -8,6 +8,7 @@
 
 mod command_step;
 mod heredoc;
+mod lookahead;
 #[cfg(test)]
 mod tests;
 
@@ -76,8 +77,14 @@ enum RedirState {
 enum CaseState {
     ExpectWord { started: bool },
     ExpectIn,
-    Pattern,
+    Pattern { can_close_esac: bool },
     Body,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordPos {
+    Start,
+    Mid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +118,7 @@ enum CmdHeadPos {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CommandState {
     head_pos: CmdHeadPos,
+    word_pos: WordPos,
     redir_state: RedirState,
     in_assignment_rhs: bool,
     after_time: bool,
@@ -125,6 +133,7 @@ impl CommandState {
     const fn new(is_cmd_sub: bool) -> Self {
         Self {
             head_pos: CmdHeadPos::Head,
+            word_pos: WordPos::Start,
             redir_state: RedirState::None,
             in_assignment_rhs: false,
             after_time: false,
@@ -138,6 +147,7 @@ impl CommandState {
 
     fn reset_for_boundary(&mut self, head_pos: CmdHeadPos) {
         self.head_pos = head_pos;
+        self.word_pos = WordPos::Start;
         self.redir_state = RedirState::None;
         self.in_assignment_rhs = false;
         self.after_time = false;
@@ -148,6 +158,7 @@ impl CommandState {
 
     fn set_head(&mut self, head_pos: CmdHeadPos) {
         self.head_pos = head_pos;
+        self.word_pos = WordPos::Mid;
         self.after_time = false;
         self.fn_header = FnHeaderState::None;
         self.coproc_state = CoprocState::None;
@@ -161,8 +172,19 @@ enum ExpandCtx {
     SingleQuote,
     AnsiSingleQuote,
     DoubleQuote,
-    Parameter { in_double_quote: bool },
-    Arithmetic { paren_depth: usize },
+    Parameter {
+        in_double_quote: bool,
+    },
+    Arithmetic {
+        paren_depth: usize,
+        is_command: bool,
+    },
+    ArrayLiteral {
+        word_pos: WordPos,
+    },
+    ArraySubscript {
+        bracket_depth: usize,
+    },
 }
 
 impl ExpandCtx {
@@ -276,7 +298,14 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             ExpandCtx::Parameter { in_double_quote } => {
                 self.step_parameter(ch, in_double_quote)?;
             }
-            ExpandCtx::Arithmetic { paren_depth } => self.step_arithmetic(ch, paren_depth)?,
+            ExpandCtx::Arithmetic {
+                paren_depth,
+                is_command,
+            } => self.step_arithmetic(ch, paren_depth, is_command)?,
+            ExpandCtx::ArrayLiteral { word_pos } => self.step_array_literal(ch, word_pos)?,
+            ExpandCtx::ArraySubscript { bracket_depth } => {
+                self.step_array_subscript(ch, bracket_depth)?;
+            }
             ExpandCtx::Command(_) => self.step_command(ch)?,
         }
         Ok(())
@@ -297,13 +326,13 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
     }
 
     fn in_case_pattern(&self) -> bool {
-        matches!(self.current_case_state(), Some(CaseState::Pattern))
+        matches!(self.current_case_state(), Some(CaseState::Pattern { .. }))
     }
 
     fn in_case_header_or_pattern(&self) -> bool {
         matches!(
             self.current_case_state(),
-            Some(CaseState::ExpectWord { .. } | CaseState::ExpectIn | CaseState::Pattern)
+            Some(CaseState::ExpectWord { .. } | CaseState::ExpectIn | CaseState::Pattern { .. })
         )
     }
 
@@ -491,7 +520,12 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         Ok(())
     }
 
-    fn step_arithmetic(&mut self, ch: char, paren_depth: usize) -> Result<(), SdkError> {
+    fn step_arithmetic(
+        &mut self,
+        ch: char,
+        paren_depth: usize,
+        is_command: bool,
+    ) -> Result<(), SdkError> {
         match ch {
             '\\' => {
                 let _ = self.next_char();
@@ -510,8 +544,9 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             '(' => {
                 let _ = self.next_char();
                 self.push_output_char('(')?;
-                if let Some(ExpandCtx::Arithmetic { paren_depth: depth }) =
-                    self.ctx_stack.last_mut()
+                if let Some(ExpandCtx::Arithmetic {
+                    paren_depth: depth, ..
+                }) = self.ctx_stack.last_mut()
                 {
                     *depth = paren_depth.saturating_add(1);
                 }
@@ -519,24 +554,40 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             ')' if paren_depth > 0 => {
                 let _ = self.next_char();
                 self.push_output_char(')')?;
-                if let Some(ExpandCtx::Arithmetic { paren_depth: depth }) =
-                    self.ctx_stack.last_mut()
+                if let Some(ExpandCtx::Arithmetic {
+                    paren_depth: depth, ..
+                }) = self.ctx_stack.last_mut()
                 {
                     *depth = paren_depth.saturating_sub(1);
                 }
             }
-            ')' if self.peek_stream(1) == Some(')') => {
-                let _ = self.next_char();
-                let _ = self.next_char();
-                self.push_output_str("))")?;
-                self.ctx_stack.pop();
-            }
             ')' => {
-                // `$((subshell); cmd)` falls back to a command substitution.
-                let _ = self.next_char();
-                self.push_output_char(')')?;
-                self.ctx_stack.pop();
-                self.ctx_stack.push(ExpandCtx::command(true));
+                let second_off = self.skip_stream_continuations(1);
+                if self.peek_stream(second_off) == Some(')') {
+                    for _ in 0..second_off.saturating_add(1) {
+                        if let Some(item) = self.next_char() {
+                            self.push_output_char(item)?;
+                        }
+                    }
+                    self.ctx_stack.pop();
+                    if is_command {
+                        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                            state.reset_for_boundary(CmdHeadPos::AfterCompoundClose);
+                        }
+                    }
+                } else {
+                    // `$((subshell); cmd)` falls back to a command substitution.
+                    let _ = self.next_char();
+                    self.push_output_char(')')?;
+                    self.ctx_stack.pop();
+                    if is_command {
+                        if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                            state.reset_for_boundary(CmdHeadPos::AfterCompoundClose);
+                        }
+                    } else {
+                        self.ctx_stack.push(ExpandCtx::command(true));
+                    }
+                }
             }
             _ => {
                 let _ = self.next_char();
@@ -546,81 +597,251 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
         Ok(())
     }
 
-    fn peek_stream_after_dollar(&self) -> (usize, Option<char>) {
-        // Skip any `\<newline>` line continuations immediately following `$` at offset 0.
-        let mut offset = 1usize;
+    fn set_array_literal_word_pos(&mut self, next_pos: WordPos) {
+        if let Some(ExpandCtx::ArrayLiteral { word_pos }) = self.ctx_stack.last_mut() {
+            *word_pos = next_pos;
+        }
+    }
+
+    fn step_array_literal(&mut self, ch: char, word_pos: WordPos) -> Result<(), SdkError> {
+        if matches!(ch, ' ' | '\t' | '\r') {
+            let _ = self.next_char();
+            self.push_output_char(ch)?;
+            self.set_array_literal_word_pos(WordPos::Start);
+            return Ok(());
+        }
+        if ch == '\n' {
+            let _ = self.next_char();
+            self.push_output_char('\n')?;
+            self.set_array_literal_word_pos(WordPos::Start);
+            if !self.pending_heredocs.is_empty() {
+                let parent_depth = self.ctx_stack.len().saturating_sub(1);
+                self.expand_pending_heredocs_for_depth(parent_depth)?;
+            }
+            return Ok(());
+        }
+        if ch == '\\' && self.peek_stream(1) == Some('\n') {
+            let _ = self.next_char();
+            let _ = self.next_char();
+            self.push_output_str("\\\n")?;
+            return Ok(());
+        }
+        if ch == '#' && word_pos == WordPos::Start {
+            while let Some(comment_ch) = self.peek_stream(0) {
+                if comment_ch == '\n' {
+                    break;
+                }
+                let _ = self.next_char();
+                self.push_output_char(comment_ch)?;
+            }
+            return Ok(());
+        }
+        match ch {
+            ')' => {
+                let _ = self.next_char();
+                self.push_output_char(')')?;
+                self.ctx_stack.pop();
+            }
+            '\'' => {
+                let _ = self.next_char();
+                self.push_output_char('\'')?;
+                self.set_array_literal_word_pos(WordPos::Mid);
+                self.ctx_stack.push(ExpandCtx::SingleQuote);
+            }
+            '"' => {
+                let _ = self.next_char();
+                self.push_output_char('"')?;
+                self.set_array_literal_word_pos(WordPos::Mid);
+                self.ctx_stack.push(ExpandCtx::DoubleQuote);
+            }
+            '`' => {
+                self.set_array_literal_word_pos(WordPos::Mid);
+                self.expand_backtick(false)?;
+            }
+            '<' | '>' if self.peek_stream(1) == Some('(') => {
+                let _ = self.next_char();
+                let _ = self.next_char();
+                self.push_output_char(ch)?;
+                self.push_output_char('(')?;
+                self.set_array_literal_word_pos(WordPos::Mid);
+                self.ctx_stack.push(ExpandCtx::command(true));
+            }
+            '$' => {
+                let (first_off, after_dollar) = self.peek_stream_after_dollar();
+                self.set_array_literal_word_pos(WordPos::Mid);
+                if after_dollar == Some('\'') {
+                    for _ in 0..first_off.saturating_add(1) {
+                        let _ = self.next_char();
+                    }
+                    self.push_output_str("$'")?;
+                    self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
+                } else if matches!(after_dollar, Some('(' | '{')) {
+                    self.step_dollar_expansion(false)?;
+                } else {
+                    let _ = self.next_char();
+                    self.push_output_char('$')?;
+                }
+            }
+            '\\' => {
+                let _ = self.next_char();
+                self.push_output_char('\\')?;
+                if let Some(escaped) = self.next_char() {
+                    self.push_output_char(escaped)?;
+                }
+                self.set_array_literal_word_pos(WordPos::Mid);
+            }
+            _ => {
+                let _ = self.next_char();
+                self.push_output_char(ch)?;
+                self.set_array_literal_word_pos(WordPos::Mid);
+            }
+        }
+        Ok(())
+    }
+
+    fn step_array_subscript(&mut self, ch: char, bracket_depth: usize) -> Result<(), SdkError> {
+        match ch {
+            '\\' => {
+                let _ = self.next_char();
+                self.push_output_char('\\')?;
+                if let Some(next) = self.next_char() {
+                    self.push_output_char(next)?;
+                }
+            }
+            '\'' => {
+                let _ = self.next_char();
+                self.push_output_char('\'')?;
+                self.ctx_stack.push(ExpandCtx::SingleQuote);
+            }
+            '"' => {
+                let _ = self.next_char();
+                self.push_output_char('"')?;
+                self.ctx_stack.push(ExpandCtx::DoubleQuote);
+            }
+            '`' => self.expand_backtick(false)?,
+            '<' | '>' if self.peek_stream(1) == Some('(') => {
+                let _ = self.next_char();
+                let _ = self.next_char();
+                self.push_output_char(ch)?;
+                self.push_output_char('(')?;
+                self.ctx_stack.push(ExpandCtx::command(true));
+            }
+            '$' => {
+                let (first_off, after_dollar) = self.peek_stream_after_dollar();
+                if after_dollar == Some('\'') {
+                    for _ in 0..first_off.saturating_add(1) {
+                        let _ = self.next_char();
+                    }
+                    self.push_output_str("$'")?;
+                    self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
+                } else if matches!(after_dollar, Some('(' | '{')) {
+                    self.step_dollar_expansion(false)?;
+                } else {
+                    let _ = self.next_char();
+                    self.push_output_char('$')?;
+                }
+            }
+            '[' => {
+                let _ = self.next_char();
+                self.push_output_char('[')?;
+                if let Some(ExpandCtx::ArraySubscript {
+                    bracket_depth: depth,
+                }) = self.ctx_stack.last_mut()
+                {
+                    *depth = bracket_depth.saturating_add(1);
+                }
+            }
+            ']' if bracket_depth > 1 => {
+                let _ = self.next_char();
+                self.push_output_char(']')?;
+                if let Some(ExpandCtx::ArraySubscript {
+                    bracket_depth: depth,
+                }) = self.ctx_stack.last_mut()
+                {
+                    *depth = bracket_depth.saturating_sub(1);
+                }
+            }
+            ']' => {
+                let _ = self.next_char();
+                self.push_output_char(']')?;
+                self.ctx_stack.pop();
+                self.consume_stream_continuations()?;
+                if self.peek_stream(0) == Some('+') {
+                    if let Some(plus) = self.next_char() {
+                        self.push_output_char(plus)?;
+                    }
+                    self.consume_stream_continuations()?;
+                }
+                if self.peek_stream(0) == Some('=') {
+                    if let Some(eq_ch) = self.next_char() {
+                        self.push_output_char(eq_ch)?;
+                    }
+                    self.consume_stream_continuations()?;
+                    if self.peek_stream(0) == Some('(') {
+                        if let Some(open) = self.next_char() {
+                            self.push_output_char(open)?;
+                        }
+                        self.ctx_stack.push(ExpandCtx::ArrayLiteral {
+                            word_pos: WordPos::Start,
+                        });
+                    }
+                }
+            }
+            _ => {
+                let _ = self.next_char();
+                self.push_output_char(ch)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn skip_stream_continuations(&self, mut offset: usize) -> usize {
         while self.peek_stream(offset) == Some('\\')
             && self.peek_stream(offset.saturating_add(1)) == Some('\n')
         {
             offset = offset.saturating_add(2);
         }
-        (offset, self.peek_stream(offset))
+        offset
     }
 
-    fn is_unambiguous_arithmetic(&self, start_offset: usize) -> bool {
-        const MAX_LOOKAHEAD: usize = 256;
-        let mut depth = 0usize;
-        let mut param_depth = 0usize;
-        let mut offset = start_offset;
-        let limit = start_offset.saturating_add(MAX_LOOKAHEAD);
-        while offset < limit {
-            let Some(ch) = self.peek_stream(offset) else {
-                return false;
-            };
-            let next = self.peek_stream(offset.saturating_add(1));
-            if ch == '$' && next == Some('{') {
-                param_depth = param_depth.saturating_add(1);
-                offset = offset.saturating_add(2);
-                continue;
-            }
-            if param_depth > 0 {
-                if ch == '}' {
-                    param_depth = param_depth.saturating_sub(1);
-                } else if matches!(ch, '(' | ')') {
-                    return false;
-                }
-                offset = offset.saturating_add(1);
-                continue;
-            }
-            match ch {
-                '(' => depth = depth.saturating_add(1),
-                ')' if depth > 0 => depth = depth.saturating_sub(1),
-                ')' if next == Some(')') => return true,
-                ')' | ';' | '\'' | '#' | '\n' => return false,
-                '$' if next == Some('(') => return false,
-                _ => {}
-            }
-            offset = offset.saturating_add(1);
+    fn consume_stream_continuations(&mut self) -> Result<(), SdkError> {
+        while self.peek_stream(0) == Some('\\') && self.peek_stream(1) == Some('\n') {
+            let _ = self.next_char();
+            let _ = self.next_char();
+            self.push_output_str("\\\n")?;
         }
-        false
+        Ok(())
+    }
+
+    fn peek_stream_after_dollar(&self) -> (usize, Option<char>) {
+        let offset = self.skip_stream_continuations(1);
+        (offset, self.peek_stream(offset))
     }
 
     fn step_dollar_expansion(&mut self, in_double_quote: bool) -> Result<(), SdkError> {
         let (first_off, first) = self.peek_stream_after_dollar();
-        let second = self.peek_stream(first_off.saturating_add(1));
-        if first == Some('(') && second == Some('(') {
-            if self.is_unambiguous_arithmetic(first_off.saturating_add(2)) {
-                for _ in 0..first_off.saturating_add(2) {
+        if first == Some('(') {
+            let second_off = self.skip_stream_continuations(first_off.saturating_add(1));
+            if self.peek_stream(second_off) == Some('(')
+                && self.is_unambiguous_arithmetic(second_off.saturating_add(1), false)?
+            {
+                for _ in 0..second_off.saturating_add(1) {
                     let _ = self.next_char();
                 }
                 self.push_output_str("$((")?;
-                self.ctx_stack
-                    .push(ExpandCtx::Arithmetic { paren_depth: 0 });
+                self.ctx_stack.push(ExpandCtx::Arithmetic {
+                    paren_depth: 0,
+                    is_command: false,
+                });
             } else {
-                // Might be `$( (cmd); cmd2 )`: open command substitution so the inner subshell
-                // still expands aliases at command head.
+                // Plain `$(...)` or `$( (cmd); cmd2 )`: open command substitution so inner
+                // commands still expand aliases at command head.
                 for _ in 0..first_off.saturating_add(1) {
                     let _ = self.next_char();
                 }
                 self.push_output_str("$(")?;
                 self.ctx_stack.push(ExpandCtx::command(true));
             }
-        } else if first == Some('(') {
-            for _ in 0..first_off.saturating_add(1) {
-                let _ = self.next_char();
-            }
-            self.push_output_str("$(")?;
-            self.ctx_stack.push(ExpandCtx::command(true));
         } else if first == Some('{') {
             for _ in 0..first_off.saturating_add(1) {
                 let _ = self.next_char();

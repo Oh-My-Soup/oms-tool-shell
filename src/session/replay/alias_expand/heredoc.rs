@@ -8,7 +8,7 @@ use super::{
 };
 
 impl AliasExpander<'_, '_> {
-    pub(super) fn read_heredoc_op_and_emit(&mut self) -> Result<(), SdkError> {
+    pub(super) fn read_heredoc_op_and_emit(&mut self) -> Result<bool, SdkError> {
         let _ = self.next_char();
         let _ = self.next_char();
         self.push_output_str("<<")?;
@@ -46,6 +46,7 @@ impl AliasExpander<'_, '_> {
                 {
                     break;
                 }
+                (None, '#') if !saw_delimiter => break,
                 (None, '$') => {
                     let (after_off, after_dollar) = self.peek_stream_after_dollar();
                     if after_dollar == Some('\'') {
@@ -123,7 +124,7 @@ impl AliasExpander<'_, '_> {
                 ctx_depth: self.ctx_stack.len(),
             });
         }
-        Ok(())
+        Ok(saw_delimiter)
     }
 
     fn consume_and_decode_ansi_c_quote_body(
@@ -132,121 +133,38 @@ impl AliasExpander<'_, '_> {
     ) -> Result<(), SdkError> {
         let _ = self.next_char();
         self.push_output_char('\'')?;
+        let mut raw = Vec::new();
         while let Some(ch) = self.next_char() {
             self.push_output_char(ch)?;
+            raw.push(ch);
             if ch == '\'' {
                 break;
             }
-            if ch != '\\' {
-                delimiter.push(ch);
-                continue;
-            }
-            let Some(esc) = self.next_char() else {
-                delimiter.push('\\');
-                break;
-            };
-            self.push_output_char(esc)?;
-            match esc {
-                'a' => delimiter.push('\x07'),
-                'b' => delimiter.push('\x08'),
-                'e' | 'E' => delimiter.push('\x1b'),
-                'f' => delimiter.push('\x0c'),
-                'n' => delimiter.push('\n'),
-                'r' => delimiter.push('\r'),
-                't' => delimiter.push('\t'),
-                'v' => delimiter.push('\x0b'),
-                '\\' | '\'' | '"' | '?' => delimiter.push(esc),
-                'x' => {
-                    if let Some(val) = self.consume_ansi_hex(2)? {
-                        if let Ok(byte) = u8::try_from(val & 0xff) {
-                            delimiter.push(char::from(byte));
-                        }
-                    } else {
-                        delimiter.push('\\');
-                        delimiter.push('x');
-                    }
-                }
-                'u' => {
-                    if let Some(val) = self.consume_ansi_hex(4)? {
-                        if let Some(decoded) = char::from_u32(val) {
-                            delimiter.push(decoded);
-                        }
-                    } else {
-                        delimiter.push('\\');
-                        delimiter.push('u');
-                    }
-                }
-                'U' => {
-                    if let Some(val) = self.consume_ansi_hex(8)? {
-                        if let Some(decoded) = char::from_u32(val) {
-                            delimiter.push(decoded);
-                        }
-                    } else {
-                        delimiter.push('\\');
-                        delimiter.push('U');
-                    }
-                }
-                '0'..='7' => {
-                    let mut val = esc.to_digit(8).unwrap_or(0);
-                    for _ in 0..2 {
-                        let Some(digit) = self
-                            .peek_stream(0)
-                            .and_then(|next| next.to_digit(8).map(|parsed| (next, parsed)))
-                        else {
-                            break;
-                        };
-                        let _ = self.next_char();
-                        self.push_output_char(digit.0)?;
-                        val = (val << 3) | digit.1;
-                    }
-                    if let Ok(byte) = u8::try_from(val & 0xff) {
-                        delimiter.push(char::from(byte));
-                    }
-                }
-                'c' => {
-                    if let Some(ctrl) = self.next_char() {
-                        self.push_output_char(ctrl)?;
-                        if let Ok(byte) = u8::try_from(u32::from(ctrl.to_ascii_uppercase())) {
-                            delimiter.push(char::from(byte ^ 0x40));
-                        }
-                    } else {
-                        delimiter.push('\\');
-                        delimiter.push('c');
-                    }
-                }
-                other => {
-                    delimiter.push('\\');
-                    delimiter.push(other);
+            if ch == '\\' {
+                if let Some(escaped) = self.next_char() {
+                    self.push_output_char(escaped)?;
+                    raw.push(escaped);
+                } else {
+                    break;
                 }
             }
         }
+        let _ = crate::policy::read_ansi_quote(&raw, delimiter);
         Ok(())
     }
 
-    fn consume_ansi_hex(&mut self, max_digits: usize) -> Result<Option<u32>, SdkError> {
-        let mut val = 0_u32;
-        let mut count = 0usize;
-        while count < max_digits {
-            let Some((ch, digit)) = self
-                .peek_stream(0)
-                .and_then(|next| next.to_digit(16).map(|parsed| (next, parsed)))
-            else {
-                break;
-            };
-            let _ = self.next_char();
-            self.push_output_char(ch)?;
-            val = (val << 4) | digit;
-            count = count.saturating_add(1);
-        }
-        Ok((count > 0).then_some(val))
+    pub(super) fn expand_pending_heredocs(&mut self) -> Result<(), SdkError> {
+        self.expand_pending_heredocs_for_depth(self.ctx_stack.len())
     }
 
-    pub(super) fn expand_pending_heredocs(&mut self) -> Result<(), SdkError> {
-        let current_depth = self.ctx_stack.len();
+    pub(super) fn expand_pending_heredocs_for_depth(
+        &mut self,
+        target_depth: usize,
+    ) -> Result<(), SdkError> {
         let mut remaining = Vec::new();
         let mut docs = Vec::new();
         for doc in self.pending_heredocs.drain(..) {
-            if doc.ctx_depth == current_depth {
+            if doc.ctx_depth == target_depth {
                 docs.push(doc);
             } else {
                 remaining.push(doc);

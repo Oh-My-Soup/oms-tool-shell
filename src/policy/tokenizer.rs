@@ -567,7 +567,7 @@ fn split_ansi_quote(rest: &[char]) -> (&[char], usize) {
 
 /// Decode the text of `$'…'` up to the closing quote (or first decoded NUL byte). Returns how many
 /// characters were consumed and whether an ambiguous escape was seen.
-pub(super) fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool) {
+pub(crate) fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool) {
     let (body, consumed) = split_ansi_quote(rest);
     let mut chars = body.iter().peekable();
     let mut has_ambiguous = false;
