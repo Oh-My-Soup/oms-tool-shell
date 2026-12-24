@@ -1,0 +1,352 @@
+//! Parameter-expansion (`${…}`) scanning, subscript/pattern/substring quote rules, and capture
+//! of quoted parameter bodies for downstream subscript and assignment inspection.
+
+use super::{ScanFrame, Scanner, is_blank, without_continuations};
+
+/// State of an open `${…}` parameter expansion frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ParameterFrame {
+    /// Byte length of the stage before the `${` opener.
+    pub(super) stage_length: usize,
+    pub(super) context: ParameterContext,
+    /// How `'` is parsed inside this expansion.
+    pub(super) single_quotes: ParameterSingleQuotes,
+    /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
+    /// it, a shell can expand even the text in single quotes.
+    pub(super) subscript_depth: Option<usize>,
+    pub(super) has_quotes: bool,
+}
+
+/// A parameter expansion (`${…}`) whose quoted content was collapsed to `${}` in the stage text so
+/// tokenization does not split on quotes inside it.
+#[derive(Debug, Clone)]
+pub(in crate::policy) struct HiddenParameter {
+    /// Byte offset of the collapsed `${}` within the enclosing stage or token text.
+    pub(in crate::policy) offset: usize,
+    /// Raw text of the `${…}` parameter expansion before collapsing.
+    pub(in crate::policy) raw: String,
+}
+
+/// Quote and arithmetic context enclosing a `${…}` expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParameterContext {
+    /// Outside double quotes and arithmetic (an ordinary command word).
+    Unquoted,
+    /// Inside double quotes, a here-document, `$((…))`, an array subscript, or a substring
+    /// expansion (`${name:offset:length}`).
+    DoubleQuotedOrArithmetic,
+    /// Inside `((…))` that can be parsed as either arithmetic or nested subshells: single quotes
+    /// and `$'…'` follow arithmetic rules, while `<(…)` / `>(…)` can still start process
+    /// substitutions if parsed as subshells.
+    UnclearParens,
+}
+
+impl ParameterContext {
+    /// Whether `'` and `$'…'` follow double-quote/arithmetic rules here.
+    pub(super) const fn expands_like_double_quotes(self) -> bool {
+        !matches!(self, Self::Unquoted)
+    }
+
+    /// Whether `<(…)` and `>(…)` can start a process substitution here.
+    const fn allows_process_substitution(self) -> bool {
+        !matches!(self, Self::DoubleQuotedOrArithmetic)
+    }
+}
+
+/// How `'` behaves inside `${…}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParameterSingleQuotes {
+    /// `'` opens a [`ScanFrame::SingleQuote`] (outside double quotes, inside an array subscript,
+    /// or after a pattern operator such as `#`, `%`, `/`, `^`, `,`).
+    Quoted,
+    /// `'` stands for itself in POSIX shells while bash still pairs single quotes inside `"${x:-…}"`.
+    Plain { is_open: bool },
+}
+
+/// Whether `operator` introduces a pattern in `${name<op>…}`, where `'` quotes even inside double
+/// quotes.
+const fn is_pattern_operator(operator: Option<char>) -> bool {
+    matches!(operator, Some('#' | '%' | '/' | '^' | ','))
+}
+
+/// Whether `operator` followed by `next` introduces a substring expansion (`${name:offset:length}`),
+/// whose offset and length are arithmetic expressions rather than `:-` / `:=` / `:?` / `:+` words.
+const fn is_substring_operator(operator: Option<char>, next: Option<char>) -> bool {
+    matches!(operator, Some(':')) && !matches!(next, Some('-' | '=' | '?' | '+'))
+}
+
+impl Scanner<'_> {
+    /// Advance one character inside a single-quoted string enclosed directly by `${…}`.
+    pub(super) fn check_single_quote_in_parameter(&mut self, ch: char, frame: ParameterFrame) {
+        let starts_expansion = ch == '`'
+            || (ch == '$'
+                && matches!(
+                    without_continuations(
+                        self.chars
+                            .get(self.pos.saturating_add(1)..)
+                            .unwrap_or_default(),
+                    )
+                    .next(),
+                    Some('(' | '{' | '[')
+                ));
+        if (frame.subscript_depth.is_some() && matches!(ch, '$' | '`'))
+            || (frame.context.expands_like_double_quotes()
+                && (matches!(ch, '}' | '"') || starts_expansion))
+        {
+            self.scan.has_unclear_end = true;
+        }
+    }
+
+    /// Advance one character inside an open `${…}` parameter expansion.
+    pub(super) fn step_parameter(&mut self, ch: char, frame: ParameterFrame) {
+        let in_plain_single_quote =
+            frame.single_quotes == ParameterSingleQuotes::Plain { is_open: true };
+        if ch == '\\' && in_plain_single_quote {
+            self.scan.has_unclear_end = true;
+        }
+        if self.take_escaped(ch) {
+            self.note_quotes_in_parameter();
+            return;
+        }
+        if self.open_expansion(ch) {
+            self.scan.has_unclear_end |= in_plain_single_quote;
+            return;
+        }
+        match ch {
+            '}' => {
+                self.scan.has_unclear_end |=
+                    frame.subscript_depth.is_some() || in_plain_single_quote;
+                self.close_parameter(frame.stage_length, frame.has_quotes);
+            }
+            '[' if frame.subscript_depth.is_some() => {
+                if let Some(depth) = frame.subscript_depth {
+                    self.set_subscript_depth(Some(depth.saturating_add(1)));
+                }
+                self.take(1);
+            }
+            ']' if frame.subscript_depth.is_some_and(|depth| depth > 0) => {
+                self.take(1);
+                if frame.subscript_depth == Some(1) {
+                    self.close_subscript(frame.context);
+                } else if let Some(depth) = frame.subscript_depth {
+                    self.set_subscript_depth(Some(depth.saturating_sub(1)));
+                }
+            }
+            '$' if self.peek(1) == Some('\'') => {
+                // Not every shell knows this quote, least of all in double quotes or
+                // arithmetic contexts.
+                self.scan.has_unclear_end |=
+                    frame.context.expands_like_double_quotes() || frame.subscript_depth.is_some();
+                self.note_quotes_in_parameter();
+                self.open_ansi_quote();
+            }
+            '$' if self.peek(1) == Some('[') => {
+                self.scan.has_unclear_end = true;
+                self.take(1);
+            }
+            '\'' if matches!(frame.single_quotes, ParameterSingleQuotes::Plain { .. }) => {
+                self.toggle_plain_single_quote();
+                self.take(1);
+            }
+            '\'' | '"' => {
+                self.scan.has_unclear_end |= ch == '"' && in_plain_single_quote;
+                self.note_quotes_in_parameter();
+                self.open_quote(ch);
+            }
+            '<' | '>'
+                if frame.context.allows_process_substitution() && self.peek(1) == Some('(') =>
+            {
+                self.open_substitution(2);
+            }
+            '(' | ')' => {
+                // Inside `(( … ))` / `for (( … ))`, bash's `parse_dparen` counts unquoted parens
+                // inside `${…}` (including nested subscripts/substrings), so `${x:+(}` shifts
+                // which `)` closes the outer `((`. Flag ambiguity and keep `unclear_parens` depth
+                // synchronized so subsequent expansions still run under `UnclearParens`.
+                if let Some((_, depth)) = self.unclear_parens_for_parameter() {
+                    if ch == '(' {
+                        *depth = depth.saturating_add(1);
+                    }
+                    self.scan.has_unclear_end = true;
+                }
+                self.take(1);
+            }
+            _ => self.take(1),
+        }
+    }
+
+    pub(super) fn open_parameter(&mut self) {
+        let enclosing_context = match self.stack.last() {
+            Some(
+                ScanFrame::DoubleQuote
+                | ScanFrame::HereDocument
+                | ScanFrame::Arithmetic { .. }
+                | ScanFrame::Parameter(
+                    ParameterFrame {
+                        context: ParameterContext::DoubleQuotedOrArithmetic,
+                        ..
+                    }
+                    | ParameterFrame {
+                        subscript_depth: Some(_),
+                        ..
+                    },
+                ),
+            ) => ParameterContext::DoubleQuotedOrArithmetic,
+            Some(ScanFrame::Parameter(ParameterFrame {
+                context: ParameterContext::UnclearParens,
+                ..
+            })) => ParameterContext::UnclearParens,
+            _ if self.is_in_unclear_parens() => ParameterContext::UnclearParens,
+            _ => ParameterContext::Unquoted,
+        };
+        let stage_length = self.stage.len();
+        self.take(2);
+        let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
+        let first = rest.next();
+        if first.is_some_and(|ch| is_blank(ch) || ch == '|') {
+            // Newer shells run `${ command; }` and `${| command; }`, up to a `}` in the place of a
+            // command. For others it is an error.
+            self.scan.has_command_substitution = true;
+            self.scan.has_unclear_end = true;
+        }
+        // In double quotes, `'` is special in subscripts and patterns, as in `"${x%'}'}"` and
+        // `"${a[0]%'}'}"`, while POSIX shells treat it as plain text in other words.
+        let (operator, can_have_subscript) = match first {
+            Some('!') => match rest.next() {
+                Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                    rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                    ch.is_ascii_alphabetic() || ch == '_',
+                ),
+                Some('@' | '*' | '?') => (rest.next(), false),
+                Some('#') => (
+                    match rest.next() {
+                        // In POSIX, `${!#word}` removes a prefix from `$!`; in bash, `${!#<op>…}`
+                        // is indirect expansion of `$#`, where `:`, `-`, `=`, `?`, `+` take a word.
+                        next @ Some(':' | '-' | '=' | '?' | '+') => next,
+                        _ => Some('#'),
+                    },
+                    false,
+                ),
+                other => (other, false),
+            },
+            Some('#') => match rest.next() {
+                Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                    rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                    ch.is_ascii_alphabetic() || ch == '_',
+                ),
+                other => (other, false),
+            },
+            Some(ch) if ch.is_ascii_alphanumeric() || ch == '_' => (
+                rest.find(|next| !(next.is_ascii_alphanumeric() || *next == '_')),
+                ch.is_ascii_alphabetic() || ch == '_',
+            ),
+            Some('@' | '*' | '?' | '-' | '$') => (rest.next(), false),
+            other => (other, false),
+        };
+        let has_subscript = operator == Some('[') && can_have_subscript;
+        let is_substring = is_substring_operator(operator, rest.next());
+        let context = if is_substring {
+            ParameterContext::DoubleQuotedOrArithmetic
+        } else {
+            enclosing_context
+        };
+        let single_quotes = if context.expands_like_double_quotes()
+            && !has_subscript
+            && !is_pattern_operator(operator)
+        {
+            ParameterSingleQuotes::Plain { is_open: false }
+        } else {
+            ParameterSingleQuotes::Quoted
+        };
+        self.stack.push(ScanFrame::Parameter(ParameterFrame {
+            stage_length,
+            context,
+            single_quotes,
+            subscript_depth: has_subscript.then_some(0),
+            has_quotes: false,
+        }));
+    }
+
+    fn close_subscript(&mut self, context: ParameterContext) {
+        let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
+        let operator = rest.next();
+        let next_context = if is_substring_operator(operator, rest.next()) {
+            ParameterContext::DoubleQuotedOrArithmetic
+        } else {
+            context
+        };
+        let next_single_quotes =
+            if next_context.expands_like_double_quotes() && !is_pattern_operator(operator) {
+                ParameterSingleQuotes::Plain { is_open: false }
+            } else {
+                ParameterSingleQuotes::Quoted
+            };
+        if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
+            frame.context = next_context;
+            frame.subscript_depth = None;
+            frame.single_quotes = next_single_quotes;
+        }
+    }
+
+    fn toggle_plain_single_quote(&mut self) {
+        if let Some(ScanFrame::Parameter(ParameterFrame {
+            single_quotes: ParameterSingleQuotes::Plain { is_open },
+            ..
+        })) = self.stack.last_mut()
+        {
+            *is_open = !*is_open;
+        }
+    }
+
+    fn close_parameter(&mut self, stage_length: usize, has_quotes: bool) {
+        self.stack.pop();
+        if has_quotes && self.hiding_frames == 0 {
+            if let Some(body) = self.stage.get(stage_length..) {
+                let raw_len = body.len().saturating_add(1);
+                if self.acc.charge(raw_len) {
+                    let mut raw = String::with_capacity(raw_len);
+                    raw.push_str(body);
+                    raw.push('}');
+                    for hidden in &mut self.hidden_parameters {
+                        if hidden.offset >= stage_length {
+                            hidden.offset = stage_length;
+                        }
+                    }
+                    self.hidden_parameters.push(HiddenParameter {
+                        offset: stage_length,
+                        raw,
+                    });
+                }
+            }
+            // The words of the stage must not depend on quotes in here.
+            self.stage.truncate(stage_length);
+            self.stage.push_str("${");
+        }
+        self.take(1);
+    }
+
+    fn note_quotes_in_parameter(&mut self) {
+        if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
+            frame.has_quotes = true;
+        }
+    }
+
+    fn set_subscript_depth(&mut self, depth: Option<usize>) {
+        if let Some(ScanFrame::Parameter(frame)) = self.stack.last_mut() {
+            frame.subscript_depth = depth;
+        }
+    }
+
+    /// Return the active `unclear_parens` entry if the current chain of `Parameter` frames sits
+    /// directly inside it (with no intervening quote, arithmetic, or command substitution frame).
+    fn unclear_parens_for_parameter(&mut self) -> Option<&mut (usize, usize)> {
+        let base_frames = self
+            .stack
+            .iter()
+            .rposition(|frame| !matches!(frame, ScanFrame::Parameter(_)))
+            .map_or(0, |index| index.saturating_add(1));
+        self.unclear_parens
+            .last_mut()
+            .filter(|(frames, _)| *frames == base_frames)
+    }
+}

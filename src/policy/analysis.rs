@@ -14,7 +14,7 @@ use super::{
     },
     simple_command::analyze_simple_command,
     structure_scan::{PayloadSource, ShellScan, scan_expansions, scan_shell_structure},
-    tokenizer::{ShellToken, tokenize_command},
+    tokenizer::{ShellToken, tokenize_stage},
 };
 
 /// Default opaque handle representing the authorized workspace root.
@@ -183,12 +183,12 @@ pub(super) fn analyze_recursive(
     let mut is_group_fed = false;
     for pipeline in &scan.pipelines {
         for (position, stage) in pipeline.iter().enumerate() {
-            let tokenized = tokenize_command(stage);
+            let tokenized = tokenize_stage(stage);
             if tokenized.has_ambiguous_ansi_escape && source == PayloadSource::Commands {
                 acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
             }
             let is_piped = position + 1 < pipeline.len();
-            analyze_simple_command(stage, &tokenized, is_piped, depth, acc);
+            analyze_simple_command(&stage.text, &tokenized, is_piped, depth, acc);
 
             // Detect pipe-to-shell / pipe-to-interpreter.
             let is_fed = position > 0;
@@ -210,6 +210,9 @@ pub(super) fn analyze_recursive(
 pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAccumulator) {
     if acc.may_nest(depth) && acc.charge(text.len()) {
         let scan = scan_expansions(text, acc);
+        if scan.has_unclear_end {
+            acc.reach_limit(UNCLEAR_END);
+        }
         report_substitution(&scan, acc);
         analyze_payloads(&scan, depth, acc);
     }

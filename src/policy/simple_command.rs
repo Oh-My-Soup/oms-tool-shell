@@ -1,7 +1,14 @@
 //! Analyzes one command of a pipeline: its launchers, its program and the arguments.
 
+mod assignments;
+
+use self::assignments::{
+    has_quoted_command, inspect_array_elements, inspect_assignment_token,
+    inspect_subscript_hidden_parameter, inspect_subscript_token, inspect_value_hidden_parameter,
+    try_inspect_complex_array_assignment,
+};
 use super::{
-    analysis::{analyze_expansions, analyze_quoted_commands, analyze_recursive},
+    analysis::{analyze_expansions, analyze_recursive},
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
@@ -13,7 +20,7 @@ use super::{
     },
     risk::{AnalysisAccumulator, ShellRisk},
     structure_scan::PayloadSource,
-    tokenizer::{ShellToken, TokenizedStage, expand_unquoted_ifs, tokenize_command},
+    tokenizer::{ParenOperator, ShellToken, TokenizedStage, expand_unquoted_ifs, tokenize_command},
 };
 
 /// Whether the command connects to other hosts. `command -v curl` and `curl --version` do not, and
@@ -28,39 +35,6 @@ fn is_network_command(bin: &str, args: &[String]) -> bool {
             .iter()
             .any(|arg| !arg.starts_with('-') && arg.contains(':')),
         _ => false,
-    }
-}
-
-/// Variables that make another program load and run a file.
-const CODE_LOADING_VARIABLES: &[&str] = &[
-    "BASH_ENV",
-    "DYLD_INSERT_LIBRARIES",
-    "LD_AUDIT",
-    "LD_PRELOAD",
-];
-
-/// Whether programs run the value of the variable as a command, as `git` does with `GIT_PAGER`.
-fn holds_command(variable: &str) -> bool {
-    [
-        "ASKPASS", "COMMAND", "DIFF", "EDITOR", "PAGER", "SSH", "VISUAL",
-    ]
-    .iter()
-    .any(|ending| variable.ends_with(ending))
-}
-
-fn inspect_assignment(name: &str, value: &str, depth: usize, acc: &mut AnalysisAccumulator) {
-    if CODE_LOADING_VARIABLES.contains(&name) {
-        acc.add_risk(
-            ShellRisk::LauncherWrapper {
-                wrapper: name.to_owned(),
-            },
-            format!("detected `{name}`, which makes programs run the code of a file"),
-        );
-    } else if holds_command(name) {
-        analyze_recursive(value, PayloadSource::Input, depth + 1, acc);
-    } else if has_quoted_command(value) {
-        // The shell expands the value of `PS4`, and that of `x` in `$((x))`.
-        analyze_quoted_commands(value, depth + 1, acc);
     }
 }
 
@@ -89,19 +63,25 @@ pub(super) fn analyze_simple_command(
     }
 
     for file in &tokenized.output_files {
-        inspect_output_file(file, acc);
+        inspect_output_file(&file.text, acc);
         // `>&'$(command)'` runs the command in spite of the quotes.
-        if has_quoted_command(file) {
-            analyze_expansions(file, depth + 1, acc);
+        if has_quoted_command(&file.text) {
+            analyze_expansions(&file.text, depth + 1, acc);
+        }
+        for hidden in &file.hidden_parameters {
+            inspect_subscript_hidden_parameter(hidden, depth, acc);
         }
     }
     for input in &tokenized.here_strings {
-        analyze_recursive(input, PayloadSource::Input, depth + 1, acc);
+        analyze_recursive(&input.text, PayloadSource::Input, depth + 1, acc);
+        for hidden in &input.hidden_parameters {
+            inspect_value_hidden_parameter(None, hidden, depth, acc);
+        }
     }
     // A command can follow a `)`, as in `case x in x) command` and `name() { command`.
     let mut parts = tokenized
         .tokens
-        .split(|token| token.is_operator && token.text == ")")
+        .split(|token| token.paren == ParenOperator::Group && token.text == ")")
         .enumerate()
         .peekable();
     while let Some((index, tokens)) = parts.next() {
@@ -136,8 +116,24 @@ fn analyze_words(
         tokens.get(idx..).and_then(<[String]>::split_first),
     ) {
         if let Some((name, value)) = split_assignment(token) {
-            inspect_assignment(name, value, depth, acc);
+            inspect_assignment_token(shell_token, name, value, depth, acc);
+            if value.is_empty()
+                && shell_tokens
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|next| next.paren == ParenOperator::ArrayOpen)
+            {
+                let elements = shell_tokens
+                    .get(idx.saturating_add(2)..)
+                    .unwrap_or_default();
+                inspect_array_elements(elements, depth, acc);
+                return;
+            }
             idx += 1;
+            continue;
+        }
+        if let Some(next_idx) = try_inspect_complex_array_assignment(shell_tokens, idx, depth, acc)
+        {
+            idx = next_idx;
             continue;
         }
         if tokens.get(idx..).is_some_and(begins_with_named_group) {
@@ -160,9 +156,7 @@ fn analyze_words(
             );
         }
         // The first operand of a `[[` on the line before.
-        if has_command_in_subscript(token) {
-            analyze_expansions(token, depth + 1, acc);
-        }
+        inspect_subscript_token(shell_token, depth, acc);
         // `[` is a program of its own.
         acc.has_case |= token == "case";
         let is_case_pattern = can_be_pattern && args.is_empty();
@@ -207,8 +201,9 @@ fn analyze_words(
             }
         }
 
+        let shell_args = shell_tokens.get(idx + 1..).unwrap_or_default();
         // Commands that take the text of another command.
-        if inspect_command_text(bin, args, depth, acc) {
+        if inspect_command_text(bin, args, shell_args, depth, acc) {
             return;
         }
 
@@ -223,9 +218,11 @@ fn analyze_words(
                 },
                 "detected `env` launcher wrapper",
             );
-            let variables = tokens.get(idx + 1..next_idx).unwrap_or_default();
-            for (name, value) in variables.iter().filter_map(|word| split_assignment(word)) {
-                inspect_assignment(name, value, depth, acc);
+            let variables = shell_tokens.get(idx + 1..next_idx).unwrap_or_default();
+            for var_token in variables {
+                if let Some((name, value)) = split_assignment(&var_token.text) {
+                    inspect_assignment_token(var_token, name, value, depth, acc);
+                }
             }
             idx = next_idx;
             continue;
@@ -334,7 +331,6 @@ fn analyze_words(
             return;
         }
 
-        let shell_args = shell_tokens.get(idx + 1..).unwrap_or_default();
         match bin {
             "fd" | "fdfind" | "find" => inspect_find_actions(bin, shell_args, stage, depth, acc),
             "rm" => inspect_rm_variables(shell_args, acc),
@@ -352,6 +348,7 @@ fn analyze_words(
 fn inspect_command_text(
     bin: &str,
     args: &[String],
+    shell_args: &[ShellToken],
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) -> bool {
@@ -437,12 +434,24 @@ fn inspect_command_text(
         // They run the command in a subscript such as `a[$(command)]`, even if quotes protect it.
         "[" | "[[" | "declare" | "export" | "let" | "local" | "mapfile" | "printf" | "read"
         | "readarray" | "readonly" | "test" | "typeset" | "unset" | "wait" => {
-            for arg in args.iter().filter(|arg| has_command_in_subscript(arg)) {
-                analyze_expansions(arg, depth + 1, acc);
+            for arg in shell_args {
+                inspect_subscript_token(arg, depth, acc);
             }
             if matches!(bin, "declare" | "export" | "local" | "readonly" | "typeset") {
-                for (name, value) in args.iter().filter_map(|arg| split_assignment(arg)) {
-                    inspect_assignment(name, value, depth, acc);
+                for (arg_idx, arg) in shell_args.iter().enumerate() {
+                    if let Some((name, value)) = split_assignment(&arg.text) {
+                        inspect_assignment_token(arg, name, value, depth, acc);
+                        if value.is_empty()
+                            && shell_args
+                                .get(arg_idx.saturating_add(1))
+                                .is_some_and(|next| next.paren == ParenOperator::ArrayOpen)
+                        {
+                            let elements = shell_args
+                                .get(arg_idx.saturating_add(2)..)
+                                .unwrap_or_default();
+                            inspect_array_elements(elements, depth, acc);
+                        }
+                    }
                 }
             }
             return false;
@@ -497,18 +506,6 @@ fn can_be_option(word: &str) -> bool {
         None => word,
     };
     word.starts_with('$') && !after_name.contains('/')
-}
-
-/// Whether the text has a `[` with a substitution behind it.
-fn has_command_in_subscript(text: &str) -> bool {
-    text.split_once('[')
-        .is_some_and(|(_, subscript)| has_quoted_command(subscript))
-}
-
-/// Whether the text has a substitution that quotes protected from the shell. One that they did not
-/// protect is empty here.
-fn has_quoted_command(text: &str) -> bool {
-    text.replace("$()", "").contains("$(") || text.replace("``", "").contains('`')
 }
 
 /// Whether `find` or `fd` runs the words behind the option as a command.

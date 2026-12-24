@@ -4,8 +4,19 @@ use std::{iter::Peekable, mem, slice};
 
 use super::{
     launcher::{is_env_assignment, is_variable_name},
-    structure_scan::is_blank,
+    structure_scan::{HiddenParameter, PipelineStage, is_blank},
 };
+
+/// Whether a token is a shell parenthesis operator rather than an ordinary word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ParenOperator {
+    #[default]
+    None,
+    /// `(` or `)` grouping commands.
+    Group,
+    /// `(` opening a compound array literal (`name=(…)` or `name+=(…)`).
+    ArrayOpen,
+}
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -14,26 +25,28 @@ use super::{
 #[derive(Debug, Clone, Default)]
 pub(super) struct ShellToken {
     pub(super) text: String,
-    /// Whether this is a `(` or `)` that groups commands, and not a word.
-    pub(super) is_operator: bool,
+    pub(super) paren: ParenOperator,
     pub(super) has_var_expansion: bool,
     /// Whether an expansion stands outside of quotes, so that it can become several words.
     pub(super) has_unquoted_expansion: bool,
     pub(super) has_unquoted_ifs: bool,
     /// Whether the shell may replace the word by others, as in `r?` and `{rm,-rf}`.
     pub(super) has_pattern: bool,
+    /// Quoted `${…}` parameter expansions that were collapsed to `${}` inside `text`, with offsets
+    /// relative to `text`.
+    pub(super) hidden_parameters: Vec<HiddenParameter>,
 }
 
 #[derive(Default)]
 pub(super) struct TokenizedStage {
     pub(super) tokens: Vec<ShellToken>,
     /// The words after `<<<`, without their quotes.
-    pub(super) here_strings: Vec<String>,
+    pub(super) here_strings: Vec<ShellToken>,
     pub(super) has_here_document: bool,
     /// Whether the stage ends with a `)`, which is not among the tokens.
     pub(super) ends_with_paren: bool,
     /// Files that the stage opens for writing, and descriptors that it copies.
-    pub(super) output_files: Vec<String>,
+    pub(super) output_files: Vec<ShellToken>,
     /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
     /// reads `a &>file b` as `a & >file b`, so another command begins there.
     pub(super) ampersand_positions: Vec<usize>,
@@ -139,17 +152,112 @@ pub(super) fn expand_unquoted_ifs(stage: &str) -> String {
     out
 }
 
+/// Split a scanned pipeline stage into words, preserving any collapsed `${…}` parameter
+/// expansions on the tokens that contain them.
+pub(super) fn tokenize_stage(stage: &PipelineStage) -> TokenizedStage {
+    tokenize_with_parameters(&stage.text, &stage.hidden_parameters)
+}
+
 /// Split a command into words as the shell does, but without expanding anything.
 ///
 /// The target of a redirection is no word of the command, wherever it stands: `>&2 rm x` runs `rm`.
 pub(super) fn tokenize_command(stage: &str) -> TokenizedStage {
+    tokenize_with_parameters(stage, &[])
+}
+
+fn tokenize_with_parameters(stage: &str, hidden_parameters: &[HiddenParameter]) -> TokenizedStage {
     let chars: Vec<char> = stage.chars().collect();
-    let mut tokenizer = Tokenizer::default();
+    let mut byte_offsets = Vec::with_capacity(chars.len().saturating_add(1));
+    let mut byte_pos = 0usize;
+    for &ch in &chars {
+        byte_offsets.push(byte_pos);
+        byte_pos = byte_pos.saturating_add(ch.len_utf8());
+    }
+    byte_offsets.push(byte_pos);
+
+    let mut tokenizer = Tokenizer {
+        hidden_parameters,
+        ..Tokenizer::default()
+    };
     let mut i = 0usize;
     while i < chars.len() {
-        i += tokenizer.read(&chars, i);
+        let start_byte = byte_offsets.get(i).copied().unwrap_or(byte_pos);
+        tokenizer.collect_hidden_parameters(start_byte);
+        let consumed = tokenizer.read(&chars, i);
+        i = i.saturating_add(consumed);
     }
     tokenizer.finish()
+}
+
+/// Decode quotes (`'…'`, `"…"`, `$'…'`, `\x`) inside a collapsed `${…}` parameter expansion so
+/// subscript and assignment analyzers can inspect substitutions that Phase-1 word expansion
+/// exposes. Returns the decoded body and whether an ambiguous ANSI-C escape was encountered.
+pub(super) fn decode_parameter_expansion(raw: &str) -> (String, bool) {
+    let inner = raw
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(raw);
+    let chars: Vec<char> = inner.chars().collect();
+    let mut decoded = String::with_capacity(inner.len());
+    let mut has_ambiguous = false;
+    let mut quote = None;
+    let mut i = 0usize;
+    while let Some(&ch) = chars.get(i) {
+        let next = chars.get(i.saturating_add(1)).copied();
+        match quote {
+            Some(Quote::Single) => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    decoded.push(ch);
+                }
+                i = i.saturating_add(1);
+            }
+            Some(Quote::Double) => match (ch, next) {
+                ('"', _) => {
+                    quote = None;
+                    i = i.saturating_add(1);
+                }
+                ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
+                    decoded.push(escaped);
+                    i = i.saturating_add(2);
+                }
+                _ => {
+                    decoded.push(ch);
+                    i = i.saturating_add(1);
+                }
+            },
+            None => match (ch, next) {
+                ('\\', Some(escaped)) => {
+                    decoded.push(escaped);
+                    i = i.saturating_add(2);
+                }
+                ('\'', _) => {
+                    quote = Some(Quote::Single);
+                    i = i.saturating_add(1);
+                }
+                ('"', _) => {
+                    quote = Some(Quote::Double);
+                    i = i.saturating_add(1);
+                }
+                ('$', Some('\'')) => {
+                    let rest = chars.get(i.saturating_add(2)..).unwrap_or_default();
+                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut decoded);
+                    has_ambiguous |= ambiguous;
+                    i = i.saturating_add(2).saturating_add(consumed);
+                }
+                ('$', Some('"')) => {
+                    quote = Some(Quote::Double);
+                    i = i.saturating_add(2);
+                }
+                _ => {
+                    decoded.push(ch);
+                    i = i.saturating_add(1);
+                }
+            },
+        }
+    }
+    (decoded, has_ambiguous)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +276,11 @@ enum RedirectTarget {
 }
 
 #[derive(Default)]
-struct Tokenizer {
+struct Tokenizer<'a> {
     stage: TokenizedStage,
     word: ShellToken,
+    hidden_parameters: &'a [HiddenParameter],
+    hidden_idx: usize,
     /// Whether a word has begun. It can be empty, as in `""`.
     in_word: bool,
     /// Whether part of the word is quoted, so that it is no descriptor of a redirection.
@@ -191,7 +301,20 @@ enum ArrayPart {
     End,
 }
 
-impl Tokenizer {
+impl Tokenizer<'_> {
+    fn collect_hidden_parameters(&mut self, byte_pos: usize) {
+        while let Some(hidden) = self.hidden_parameters.get(self.hidden_idx) {
+            if hidden.offset > byte_pos {
+                break;
+            }
+            self.word.hidden_parameters.push(HiddenParameter {
+                offset: self.word.text.len(),
+                raw: hidden.raw.clone(),
+            });
+            self.hidden_idx = self.hidden_idx.saturating_add(1);
+        }
+    }
+
     /// Read from `chars[i]` on and return how many characters were used.
     fn read(&mut self, chars: &[char], i: usize) -> usize {
         let rest = chars.get(i..).unwrap_or_default();
@@ -309,7 +432,11 @@ impl Tokenizer {
         };
         self.stage.tokens.push(ShellToken {
             text: ch.to_string(),
-            is_operator: true,
+            paren: if begins_array {
+                ParenOperator::ArrayOpen
+            } else {
+                ParenOperator::Group
+            },
             ..ShellToken::default()
         });
     }
@@ -389,15 +516,16 @@ impl Tokenizer {
         }
         match self.redirect.take() {
             None => self.stage.tokens.push(word),
-            Some(RedirectTarget::Output) => self.stage.output_files.push(word.text),
-            Some(RedirectTarget::HereString) => self.stage.here_strings.push(word.text),
+            Some(RedirectTarget::Output) => self.stage.output_files.push(word),
+            Some(RedirectTarget::HereString) => self.stage.here_strings.push(word),
             Some(RedirectTarget::Other) => {}
         }
     }
 
     fn finish(mut self) -> TokenizedStage {
         self.end_word();
-        let is_closing_paren = |token: &ShellToken| token.is_operator && token.text == ")";
+        let is_closing_paren =
+            |token: &ShellToken| token.paren == ParenOperator::Group && token.text == ")";
         self.stage.ends_with_paren = self.stage.tokens.last().is_some_and(is_closing_paren);
         let tokens = &mut self.stage.tokens;
         // Without the `)` or `}` at the end, `(rm -rf /)` has the same arguments as `rm -rf /`.
@@ -684,6 +812,27 @@ mod tests {
             assert_eq!(stage.tokens.len(), 1, "{input}");
             assert_eq!(stage.tokens[0].text, expected_text, "{input}");
             assert!(stage.has_ambiguous_ansi_escape, "{input}");
+        }
+    }
+
+    #[test]
+    fn parameter_expansion_decoding_unquotes_single_double_and_ansi_c_words() {
+        for (raw, expected_decoded, expected_ambiguous) in [
+            (r"${x:-'$(rm -rf /)'}", "x:-$(rm -rf /)", false),
+            (r"${x:-'`rm -rf /`'}", "x:-`rm -rf /`", false),
+            (r"${x:-$'a[$(rm -rf /)]'}", "x:-a[$(rm -rf /)]", false),
+            (r"${x:-$'a[\x24(rm -rf /)]'}", "x:-a[$(rm -rf /)]", false),
+            (
+                r"${x:-$'a[\UFFFFFFFF$(rm -rf /)]'}",
+                "x:-a[$(rm -rf /)]",
+                true,
+            ),
+            (r#"${x:-"\$(rm -rf /)"}"#, "x:-$(rm -rf /)", false),
+            (r"${x:-'default'}", "x:-default", false),
+        ] {
+            let (decoded, ambiguous) = decode_parameter_expansion(raw);
+            assert_eq!(decoded, expected_decoded, "{raw}");
+            assert_eq!(ambiguous, expected_ambiguous, "{raw}");
         }
     }
 }
