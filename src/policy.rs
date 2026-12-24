@@ -9,18 +9,39 @@
 //! [`oms_contracts::CapabilitySpec`] requirements.
 
 mod analysis;
+mod apply_patch;
 mod control_chars;
 mod destructive;
 mod git_command;
+mod git_guard;
 mod host_system;
 mod inline_code;
+mod interceptor;
 mod launcher;
+mod patterns;
 mod risk;
 mod simple_command;
 mod structure_scan;
 mod tokenizer;
+mod worktree_rewrite;
 
 pub use self::{
     analysis::{POSIX_SHELL_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE, analyze_shell_command},
+    apply_patch::{ApplyPatchDetection, ApplyPatchPolicy, detect_apply_patch},
+    git_guard::{
+        GitGuardDecision, GitGuardMode, GitGuardPolicy, GitGuardViolation, GitGuardViolationKind,
+    },
+    interceptor::{
+        InterceptorMode, MAX_INTERCEPTOR_RULES, ToolRedirectDecision, ToolRedirectMatch,
+        ToolRedirectPolicy, ToolRedirectRule, default_tool_redirect_rules,
+    },
+    patterns::{
+        BashPatternApproval, BashPatternDecision, BashPatternPolicy, BashPatternRule,
+        MAX_PATTERN_RULES, glob_star_matches,
+    },
     risk::{ShellCommandAnalysis, ShellRisk},
+    worktree_rewrite::{
+        WorktreeRewriteMode, WorktreeRewriteOutcome, WorktreeRewritePolicy,
+        rewrite_git_worktree_add,
+    },
 };

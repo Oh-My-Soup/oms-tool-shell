@@ -1,0 +1,359 @@
+//! Shell tool-redirection interceptor advising dedicated tools (`read_file`, `grep`, `glob`,
+//! `edit`, `write`, or named background services) when enabled.
+//!
+//! Modeled on `bash-interceptor.ts`: inspects non-piped command segments (skipping stages that
+//! consume piped stdin, stripping leading `KEY=VALUE` assignments), and either advises or blocks
+//! when a dedicated tool is available.
+
+use std::collections::BTreeSet;
+
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    host_system::HostSystem, launcher::split_assignment, risk::AnalysisAccumulator,
+    structure_scan::scan_shell_structure, tokenizer::tokenize_stage,
+};
+
+/// Maximum compiled regex NFA size for interceptor patterns (explicit `DoS` bound).
+const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of interceptor rules evaluated per policy.
+pub const MAX_INTERCEPTOR_RULES: usize = 128;
+
+/// Enforcement behavior of [`ToolRedirectPolicy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterceptorMode {
+    /// Disabled (default).
+    #[default]
+    Off,
+    /// Allow execution and attach a structured advisory notice recommending the dedicated tool.
+    Advise,
+    /// Refuse execution before spawn with a message recommending the dedicated tool.
+    Block,
+}
+
+/// One pattern rule mapping a shell command idiom to a preferred dedicated tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRedirectRule {
+    /// Linear-time Rust regex matched against non-piped command segments.
+    pub pattern: String,
+    /// Preferred tool identifier (e.g. `"grep"`, `"glob"`, `"read_file"`, `"edit"`, `"write"`).
+    pub tool: String,
+    /// Alias tool identifiers that also satisfy `available_tools` (e.g. `"read"` for `"read_file"`).
+    #[serde(default)]
+    pub tool_aliases: Vec<String>,
+    /// Human-readable guidance explaining why the dedicated tool should be used.
+    pub message: String,
+    /// When `true`, skip this rule if the shell call already runs as a named background service.
+    #[serde(default)]
+    pub skip_for_named_service: bool,
+}
+
+impl ToolRedirectRule {
+    fn is_tool_available(&self, available_tools: &BTreeSet<String>) -> bool {
+        available_tools.contains(&self.tool)
+            || self
+                .tool_aliases
+                .iter()
+                .any(|alias| available_tools.contains(alias))
+    }
+
+    fn preferred_available_tool<'a>(&'a self, available_tools: &'a BTreeSet<String>) -> &'a str {
+        if available_tools.contains(&self.tool) {
+            return &self.tool;
+        }
+        self.tool_aliases
+            .iter()
+            .find(|alias| available_tools.contains(alias.as_str()))
+            .map_or(self.tool.as_str(), String::as_str)
+    }
+}
+
+/// Default interceptor rules mirroring `DEFAULT_BASH_INTERCEPTOR_RULES`.
+pub fn default_tool_redirect_rules() -> Vec<ToolRedirectRule> {
+    vec![
+        ToolRedirectRule {
+            pattern: r"^\s*(?:head|tail|less|more)\s+".to_owned(),
+            tool: "read_file".to_owned(),
+            tool_aliases: vec!["read".to_owned()],
+            message: "Use the `read_file` tool instead of head/tail/less/more for better context and bounded paging."
+                .to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*cat\s+[^<>|]".to_owned(),
+            tool: "read_file".to_owned(),
+            tool_aliases: vec!["read".to_owned()],
+            message: "Use the `read_file` tool instead of `cat` to inspect files cleanly."
+                .to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*(?:grep|rg|ripgrep|ag|ack)\s+".to_owned(),
+            tool: "grep".to_owned(),
+            tool_aliases: vec!["grep_files".to_owned()],
+            message: "Use the `grep` tool instead of grep/rg. It respects ignore rules and returns structured matches."
+                .to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*(?:find|fd|locate)\s+.*(?:-name|-iname|-type|--type|-glob)".to_owned(),
+            tool: "glob".to_owned(),
+            tool_aliases: vec!["glob_files".to_owned()],
+            message: "Use the `glob` tool instead of find/fd for workspace file discovery."
+                .to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*sed\s+(?:-[A-Za-z]*i|--in-place)".to_owned(),
+            tool: "edit".to_owned(),
+            tool_aliases: vec!["edit_file".to_owned()],
+            message: "Use the `edit` tool instead of `sed -i` for safe, reviewable edits."
+                .to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*awk\s+.*-i\s+inplace".to_owned(),
+            tool: "edit".to_owned(),
+            tool_aliases: vec!["edit_file".to_owned()],
+            message: "Use the `edit` tool instead of `awk -i inplace`.".to_owned(),
+            skip_for_named_service: false,
+        },
+        ToolRedirectRule {
+            pattern: r"^\s*(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:dev|start)(?:\s|$)|(?:vite|next\s+dev|nuxt\s+dev|nodemon|lldb|gdb|tail\s+-f)(?:\s|$))".to_owned(),
+            tool: "shell".to_owned(),
+            tool_aliases: vec!["bash".to_owned()],
+            message: "Pass `name` to run dev servers, watchers, and `tail -f` as managed background services."
+                .to_owned(),
+            skip_for_named_service: true,
+        },
+    ]
+}
+
+/// Configurable tool-redirection policy for shell commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRedirectPolicy {
+    #[serde(default)]
+    pub mode: InterceptorMode,
+    /// Set of dedicated tools mounted in the session (e.g. `grep`, `glob`, `read_file`).
+    #[serde(default)]
+    pub available_tools: BTreeSet<String>,
+    /// Ordered redirection rules.
+    #[serde(default = "default_tool_redirect_rules")]
+    pub rules: Vec<ToolRedirectRule>,
+    /// First-word commands exempt from redirection (e.g. session custom commands).
+    #[serde(default)]
+    pub bypass_commands: BTreeSet<String>,
+}
+
+impl Default for ToolRedirectPolicy {
+    fn default() -> Self {
+        Self {
+            mode: InterceptorMode::Off,
+            available_tools: BTreeSet::new(),
+            rules: default_tool_redirect_rules(),
+            bypass_commands: BTreeSet::new(),
+        }
+    }
+}
+
+impl ToolRedirectPolicy {
+    /// Create a disabled policy.
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    /// Create an advisory policy for the given `available_tools`.
+    pub fn advising(available_tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            mode: InterceptorMode::Advise,
+            available_tools: available_tools.into_iter().map(Into::into).collect(),
+            rules: default_tool_redirect_rules(),
+            bypass_commands: BTreeSet::new(),
+        }
+    }
+
+    /// Create a blocking policy for the given `available_tools`.
+    pub fn blocking(available_tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            mode: InterceptorMode::Block,
+            available_tools: available_tools.into_iter().map(Into::into).collect(),
+            rules: default_tool_redirect_rules(),
+            bypass_commands: BTreeSet::new(),
+        }
+    }
+
+    /// Override the ruleset (clamped to [`MAX_INTERCEPTOR_RULES`]).
+    pub fn with_rules(mut self, rules: impl IntoIterator<Item = ToolRedirectRule>) -> Self {
+        self.rules = rules.into_iter().take(MAX_INTERCEPTOR_RULES).collect();
+        self
+    }
+
+    /// Add command names that bypass interception.
+    pub fn with_bypass_commands(
+        mut self,
+        commands: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.bypass_commands
+            .extend(commands.into_iter().map(Into::into));
+        self
+    }
+
+    /// Inspect `command` and decide whether to pass, advise, or block.
+    pub fn evaluate(&self, command: &str, is_named_service: bool) -> ToolRedirectDecision {
+        if self.mode == InterceptorMode::Off || self.available_tools.is_empty() {
+            return ToolRedirectDecision::Pass;
+        }
+        let candidates = non_piped_candidates(command, &self.bypass_commands);
+        if candidates.is_empty() {
+            return ToolRedirectDecision::Pass;
+        }
+
+        let rules = self
+            .rules
+            .get(..self.rules.len().min(MAX_INTERCEPTOR_RULES))
+            .unwrap_or(&[]);
+        for rule in rules {
+            if is_named_service && rule.skip_for_named_service {
+                continue;
+            }
+            if !rule.is_tool_available(&self.available_tools) {
+                continue;
+            }
+            let Ok(regex) = RegexBuilder::new(&rule.pattern)
+                .size_limit(MAX_REGEX_SIZE_BYTES)
+                .build()
+            else {
+                continue;
+            };
+            for candidate in &candidates {
+                if !regex.is_match(candidate) {
+                    continue;
+                }
+                // `cat` with output redirection or heredoc writes rather than reads.
+                if rule.tool == "read_file" && is_cat_write_form(candidate) {
+                    continue;
+                }
+                let matched = ToolRedirectMatch {
+                    suggested_tool: rule
+                        .preferred_available_tool(&self.available_tools)
+                        .to_owned(),
+                    message: rule.message.clone(),
+                    matched_segment: candidate.clone(),
+                };
+                return match self.mode {
+                    InterceptorMode::Off => ToolRedirectDecision::Pass,
+                    InterceptorMode::Advise => ToolRedirectDecision::Advise(matched),
+                    InterceptorMode::Block => ToolRedirectDecision::Block(matched),
+                };
+            }
+        }
+        ToolRedirectDecision::Pass
+    }
+}
+
+/// Matched redirection rule details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolRedirectMatch {
+    pub suggested_tool: String,
+    pub message: String,
+    pub matched_segment: String,
+}
+
+/// Decision returned by [`ToolRedirectPolicy::evaluate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ToolRedirectDecision {
+    Pass,
+    Advise(ToolRedirectMatch),
+    Block(ToolRedirectMatch),
+}
+
+fn non_piped_candidates(command: &str, bypass_commands: &BTreeSet<String>) -> Vec<String> {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let scan = scan_shell_structure(command, &mut acc);
+    let mut candidates = Vec::new();
+
+    for pipeline in &scan.pipelines {
+        // Only stage 0 does not receive piped stdin; stages 1.. consume stdin from a pipe
+        // and cannot be replaced by standalone file tools.
+        let Some(first_stage) = pipeline.first() else {
+            continue;
+        };
+        let trimmed = first_stage.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokenized = tokenize_stage(first_stage);
+        let words: Vec<&str> = tokenized
+            .tokens
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect();
+        let first_cmd_idx = words
+            .iter()
+            .position(|word| split_assignment(word).is_none())
+            .unwrap_or(words.len());
+        if let Some(&first_cmd) = words.get(first_cmd_idx) {
+            if bypass_commands.contains(first_cmd) {
+                continue;
+            }
+        }
+        candidates.push(trimmed.to_owned());
+        if first_cmd_idx > 0 {
+            let stripped = words.get(first_cmd_idx..).unwrap_or_default().join(" ");
+            if !stripped.is_empty() && stripped != trimmed {
+                candidates.push(stripped);
+            }
+        }
+    }
+    candidates
+}
+
+fn is_cat_write_form(candidate: &str) -> bool {
+    let trimmed = candidate.trim_start();
+    if !trimmed.starts_with("cat ") && !trimmed.starts_with("cat\t") {
+        return false;
+    }
+    trimmed.contains("<<") || trimmed.contains('>')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interceptor_advises_and_blocks_dedicated_tool_equivalents_but_skips_piped_stdin() {
+        let policy = ToolRedirectPolicy::blocking(["grep", "glob", "read_file", "edit"]);
+
+        assert!(matches!(
+            policy.evaluate("rg TODO src/", false),
+            ToolRedirectDecision::Block(found) if found.suggested_tool == "grep"
+        ));
+        assert!(matches!(
+            policy.evaluate("find . -name '*.rs'", false),
+            ToolRedirectDecision::Block(found) if found.suggested_tool == "glob"
+        ));
+        assert!(matches!(
+            policy.evaluate("cat Cargo.toml", false),
+            ToolRedirectDecision::Block(found) if found.suggested_tool == "read_file"
+        ));
+        assert!(matches!(
+            policy.evaluate("FOO=1 grep -n pattern src/lib.rs", false),
+            ToolRedirectDecision::Block(found) if found.suggested_tool == "grep"
+        ));
+
+        // `grep` reading piped stdin must pass!
+        assert_eq!(
+            policy.evaluate("cargo test | grep FAILED", false),
+            ToolRedirectDecision::Pass
+        );
+        // `cat` writing via redirect or heredoc is not a read_file match.
+        assert_eq!(
+            policy.evaluate("cat <<'EOF' > out.txt\nhi\nEOF", false),
+            ToolRedirectDecision::Pass
+        );
+    }
+}

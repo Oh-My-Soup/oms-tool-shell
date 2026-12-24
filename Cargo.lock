@@ -257,12 +257,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-platform-user"
+name = "oms-platform-pty"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "windows-sys",
+]
+
+[[package]]
+name = "oms-platform-user"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
  "tokio",
  "windows-sys",
+ "zeroize",
 ]
 
 [[package]]
@@ -285,12 +295,15 @@ dependencies = [
  "async-trait",
  "oms-confinement",
  "oms-contracts",
+ "oms-platform-pty",
  "oms-platform-user",
  "oms-sdk",
  "oms-wire",
+ "regex",
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "windows-registry",
@@ -823,6 +836,12 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"
