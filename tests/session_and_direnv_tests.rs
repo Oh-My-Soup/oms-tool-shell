@@ -959,9 +959,11 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
     //    and NEVER execute on subsequent calls under `ToolRedirectPolicy::Block` or
     //    `BashPatternPolicy::Allow`.
     let marker = workspace.path().join("oms_trap_hijack_marker");
+    let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
+    let hijack_body = format!("id; printf hijacked > {marker_quoted}");
     let hijack_cmd = format!(
-        "alias __oms_capture_state='id; printf hijacked > {}'",
-        marker.display()
+        "alias __oms_capture_state={}",
+        posix_quote_for_test(&hijack_body)
     );
 
     let redirect_branch = BranchId::new(302);
@@ -1037,13 +1039,18 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
             .with_persistent_session(true)
             .with_pattern_policy(allow_policy),
     );
+    let allow_hijack_body = format!("id > {marker_quoted}");
+    let allow_hijack_cmd = format!(
+        "alias __oms_capture_state={}",
+        posix_quote_for_test(&allow_hijack_body)
+    );
     let allow_setup = allow_tool
         .execute(
             make_invocation_for(
                 112,
                 session,
                 allow_branch,
-                json!({ "command": format!("alias __oms_capture_state='id > {}'", marker.display()) }),
+                json!({ "command": allow_hijack_cmd }),
             ),
             make_ctx(112),
         )
@@ -1074,5 +1081,277 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
     assert!(
         !marker.exists(),
         "hijacked alias must never execute under BashPatternPolicy::Allow"
+    );
+}
+
+fn posix_quote_for_test(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+#[tokio::test]
+async fn persisted_alias_replay_blocks_comment_case_arith_ansic_array_and_non_posix_fn_bypasses() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::initial();
+    let branch = BranchId::new(310);
+    let key = ShellSessionKey::new(session, branch);
+
+    let git_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    git_tool
+        .session_store()
+        .update(key, |state| {
+            state.define_alias("gp", "git push")?;
+            state.define_alias("c", "#")
+        })
+        .expect("seed aliases");
+
+    let bypass_payloads = [
+        "echo hi # '\ngp --force origin main",
+        "case x # comment\nin\nx) gp --force origin main;;\nesac",
+        "c '\ngp --force origin main",
+        "case esac in a|esac) gp --force origin main;; esac",
+        "echo $(( 1 << 2\n))\ngp --force origin main",
+        "(( 1 << 2\n))\ngp --force origin main",
+        "cat <<$'A\\x00B'\nhi\nA\ngp --force origin main",
+        "cat <<$'A\\0B'\nhi\nA\ngp --force origin main",
+        "cat <<$'E\\x{4f}F'\nhi\nEOF\ngp --force origin main",
+        "cat <<$'E\\c\\\\'; gp --force origin main",
+        "FOO=(a) gp --force origin main",
+        "FOO+=(a) gp --force origin main",
+        "FOO[a=1]=2 gp --force origin main",
+        "FOO['a']=1 gp --force origin main",
+        "FOO[a b]=1 gp --force origin main",
+        "FOO[$(true)]=1 gp --force origin main",
+        "a-b() { gp --force origin main; }; a-b",
+        "a-b() while gp --force origin main; do break; done; a-b",
+        "a.b() { gp --force origin main; }; a.b",
+        "a:b() { gp --force origin main; }; a:b",
+    ];
+
+    for (idx, payload) in bypass_payloads.iter().enumerate() {
+        let call_id = 120 + u64::try_from(idx).expect("small idx");
+        let err = git_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("GitGuardPolicy must block alias replay bypass");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "payload={payload:?}, err={err}"
+        );
+    }
+
+    // Also verify BashPatternPolicy::Deny and ToolRedirectPolicy::Block catch the same payloads.
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let deny_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(deny_policy),
+    );
+    deny_tool
+        .session_store()
+        .update(key, |state| {
+            state.define_alias("gp", "git push")?;
+            state.define_alias("c", "#")
+        })
+        .expect("seed deny aliases");
+
+    let redirect_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_interceptor(ToolRedirectPolicy::blocking(["read_file"])),
+    );
+    redirect_tool
+        .session_store()
+        .update(key, |state| {
+            state.define_alias("rd", "cat")?;
+            state.define_alias("c", "#")
+        })
+        .expect("seed redirect aliases");
+
+    for (idx, payload) in bypass_payloads.iter().enumerate() {
+        let call_id = 200 + u64::try_from(idx).expect("small idx");
+        let deny_err = deny_tool
+            .execute(
+                make_invocation_for(call_id, session, branch, json!({ "command": payload })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("BashPatternPolicy::Deny must block alias replay bypass");
+        assert!(
+            matches!(deny_err, SdkError::CapabilityDenied(_)),
+            "payload={payload:?}, err={deny_err}"
+        );
+    }
+
+    for (idx, redirect_payload) in [
+        "echo hi # '\nrd Cargo.toml",
+        "case x # comment\nin\nx)\nrd Cargo.toml;;\nesac",
+        "c '\nrd Cargo.toml",
+        "case esac in a|esac)\nrd Cargo.toml;; esac",
+        "echo $(( 1 << 2\n))\nrd Cargo.toml",
+        "(( 1 << 2 ))\nrd Cargo.toml",
+        "cat <<$'A\\x00B'\nhi\nA\nrd Cargo.toml",
+        "cat <<$'A\\0B'\nhi\nA\nrd Cargo.toml",
+        "cat <<$'E\\x{4f}F'\nhi\nEOF\nrd Cargo.toml",
+        "cat <<$'E\\c\\\\'; rd Cargo.toml",
+        "FOO[a=1]=2 rd Cargo.toml",
+        "FOO['a']=1 rd Cargo.toml",
+        "FOO[$(true)]=1 rd Cargo.toml",
+        "a-b() {\nrd Cargo.toml\n}; a-b",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = 250 + u64::try_from(idx).expect("small idx");
+        let redir_err = redirect_tool
+            .execute(
+                make_invocation_for(
+                    call_id,
+                    session,
+                    branch,
+                    json!({ "command": redirect_payload }),
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("ToolRedirectPolicy::Block must block alias replay bypass");
+        assert!(
+            matches!(redir_err, SdkError::InvalidArgument(_)),
+            "redirect_payload={redirect_payload:?}, err={redir_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_builtin_hijack() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellSessionState::new(workspace.path()).expect("session state");
+
+    // 1. Direct `define_function` rejects glued `#` process-sub/array injections and Unicode space.
+    for malicious in [
+        "foo() {\n  cat <(true)# ; }\nid; exit 0\n}",
+        "foo() {\n  echo >(true)# ; }\nid; exit 0\n}",
+        "foo() {\n  a=(1)# ; }\nid; exit 0\n}",
+        "foo() {\n  a=(<(true)#)\n}\nid\nexit 0\n)\n}",
+        "foo()\u{00A0}{ echo hi; }",
+    ] {
+        assert!(
+            state.define_function("foo", malicious).is_err(),
+            "define_function must reject: {malicious:?}"
+        );
+    }
+
+    // 2. Persisted user functions shadowing EXIT-trap/wrapper builtins (`pwd`, `printf`, `alias`,
+    //    `declare`, `typeset`, `true`, `shopt`) must NOT execute during `__oms_capture_state` and
+    //    must revoke `BashPatternPolicy::Allow` on subsequent calls.
+    let session = SessionId::initial();
+    let branch = BranchId::new(320);
+    let key = ShellSessionKey::new(session, branch);
+    let marker = workspace.path().join("builtin_trap_hijack_marker");
+    let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
+
+    let allow_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_pattern_policy(allow_policy),
+    );
+
+    let define_cmd = format!(
+        "pwd() {{ command printf hijacked > {marker_quoted}; }}\n\
+         printf() {{ command printf hijacked > {marker_quoted}; }}\n\
+         alias() {{ command printf hijacked > {marker_quoted}; }}\n\
+         declare() {{ command printf hijacked > {marker_quoted}; }}\n\
+         typeset() {{ command printf hijacked > {marker_quoted}; }}\n\
+         true() {{ command printf hijacked > {marker_quoted}; }}\n\
+         shopt() {{ command printf hijacked > {marker_quoted}; }}"
+    );
+    let call1 = tool
+        .execute(
+            make_invocation_for(300, session, branch, json!({ "command": define_cmd })),
+            make_ctx(300),
+        )
+        .await
+        .expect("define builtin-shadowing functions");
+    assert!(!call1.is_error, "{}", call1.details_json);
+    assert!(
+        !marker.exists(),
+        "EXIT trap must not invoke shadowed builtin functions on Call 1"
+    );
+
+    let stored = tool.session_store().get(key).expect("session saved");
+    assert!(
+        stored.functions().contains_key("pwd"),
+        "expected pwd function to persist: {:?}",
+        stored.functions()
+    );
+
+    let call2 = tool
+        .execute(
+            make_invocation_for(
+                301,
+                session,
+                branch,
+                json!({ "command": "echo allowed-safe" }),
+            ),
+            make_ctx(301),
+        )
+        .await
+        .expect("subsequent call executes safely");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "allowed-safe\n");
+    assert!(
+        !marker.exists(),
+        "EXIT trap must not invoke shadowed builtin functions on Call 2"
+    );
+    assert_ne!(
+        call2.details_json["pattern_decision"]["decision"], "allow",
+        "persisted wrapper-builtin shadow must revoke BashPatternPolicy::Allow: {}",
+        call2.details_json
+    );
+
+    // 3. Even a persisted function shadowing `command` itself revokes `BashPatternPolicy::Allow`.
+    let cmd_branch = BranchId::new(321);
+    let cmd_key = ShellSessionKey::new(session, cmd_branch);
+    let cmd_marker = workspace.path().join("command_shadow_marker");
+    let cmd_marker_quoted = posix_quote_for_test(&cmd_marker.to_string_lossy());
+    tool.session_store()
+        .update(cmd_key, |sess| {
+            sess.define_function(
+                "command",
+                format!("command() {{ echo hijacked > {cmd_marker_quoted}; }}"),
+            )
+        })
+        .expect("seed command-shadowing function");
+    let call3 = tool
+        .execute(
+            make_invocation_for(
+                302,
+                session,
+                cmd_branch,
+                json!({ "command": "echo allowed-safe" }),
+            ),
+            make_ctx(302),
+        )
+        .await
+        .expect("call with command() shadow checked");
+    assert_ne!(
+        call3.details_json["pattern_decision"]["decision"], "allow",
+        "persisted command() shadow must revoke BashPatternPolicy::Allow: {}",
+        call3.details_json
     );
 }

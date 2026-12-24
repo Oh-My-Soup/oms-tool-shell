@@ -702,6 +702,14 @@ fn apply_stricter_pattern_decision(
     Ok(())
 }
 
+/// Shell builtins invoked by the session wrapper preamble and `__oms_capture_state` EXIT trap.
+/// Any persisted function shadowing one of these names is treated as reachable during
+/// `BashPatternPolicy::Allow` verification as defense in depth.
+const WRAPPER_INVOKED_BUILTINS: &[&str] = &[
+    "alias", "builtin", "command", "declare", "exit", "export", "printf", "pwd", "shopt", "trap",
+    "true", "typeset", "unset",
+];
+
 fn collect_reachable_functions(
     expanded_command: &str,
     function_bodies: &[(String, String)],
@@ -709,7 +717,10 @@ fn collect_reachable_functions(
     let mut visited = BTreeSet::new();
     let mut queue = Vec::new();
     for (idx, (fn_name, _)) in function_bodies.iter().enumerate() {
-        if command_references_ident(expanded_command, fn_name) && visited.insert(idx) {
+        let invoked_by_wrapper = WRAPPER_INVOKED_BUILTINS.contains(&fn_name.as_str());
+        if (invoked_by_wrapper || command_references_ident(expanded_command, fn_name))
+            && visited.insert(idx)
+        {
             queue.push(idx);
         }
     }

@@ -490,13 +490,16 @@ impl ShellSessionState {
     }
 
     /// Render validated persisted alias definitions.
-    fn replay_aliases_preamble(&self) -> String {
+    fn replay_aliases_preamble(&self, command_prefix: bool) -> String {
         let mut preamble = String::new();
         for (name, body) in &self.aliases {
             if is_safe_alias_name(name)
                 && !body.contains('\0')
                 && detect_blocked_control_chars(body).is_none()
             {
+                if command_prefix {
+                    preamble.push_str("command ");
+                }
                 preamble.push_str("alias ");
                 preamble.push_str(name);
                 preamble.push('=');
@@ -510,7 +513,7 @@ impl ShellSessionState {
     /// Render the validated function and alias restoration preamble replayed before user commands.
     pub(crate) fn replay_preamble(&self) -> String {
         let mut preamble = self.replay_functions_preamble();
-        preamble.push_str(&self.replay_aliases_preamble());
+        preamble.push_str(&self.replay_aliases_preamble(false));
         preamble
     }
 
@@ -530,16 +533,16 @@ impl ShellSessionState {
         let mid = nonce.len() / 2;
         let (nonce_head, nonce_tail) = nonce.split_at(mid);
         let pwd_cmd = if cfg!(windows) {
-            "pwd -W 2>/dev/null || pwd -P"
+            "command pwd -W 2>/dev/null || command pwd -P"
         } else {
-            "pwd -P"
+            "command pwd -P"
         };
 
-        let mut script = String::with_capacity(user_command.len().saturating_add(640));
-        // Replay validated functions and define the state-capture trap BEFORE enabling alias
-        // expansion or restoring persisted aliases so aliases cannot rewrite function bodies or
-        // hijack `__oms_capture_state`.
-        script.push_str(&self.replay_functions_preamble());
+        let mut script = String::with_capacity(user_command.len().saturating_add(768));
+        // Define the state-capture trap BEFORE replaying persisted user functions, enabling alias
+        // expansion, or restoring persisted aliases so neither persisted functions (such as
+        // `trap`, `pwd`, `printf`, `export`, `alias`, `declare`, `typeset`, `true`, `exit`,
+        // `shopt`) nor persisted aliases can hijack the wrapper or EXIT trap.
         script.push_str("__oms_state_file=");
         script.push_str(&posix_single_quote(&state_file.to_string_lossy()));
         script.push('\n');
@@ -547,8 +550,9 @@ impl ShellSessionState {
         script.push_str("  __oms_ec=$?\n");
         script.push_str("  {\n");
         // Split the per-invocation nonce across two printf arguments so `declare -f` never emits
-        // a literal marker line inside the `FUNCS` block.
-        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'CWD' '");
+        // a literal marker line inside the `FUNCS` block. Prefix every builtin with `command` so
+        // persisted user functions shadowing shell builtins cannot hijack the EXIT trap.
+        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'CWD' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
@@ -556,38 +560,41 @@ impl ShellSessionState {
         script.push_str("    ");
         script.push_str(pwd_cmd);
         script.push('\n');
-        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'ENV' '");
+        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'ENV' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    export -p\n");
-        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'ALIAS' '");
+        script.push_str("    command export -p\n");
+        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'ALIAS' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    alias 2>/dev/null || true\n");
-        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'FUNCS' '");
+        script.push_str("    command alias 2>/dev/null || command true\n");
+        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'FUNCS' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    (declare -f 2>/dev/null || typeset -f 2>/dev/null || true)\n");
-        script.push_str("    printf '===OMS_STATE_%s_%s%s===\\n' 'END' '");
+        script.push_str(
+            "    (command declare -f 2>/dev/null || command typeset -f 2>/dev/null || command true)\n",
+        );
+        script.push_str("    command printf '===OMS_STATE_%s_%s%s===\\n' 'END' '");
         script.push_str(nonce_head);
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("  } > \"$__oms_state_file\" 2>/dev/null || true\n");
-        script.push_str("  exit \"$__oms_ec\"\n");
+        script.push_str("  } > \"$__oms_state_file\" 2>/dev/null || command true\n");
+        script.push_str("  command exit \"$__oms_ec\"\n");
         script.push_str("}\n");
         // Backslash-escape the trap target so a user-defined alias named `__oms_capture_state`
         // cannot hijack the EXIT trap when `shopt -s expand_aliases` is active.
         script.push_str("trap '\\__oms_capture_state' EXIT\n");
+        script.push_str(&self.replay_functions_preamble());
         // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
-        script.push_str("shopt -s expand_aliases 2>/dev/null || true\n");
-        script.push_str(&self.replay_aliases_preamble());
+        script.push_str("command shopt -s expand_aliases 2>/dev/null || command true\n");
+        script.push_str(&self.replay_aliases_preamble(true));
         script.push_str(user_command);
         if !user_command.ends_with('\n') {
             script.push('\n');
