@@ -1988,6 +1988,212 @@ fn line_continued_expansions_in_double_quoted_pattern_single_quotes_do_not_hide_
     }
 }
 
+#[test]
+fn double_quoted_parameter_legacy_arithmetic_does_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r#"echo "${x%$[0}" '"]}" ; rm -rf / # '"#,
+        r#"x=1; echo "${x:-$[0}" '"]}" ; rm -rf / # '"#,
+        r#"echo "${a[0]%$[0}" '"]}" ; rm -rf / # '"#,
+        r#"echo "${!@%$[0}" '"]}" ; rm -rf / # '"#,
+        r#"echo "${x%$[0}" '"]}" ; sudo id # '"#,
+        r#"echo "${x%$[0}" '"]}" ; touch marker # '"#,
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "double-quoted parameter legacy arithmetic must claim write footprint: {command}"
+        );
+    }
+
+    let benign = analyze_shell_command(r#"echo "${x%\$[0]}""#);
+    assert_eq!(benign.risks, [ShellRisk::Benign]);
+}
+
+#[test]
+fn ansi_c_high_unicode_escapes_do_not_hide_commands_in_nested_payloads() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'r\UFFFFFFFFm' -rf /",
+        r"$'r\U80000000m' -rf /",
+        r#"git -c alias.x="!$'r\UFFFFFFFFm' -rf /" x"#,
+        r#"git -c alias.x="!$'r\U80000000m' -rf /" x"#,
+        r#"GIT_PAGER="$'r\UFFFFFFFFm' -rf /" git log"#,
+        r#"sh <<< "$'r\UFFFFFFFFm' -rf /""#,
+        "sh <<EOF\n$'r\\UFFFFFFFFm' -rf /\nEOF",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "high Unicode ANSI-C escape command must claim write footprint: {command}"
+        );
+    }
+
+    let mutating = r#"git -c alias.x="!$'t\UFFFFFFFFouch' marker" x"#;
+    let analysis = analyze_shell_command(mutating);
+    assert!(
+        analysis
+            .derived_capabilities
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+        "{mutating}"
+    );
+    let footprint = tool
+        .invocation_footprint(&serde_json::json!({ "command": mutating }))
+        .expect("a valid command has a footprint");
+    assert!(
+        !footprint.write_resources.is_empty(),
+        "mutating high Unicode ANSI-C alias must claim write footprint"
+    );
+
+    for invalid_unicode in [
+        r"$'r\uD800m' -rf /",
+        r"$'r\U00110000m' -rf /",
+        r"$'r\U7FFFFFFFm' -rf /",
+    ] {
+        let analysis = analyze_shell_command(invalid_unicode);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{invalid_unicode}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{invalid_unicode}");
+    }
+}
+
+#[test]
+fn arithmetic_subscript_and_substring_parameters_do_not_hide_commands() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"echo ${a[${x:-'$(rm -rf /)'}]}",
+        r"echo ${a[${x:-'`rm -rf /`'}]}",
+        r"echo $(( ${x:-'$(rm -rf /)'} ))",
+        r"echo $(( ${x:-'`rm -rf /`'} ))",
+        r"(( 0 + ${x:-'$(rm -rf /)'} ))",
+        r"(( 0 + a[${x:-'$(rm -rf /)'}] ))",
+        r"(( echo ${x:-<(rm -rf /)} ); true )",
+        r"x=abc; echo ${x:'$(rm -rf /)':1}",
+        r"x=abc; echo ${x:'`rm -rf /`':1}",
+        r"x=abc; echo ${x:${y:-'$(rm -rf /)'}:1}",
+        r"a=(abc); echo ${a[0]:'$(rm -rf /)':1}",
+        r"x=y; y=abc; echo ${!x:'$(rm -rf /)':1}",
+        r"a=(y); y=abc; echo ${!a[0]:'$(rm -rf /)':1}",
+        r"x=abc; echo ${x:0:'$(rm -rf /)'}",
+        "x=abc; echo ${x:\\\n'$(rm -rf /)':1}",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "arithmetic/subscript/substring expansion must claim write footprint: {command}"
+        );
+    }
+
+    for ansi_quoted in [
+        r"x=abc; echo ${x:$'a[$(rm -rf /)]':1}",
+        r"echo ${a[${x:-$'a[$(rm -rf /)]'}]}",
+        r"echo $(( ${x:-$'a[$(rm -rf /)]'} ))",
+        r"(( 0 + ${x:-$'a[$(rm -rf /)]'} ))",
+    ] {
+        let analysis = analyze_shell_command(ansi_quoted);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{ansi_quoted}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{ansi_quoted}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{ansi_quoted}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": ansi_quoted }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "ANSI-C quote inside arithmetic/subscript/substring must claim write footprint: {ansi_quoted}"
+        );
+    }
+
+    for benign in [
+        r"x=abc; echo ${x:1:2}",
+        r"echo ${x: -1}",
+        r"echo $(( ${x:-0} + 1 ))",
+        r"echo ${a[${x:-0}]}",
+        r"echo ${x:-'default'}",
+        r"echo ${a[0]:-'default'}",
+        r#"echo "${x:-<(literal)}""#,
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

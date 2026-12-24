@@ -417,6 +417,9 @@ enum AnsiEscape {
     /// An unrecognized or incomplete escape (such as `\z` or `\x` without digits) stands for
     /// itself in bash, keeping its backslash.
     Literal(char),
+    /// An escape that encodes no bytes in bash (such as `\U80000000`..`\UFFFFFFFF`) and lets
+    /// decoding continue with the remaining characters.
+    Empty,
     /// A decoded NUL byte (`\0`, `\x00`, `\u0000`, `\400`, `\c@`, …), which truncates the `$'…'`
     /// string in bash and C `argv` strings in other shells.
     Nul,
@@ -458,6 +461,7 @@ fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool) {
                 text.push('\\');
                 text.push(escaped);
             }
+            Some(AnsiEscape::Empty) => {}
             Some(AnsiEscape::Nul) => break,
             None => text.push('\\'),
         }
@@ -588,6 +592,11 @@ fn read_ansi_escape(
             }
             if let Some(decoded) = char::from_u32(value) {
                 decoded
+            } else if value >= 0x8000_0000 {
+                // GNU bash's `u32toutf8` emits zero bytes for values >= 0x8000_0000 and continues
+                // decoding the rest of `$'…'` (so `$'r\UFFFFFFFFm'` decodes to `"rm"`).
+                *has_ambiguous = true;
+                return Some(AnsiEscape::Empty);
             } else {
                 *has_ambiguous = true;
                 '\u{FFFD}'
@@ -652,6 +661,24 @@ mod tests {
             (r"$'\x{72g}a'", "rg}a"),
             (r"$'\x{72\x{6d}'", "rm"),
             (r"$'r\x{00}junk'm", "rm"),
+        ] {
+            let stage = tokenize_command(input);
+            assert_eq!(stage.tokens.len(), 1, "{input}");
+            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
+            assert!(stage.has_ambiguous_ansi_escape, "{input}");
+        }
+    }
+
+    #[test]
+    fn ansi_c_high_unicode_escapes_match_bash_empty_decoding() {
+        for (input, expected_text) in [
+            (r"$'r\UFFFFFFFFm'", "rm"),
+            (r"$'r\U80000000m'", "rm"),
+            (r"$'t\UFFFFFFFFouch'", "touch"),
+            (r"$'r\uD800m'", "r\u{FFFD}m"),
+            (r"$'r\uDFFFm'", "r\u{FFFD}m"),
+            (r"$'r\U00110000m'", "r\u{FFFD}m"),
+            (r"$'r\U7FFFFFFFm'", "r\u{FFFD}m"),
         ] {
             let stage = tokenize_command(input);
             assert_eq!(stage.tokens.len(), 1, "{input}");

@@ -71,7 +71,7 @@ enum ScanFrame {
     Parameter {
         /// Length of the stage before the opener.
         stage_length: usize,
-        in_double_quotes: bool,
+        context: ParameterContext,
         /// How `'` is parsed inside this expansion.
         single_quotes: ParameterSingleQuotes,
         /// How many brackets are open in `${name[…]}`. `None` behind or without such a subscript. In
@@ -79,6 +79,32 @@ enum ScanFrame {
         subscript_depth: Option<usize>,
         has_quotes: bool,
     },
+}
+
+/// Quote and arithmetic context enclosing a `${…}` expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParameterContext {
+    /// Outside double quotes and arithmetic (an ordinary command word).
+    Unquoted,
+    /// Inside double quotes, a here-document, `$((…))`, an array subscript, or a substring
+    /// expansion (`${name:offset:length}`).
+    DoubleQuotedOrArithmetic,
+    /// Inside `((…))` that can be parsed as either arithmetic or nested subshells: single quotes
+    /// and `$'…'` follow arithmetic rules, while `<(…)` / `>(…)` can still start process
+    /// substitutions if parsed as subshells.
+    UnclearParens,
+}
+
+impl ParameterContext {
+    /// Whether `'` and `$'…'` follow double-quote/arithmetic rules here.
+    const fn expands_like_double_quotes(self) -> bool {
+        !matches!(self, Self::Unquoted)
+    }
+
+    /// Whether `<(…)` and `>(…)` can start a process substitution here.
+    const fn allows_process_substitution(self) -> bool {
+        !matches!(self, Self::DoubleQuotedOrArithmetic)
+    }
 }
 
 /// How `'` behaves inside `${…}`.
@@ -95,6 +121,12 @@ enum ParameterSingleQuotes {
 /// quotes.
 const fn is_pattern_operator(operator: Option<char>) -> bool {
     matches!(operator, Some('#' | '%' | '/' | '^' | ','))
+}
+
+/// Whether `operator` followed by `next` introduces a substring expansion (`${name:offset:length}`),
+/// whose offset and length are arithmetic expressions rather than `:-` / `:=` / `:?` / `:+` words.
+const fn is_substring_operator(operator: Option<char>, next: Option<char>) -> bool {
+    matches!(operator, Some(':')) && !matches!(next, Some('-' | '=' | '?' | '+'))
 }
 
 /// Whether the next word can be a keyword of the shell.
@@ -269,7 +301,7 @@ impl<'a> Scanner<'a> {
                 if ch == '\'' {
                     self.stack.pop();
                 } else if let Some(ScanFrame::Parameter {
-                    in_double_quotes,
+                    context,
                     subscript_depth,
                     ..
                 }) = self.stack.iter().nth_back(1)
@@ -286,7 +318,8 @@ impl<'a> Scanner<'a> {
                                 Some('(' | '{' | '[')
                             ));
                     if (subscript_depth.is_some() && matches!(ch, '$' | '`'))
-                        || (*in_double_quotes && (matches!(ch, '}' | '"') || starts_expansion))
+                        || (context.expands_like_double_quotes()
+                            && (matches!(ch, '}' | '"') || starts_expansion))
                     {
                         self.scan.has_unclear_end = true;
                     }
@@ -314,7 +347,7 @@ impl<'a> Scanner<'a> {
             }
             Some(ScanFrame::Parameter {
                 stage_length,
-                in_double_quotes,
+                context,
                 single_quotes,
                 subscript_depth,
                 has_quotes,
@@ -346,18 +379,20 @@ impl<'a> Scanner<'a> {
                     ']' if subscript_depth.is_some_and(|depth| depth > 0) => {
                         self.take(1);
                         if subscript_depth == Some(1) {
-                            self.close_subscript(in_double_quotes);
+                            self.close_subscript(context);
                         } else if let Some(depth) = subscript_depth {
                             self.set_subscript_depth(Some(depth.saturating_sub(1)));
                         }
                     }
                     '$' if self.peek(1) == Some('\'') => {
-                        // Not every shell knows this quote, least of all in double quotes.
-                        self.scan.has_unclear_end |= in_double_quotes || subscript_depth.is_some();
+                        // Not every shell knows this quote, least of all in double quotes or
+                        // arithmetic contexts.
+                        self.scan.has_unclear_end |=
+                            context.expands_like_double_quotes() || subscript_depth.is_some();
                         self.note_quotes_in_parameter();
                         self.open_ansi_quote();
                     }
-                    '$' if self.peek(1) == Some('[') && !in_double_quotes => {
+                    '$' if self.peek(1) == Some('[') => {
                         self.scan.has_unclear_end = true;
                         self.take(1);
                     }
@@ -370,7 +405,9 @@ impl<'a> Scanner<'a> {
                         self.note_quotes_in_parameter();
                         self.open_quote(ch);
                     }
-                    '<' | '>' if !in_double_quotes && self.peek(1) == Some('(') => {
+                    '<' | '>'
+                        if context.allows_process_substitution() && self.peek(1) == Some('(') =>
+                    {
                         self.open_substitution(2);
                     }
                     _ => self.take(1),
@@ -798,17 +835,27 @@ impl<'a> Scanner<'a> {
     }
 
     fn open_parameter(&mut self) {
-        let in_double_quotes = matches!(
-            self.stack.last(),
+        let enclosing_context = match self.stack.last() {
             Some(
                 ScanFrame::DoubleQuote
-                    | ScanFrame::HereDocument
-                    | ScanFrame::Parameter {
-                        in_double_quotes: true,
-                        ..
-                    }
-            )
-        );
+                | ScanFrame::HereDocument
+                | ScanFrame::Arithmetic { .. }
+                | ScanFrame::Parameter {
+                    context: ParameterContext::DoubleQuotedOrArithmetic,
+                    ..
+                }
+                | ScanFrame::Parameter {
+                    subscript_depth: Some(_),
+                    ..
+                },
+            ) => ParameterContext::DoubleQuotedOrArithmetic,
+            Some(ScanFrame::Parameter {
+                context: ParameterContext::UnclearParens,
+                ..
+            }) => ParameterContext::UnclearParens,
+            _ if self.is_in_unclear_parens() => ParameterContext::UnclearParens,
+            _ => ParameterContext::Unquoted,
+        };
         let stage_length = self.stage.len();
         self.take(2);
         let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
@@ -854,7 +901,15 @@ impl<'a> Scanner<'a> {
             other => (other, false),
         };
         let has_subscript = operator == Some('[') && can_have_subscript;
-        let single_quotes = if in_double_quotes && !has_subscript && !is_pattern_operator(operator)
+        let is_substring = is_substring_operator(operator, rest.next());
+        let context = if is_substring {
+            ParameterContext::DoubleQuotedOrArithmetic
+        } else {
+            enclosing_context
+        };
+        let single_quotes = if context.expands_like_double_quotes()
+            && !has_subscript
+            && !is_pattern_operator(operator)
         {
             ParameterSingleQuotes::Plain { is_open: false }
         } else {
@@ -862,26 +917,35 @@ impl<'a> Scanner<'a> {
         };
         self.stack.push(ScanFrame::Parameter {
             stage_length,
-            in_double_quotes,
+            context,
             single_quotes,
             subscript_depth: has_subscript.then_some(0),
             has_quotes: false,
         });
     }
 
-    fn close_subscript(&mut self, in_double_quotes: bool) {
-        let operator = without_continuations(self.chars.get(self.pos..).unwrap_or_default()).next();
-        let next_single_quotes = if in_double_quotes && !is_pattern_operator(operator) {
-            ParameterSingleQuotes::Plain { is_open: false }
+    fn close_subscript(&mut self, context: ParameterContext) {
+        let mut rest = without_continuations(self.chars.get(self.pos..).unwrap_or_default());
+        let operator = rest.next();
+        let next_context = if is_substring_operator(operator, rest.next()) {
+            ParameterContext::DoubleQuotedOrArithmetic
         } else {
-            ParameterSingleQuotes::Quoted
+            context
         };
+        let next_single_quotes =
+            if next_context.expands_like_double_quotes() && !is_pattern_operator(operator) {
+                ParameterSingleQuotes::Plain { is_open: false }
+            } else {
+                ParameterSingleQuotes::Quoted
+            };
         if let Some(ScanFrame::Parameter {
+            context: frame_context,
             single_quotes,
             subscript_depth,
             ..
         }) = self.stack.last_mut()
         {
+            *frame_context = next_context;
             *subscript_depth = None;
             *single_quotes = next_single_quotes;
         }
