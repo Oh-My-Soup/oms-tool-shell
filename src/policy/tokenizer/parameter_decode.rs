@@ -15,7 +15,7 @@ use self::{
     },
 };
 use super::{Quote, read_ansi_quote};
-use crate::policy::risk::AnalysisAccumulator;
+use crate::policy::{risk::AnalysisAccumulator, structure_scan::is_blank};
 
 /// Maximum nesting depth when recursively unwrapping `${name<op>word}` parameter expansions.
 const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
@@ -392,10 +392,15 @@ fn decode_raw_word_at(
                 ('$', Some('\'')) => {
                     let rest = chars.get(idx.saturating_add(2)..).unwrap_or_default();
                     let mut ansi_text = String::new();
-                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut ansi_text);
-                    state.diagnostics.has_ambiguous_ansi |= ambiguous;
+                    let ansi = read_ansi_quote(rest, &mut ansi_text);
+                    let next_idx = idx.saturating_add(2).saturating_add(ansi.consumed);
+                    let has_more_in_word = chars
+                        .get(next_idx)
+                        .is_some_and(|next_ch| !is_blank(*next_ch));
+                    state.diagnostics.has_ambiguous_ansi |=
+                        ansi.has_ambiguous || (ansi.ended_with_nul && has_more_in_word);
                     state.push_str(&mut decoded, &ansi_text, mode);
-                    idx = idx.saturating_add(2).saturating_add(consumed);
+                    idx = next_idx;
                 }
                 ('$', Some('"')) => {
                     quote = Some(Quote::Double);
