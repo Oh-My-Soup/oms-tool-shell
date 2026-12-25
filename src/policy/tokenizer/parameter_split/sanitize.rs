@@ -35,6 +35,7 @@ pub(super) enum SplitAction<'a> {
 pub(super) fn classify_split_action<'a>(
     inner: &'a str,
     mode: ParameterSplitMode,
+    has_unknown_parameter: &mut bool,
     acc: &mut AnalysisAccumulator,
 ) -> SplitAction<'a> {
     let op = extract_parameter_op(inner, acc);
@@ -71,7 +72,12 @@ pub(super) fn classify_split_action<'a>(
             ParameterSplitMode::SetVariables,
             ParameterOp::UnsetDefault(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable,
         ) => SplitAction::Elide,
-        _ => SplitAction::Keep,
+        (ParameterSplitMode::AllWords, ParameterOp::Replace(_) | ParameterOp::Emptyable)
+        | (_, ParameterOp::NonEmptySpecial) => SplitAction::Keep,
+        (_, ParameterOp::Unknown) => {
+            *has_unknown_parameter = true;
+            SplitAction::Keep
+        }
     }
 }
 
@@ -103,6 +109,7 @@ pub(super) struct SanitizeSink<'a> {
     pub(super) out: &'a mut String,
     pub(super) hidden: &'a mut Vec<HiddenParameter>,
     pub(super) diagnostics: &'a mut DecodeDiagnostics,
+    pub(super) has_unknown_parameter: &'a mut bool,
     pub(super) acc: &'a mut AnalysisAccumulator,
 }
 
@@ -121,6 +128,7 @@ pub(super) fn splice_expanded_word(
         out: &mut chunk,
         hidden: &mut chunk_hidden,
         diagnostics: sink.diagnostics,
+        has_unknown_parameter: sink.has_unknown_parameter,
         acc: sink.acc,
     };
     append_sanitized_word(word, opts, &mut chunk_sink);
@@ -202,7 +210,12 @@ fn append_sanitized_word(word: &str, opts: SanitizeOptions, sink: &mut SanitizeS
                                 .unwrap_or_default()
                                 .iter()
                                 .collect();
-                            match classify_split_action(&inner, opts.mode, sink.acc) {
+                            match classify_split_action(
+                                &inner,
+                                opts.mode,
+                                sink.has_unknown_parameter,
+                                sink.acc,
+                            ) {
                                 SplitAction::Expand(nested_word) => {
                                     let decode_mode = match opts.mode {
                                         ParameterSplitMode::AllWords
@@ -361,13 +374,13 @@ fn append_sanitized_word(word: &str, opts: SanitizeOptions, sink: &mut SanitizeS
                     quote = Some(Quote::Double);
                     idx = idx.saturating_add(2);
                 }
-                ('$', Some('(')) => {
+                ('$', Some('(')) if chars.get(idx.saturating_add(2)) == Some(&')') => {
                     if after_param_dollar {
                         sink.out.push_str("\\ ");
                     }
                     after_param_dollar = false;
-                    sink.out.push_str("$(");
-                    idx = idx.saturating_add(2);
+                    sink.out.push_str("$()");
+                    idx = idx.saturating_add(3);
                 }
                 ('$', Some('{')) => {
                     match find_matching_brace(&chars, idx.saturating_add(2), sink.acc) {
@@ -378,7 +391,12 @@ fn append_sanitized_word(word: &str, opts: SanitizeOptions, sink: &mut SanitizeS
                                 .unwrap_or_default()
                                 .iter()
                                 .collect();
-                            match classify_split_action(&inner, opts.mode, sink.acc) {
+                            match classify_split_action(
+                                &inner,
+                                opts.mode,
+                                sink.has_unknown_parameter,
+                                sink.acc,
+                            ) {
                                 SplitAction::Expand(nested_word) => {
                                     splice_expanded_word(
                                         nested_word,

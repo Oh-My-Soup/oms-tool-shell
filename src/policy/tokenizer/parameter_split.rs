@@ -50,6 +50,8 @@ pub(in crate::policy) struct ExpandedParameterStage {
     /// `None` when no relevant parameter expansion changed the stage.
     pub(in crate::policy) stage: Option<PipelineStage>,
     pub(in crate::policy) diagnostics: DecodeDiagnostics,
+    /// Whether an unquoted `${…}` expansion could not be classified (`ParameterOp::Unknown`).
+    pub(in crate::policy) has_unknown_parameter: bool,
 }
 
 /// Replace unquoted `${name<op>word}` default/alternate expansions (both collapsed and uncollapsed)
@@ -65,6 +67,7 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
         return ExpandedParameterStage {
             stage: None,
             diagnostics: DecodeDiagnostics::default(),
+            has_unknown_parameter: false,
         };
     }
 
@@ -80,6 +83,7 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
     let mut out = String::with_capacity(stage.text.len());
     let mut preserved_hidden: Vec<HiddenParameter> = Vec::new();
     let mut diagnostics = DecodeDiagnostics::default();
+    let mut has_unknown_parameter = false;
     let mut prefix = PrefixTracker::default();
     let mut hidden_idx = 0usize;
     let mut quote = None;
@@ -262,13 +266,19 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
                             });
                             out.push_str("${}");
                         } else {
-                            match classify_split_action(inner, mode, acc) {
+                            match classify_split_action(
+                                inner,
+                                mode,
+                                &mut has_unknown_parameter,
+                                acc,
+                            ) {
                                 SplitAction::Expand(word) => {
                                     expanded_any = true;
                                     let mut sink = SanitizeSink {
                                         out: &mut out,
                                         hidden: &mut preserved_hidden,
                                         diagnostics: &mut diagnostics,
+                                        has_unknown_parameter: &mut has_unknown_parameter,
                                         acc,
                                     };
                                     splice_expanded_word(
@@ -315,13 +325,19 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
                             let inner_end = byte_offsets.get(close).copied().unwrap_or(byte_pos);
                             let inner = stage.text.get(inner_start..inner_end).unwrap_or_default();
                             if !prefix.in_bare_assignment() {
-                                match classify_split_action(inner, mode, acc) {
+                                match classify_split_action(
+                                    inner,
+                                    mode,
+                                    &mut has_unknown_parameter,
+                                    acc,
+                                ) {
                                     SplitAction::Expand(word) => {
                                         expanded_any = true;
                                         let mut sink = SanitizeSink {
                                             out: &mut out,
                                             hidden: &mut preserved_hidden,
                                             diagnostics: &mut diagnostics,
+                                            has_unknown_parameter: &mut has_unknown_parameter,
                                             acc,
                                         };
                                         splice_expanded_word(
@@ -464,6 +480,7 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
             hidden_parameters: preserved_hidden,
         }),
         diagnostics,
+        has_unknown_parameter,
     }
 }
 
@@ -472,15 +489,11 @@ mod tests {
     use super::*;
     use crate::policy::structure_scan::scan_shell_structure;
 
-    fn expand_first_stage(
-        cmd: &str,
-        mode: ParameterSplitMode,
-    ) -> (Option<PipelineStage>, DecodeDiagnostics) {
+    fn expand_first_stage(cmd: &str, mode: ParameterSplitMode) -> ExpandedParameterStage {
         let mut acc = AnalysisAccumulator::default();
         let scan = scan_shell_structure(cmd, &mut acc);
         let stage = &scan.pipelines[0][0];
-        let expanded = expand_unquoted_parameter_defaults(stage, mode, &mut acc);
-        (expanded.stage, expanded.diagnostics)
+        expand_unquoted_parameter_defaults(stage, mode, &mut acc)
     }
 
     #[test]
@@ -490,6 +503,19 @@ mod tests {
                 "timeout 5${T:- rm -rf build}",
                 Some("timeout 5 rm -rf build"),
             ),
+            (
+                "timeout ${T:-$((5)) rm -rf build}",
+                Some("timeout $() rm -rf build"),
+            ),
+            (
+                "nice -n ${N:-$((5)) rm -rf build}",
+                Some("nice -n $() rm -rf build"),
+            ),
+            (
+                "timeout ${T:-$(nproc) rm -rf build}",
+                Some("timeout $() rm -rf build"),
+            ),
+            ("rm x${y:-$(true) -rf build}", Some("rm x$() -rf build")),
             ("env A=1${E:- rm -rf build}", Some("env A=1 rm -rf build")),
             (
                 "env &>/dev/null A=1${E:- rm -rf build}",
@@ -530,13 +556,14 @@ mod tests {
             ("x=1${T:- rm -rf build}", None),
             ("echo ${HOME}", None),
         ] {
-            let (expanded, diagnostics) = expand_first_stage(cmd, ParameterSplitMode::AllWords);
+            let expanded = expand_first_stage(cmd, ParameterSplitMode::AllWords);
             assert_eq!(
-                expanded.as_ref().map(|stage| stage.text.as_str()),
+                expanded.stage.as_ref().map(|stage| stage.text.as_str()),
                 expected,
                 "{cmd}"
             );
-            assert!(!diagnostics.hit_depth_limit, "{cmd}");
+            assert!(!expanded.diagnostics.hit_depth_limit, "{cmd}");
+            assert!(!expanded.has_unknown_parameter, "{cmd}");
         }
     }
 
@@ -574,23 +601,24 @@ mod tests {
                 Some("timeout 50 rm -rf build"),
             ),
         ] {
-            let (expanded, diagnostics) = expand_first_stage(cmd, mode);
+            let expanded = expand_first_stage(cmd, mode);
             assert_eq!(
-                expanded.as_ref().map(|stage| stage.text.as_str()),
+                expanded.stage.as_ref().map(|stage| stage.text.as_str()),
                 expected,
                 "{cmd}"
             );
-            assert!(!diagnostics.hit_depth_limit, "{cmd}");
+            assert!(!expanded.diagnostics.hit_depth_limit, "{cmd}");
+            assert!(!expanded.has_unknown_parameter, "{cmd}");
         }
     }
 
     #[test]
     fn preserves_reoffset_hidden_parameters_on_expanded_stages() {
-        let (expanded, _) = expand_first_stage(
+        let expanded = expand_first_stage(
             r#"builtin --${T:- declare} foo "${x:-a[\$(rm -rf /)]=1}""#,
             ParameterSplitMode::AllWords,
         );
-        let stage = expanded.expect("unquoted default must expand");
+        let stage = expanded.stage.expect("unquoted default must expand");
         assert_eq!(stage.text, r#"builtin -- declare foo "${}""#);
         assert_eq!(stage.hidden_parameters.len(), 1);
         let hidden = &stage.hidden_parameters[0];
@@ -599,6 +627,7 @@ mod tests {
             Some("${}")
         );
         assert_eq!(hidden.raw, r"${x:-a[\$(rm -rf /)]=1}");
+        assert!(!expanded.has_unknown_parameter);
     }
 
     #[test]
@@ -608,7 +637,20 @@ mod tests {
             "${T:-".repeat(9),
             "}".repeat(9)
         );
-        let (_, diagnostics) = expand_first_stage(&deep, ParameterSplitMode::AllWords);
-        assert!(diagnostics.hit_depth_limit, "{deep}");
+        let expanded = expand_first_stage(&deep, ParameterSplitMode::AllWords);
+        assert!(expanded.diagnostics.hit_depth_limit, "{deep}");
+    }
+
+    #[test]
+    fn unclassifiable_unquoted_parameter_expansion_signals_unknown_parameter() {
+        for cmd in [
+            "timeout 5${=T:- rm -rf build}",
+            "rm x${=T:- -rf build}",
+            "timeout 5${T:-${=U:- rm -rf build}}",
+            r#"rm -${y:-"${=T:-r}" }build"#,
+        ] {
+            let expanded = expand_first_stage(cmd, ParameterSplitMode::AllWords);
+            assert!(expanded.has_unknown_parameter, "{cmd}");
+        }
     }
 }

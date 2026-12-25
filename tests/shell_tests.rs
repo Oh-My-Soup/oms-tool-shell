@@ -3501,6 +3501,10 @@ fn unquoted_parameter_default_words_are_analyzed_after_word_splitting() {
     let tool = ShellTool::new(ShellToolConfig::new("/"));
     for command in [
         "timeout 5${T:- rm -rf build}",
+        "timeout ${T:-$((5)) rm -rf build}",
+        "nice -n ${N:-$((5)) rm -rf build}",
+        "timeout ${T:-$(nproc) rm -rf build}",
+        "rm x${y:-$(true) -rf build}",
         "env A=1${E:- rm -rf build}",
         "env &>/dev/null A=1${E:- rm -rf build}",
         "rm x &>/dev/null A=1${E:- -rf build}",
@@ -3604,30 +3608,55 @@ fn unquoted_parameter_default_words_are_analyzed_after_word_splitting() {
         );
     }
 
-    // Deeply nested unquoted defaults and ambiguous ANSI-C escapes inside defaults fail closed.
+    // Deeply nested unquoted defaults, ambiguous ANSI-C escapes, and unclassifiable unquoted
+    // parameter expansions (such as zsh `${=T:-…}` word splitting) fail closed.
     let deep = format!(
         "timeout 5{} rm -rf build{}",
         "${T:-".repeat(9),
         "}".repeat(9)
     );
-    for fail_closed in [deep.as_str(), r"timeout 5${T:- $'r\m' -rf build}"] {
+    for fail_closed in [
+        deep.as_str(),
+        r"timeout 5${T:- $'r\m' -rf build}",
+        "timeout 5${=T:- rm -rf build}",
+        "rm x${=T:- -rf build}",
+        "timeout 5${T:-${=U:- rm -rf build}}",
+        r#"rm -${y:-"${=T:-r}" }build"#,
+    ] {
         let analysis = analyze_shell_command(fail_closed);
         assert_eq!(
             analysis.severity,
             ApprovalSeverity::Critical,
             "{fail_closed}"
         );
+        assert!(analysis.requires_explicit_prompt, "{fail_closed}");
         assert!(
             analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)),
             "{fail_closed}: {:?}",
             analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{fail_closed}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": fail_closed }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "fail-closed parameter command must claim write footprint: {fail_closed}"
         );
     }
 
     // Safe defaults, quoted expansions, bare assignments, and literal inner operators stay safe.
     for benign in [
         "timeout 5${T:- ls -la}",
+        "echo ${T:-$((5))}",
         "echo ${MSG:-hello world}",
+        "cat <<'EOF'\nconst template = ${user.name};\nEOF",
         "echo ${MSG:-a > out}",
         "echo ${MSG:-a & b}",
         "echo ${MSG:-a; rm -rf /}",
