@@ -430,11 +430,11 @@ impl<'a> TopLevelExtractor<'a> {
         let mut pending_heredocs: Vec<PendingHeredoc> = Vec::new();
 
         while self.scanner.idx < self.scanner.chars.len() && found.len() < MAX_EXTRACTED_FUNCTIONS {
-            let _ = self.scanner.skip_horizontal_blanks();
+            let after_blank = self.scanner.skip_horizontal_blanks();
             let Some(ch) = self.scanner.peek(0) else {
                 break;
             };
-            if ch == '#' && at_cmd_head {
+            if ch == '#' && (at_cmd_head || after_blank) {
                 self.scanner.skip_comment_to_eol();
                 continue;
             }
@@ -448,6 +448,15 @@ impl<'a> TopLevelExtractor<'a> {
                     break;
                 }
                 at_cmd_head = true;
+                continue;
+            }
+            if ch == '(' && at_cmd_head {
+                // Functions that a subshell defines are gone when it ends.
+                self.scanner.idx = self.scanner.idx.saturating_add(1);
+                if self.scanner.scan_command_sub().is_err() {
+                    break;
+                }
+                at_cmd_head = false;
                 continue;
             }
             if matches!(ch, ';' | '&' | '|' | '(' | ')') {

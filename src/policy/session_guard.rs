@@ -100,6 +100,70 @@ pub(crate) fn extract_inline_aliases(command: &str) -> BTreeMap<String, String> 
     aliases
 }
 
+/// Texts that the shell parses once more when `eval` or a trap runs them. It expands aliases in
+/// them at that time, so expanding the aliases of `command` alone does not find them.
+pub(crate) fn evaluated_texts(command: &str) -> Vec<String> {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let mut texts = Vec::new();
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: true,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        let args = without_double_dash(cmd.arg_tokens());
+        match cmd.program_name().as_deref() {
+            Some("eval") => {
+                let words: Vec<&str> = args.iter().map(|arg| arg.text.as_str()).collect();
+                texts.push(words.join(" "));
+            }
+            Some("trap") => texts.extend(args.first().map(|action| action.text.clone())),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+
+    texts
+}
+
+/// Names of the functions that `command` removes with `unset -f`.
+pub(crate) fn unset_function_names(command: &str) -> Vec<String> {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let mut names = Vec::new();
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: false,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        if cmd.program_name().as_deref() != Some("unset") {
+            return ControlFlow::Continue(());
+        }
+
+        if let Some((option, operands)) = cmd.arg_tokens().split_first() {
+            if option.text == "-f" {
+                names.extend(operands.iter().map(|name| name.text.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+
+    names
+}
+
+fn without_double_dash(args: &[ShellToken]) -> &[ShellToken] {
+    match args {
+        [first, rest @ ..] if first.text == "--" => rest,
+        _ => args,
+    }
+}
+
 fn inspect_command_with_budget(
     command: &str,
     max_depth: usize,
@@ -203,10 +267,7 @@ fn inspect_walked_command(cmd: &WalkedCommand<'_>, max_depth: usize) -> Option<S
             inspect_decl_builtin_args(shell_args)
         }
         "eval" => {
-            let eval_tokens = match shell_args.first() {
-                Some(first) if first.text == "--" => shell_args.get(1..).unwrap_or_default(),
-                _ => shell_args,
-            };
+            let eval_tokens = without_double_dash(shell_args);
             if eval_tokens.iter().any(|tok| {
                 tok.has_var_expansion
                     || tok.has_unquoted_expansion
@@ -222,6 +283,8 @@ fn inspect_walked_command(cmd: &WalkedCommand<'_>, max_depth: usize) -> Option<S
             }
             None
         }
+        "trap" => inspect_trap_args(without_double_dash(shell_args)),
+        "." | "source" => inspect_source_args(without_double_dash(shell_args)),
         _ => None,
     }
 }
@@ -247,6 +310,40 @@ fn inspect_enable_args(shell_args: &[ShellToken]) -> Option<String> {
         }
     }
     None
+}
+
+/// Refuse to ignore or reset the trap on exit, which saves the state of the session. A trap with
+/// commands of its own is allowed, because scripts often clean up that way: the state of that call
+/// is then not saved, as after `exec`.
+fn inspect_trap_args(operands: &[ShellToken]) -> Option<String> {
+    let (first, rest) = operands.split_first()?;
+    let resets_all = rest.is_empty() || first.text.bytes().all(|byte| byte.is_ascii_digit());
+    let conditions = match first.text.as_str() {
+        "" | "-" => rest,
+        _ if resets_all => operands,
+        _ => return None,
+    };
+
+    conditions
+        .iter()
+        .any(|condition| is_exit_condition(&condition.text))
+        .then(|| {
+            "ignoring or resetting the EXIT trap is disallowed in persistent session mode"
+                .to_owned()
+        })
+}
+
+fn is_exit_condition(condition: &str) -> bool {
+    let upper = condition.to_ascii_uppercase();
+    matches!(upper.strip_prefix("SIG").unwrap_or(&upper), "EXIT" | "0")
+}
+
+/// Refuse to source the output of a command, which cannot be checked before it runs.
+fn inspect_source_args(operands: &[ShellToken]) -> Option<String> {
+    let file = operands.first()?;
+    file.text.starts_with("<(").then(|| {
+        "sourcing the output of a command is disallowed in persistent session mode".to_owned()
+    })
 }
 
 fn inspect_alias_args(shell_args: &[ShellToken], remaining_depth: usize) -> Option<String> {
@@ -460,6 +557,40 @@ mod tests {
             assert!(
                 detect_persistent_session_hijack(blocked).is_some(),
                 "must reject persistent session hijack: {blocked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_to_switch_off_the_exit_trap_or_to_source_command_output() {
+        for blocked in [
+            "trap '' EXIT",
+            "trap \"\" 0",
+            "trap -- '' INT SIGEXIT",
+            "trap - exit",
+            "trap EXIT",
+            "builtin trap '' EXIT",
+            "source <(echo 'enable -n builtin')",
+            ". <(echo 'enable -n builtin')",
+            "source -- <(echo 'enable -n builtin')",
+        ] {
+            assert!(
+                detect_persistent_session_hijack(blocked).is_some(),
+                "must reject: {blocked:?}"
+            );
+        }
+        for allowed in [
+            "trap 'rm -f \"$tmp\"' EXIT",
+            "trap -p EXIT",
+            "trap '' INT TERM",
+            "trap - INT",
+            "source ./venv/bin/activate",
+            "diff <(sort a) <(sort b)",
+        ] {
+            assert_eq!(
+                detect_persistent_session_hijack(allowed),
+                None,
+                "must allow: {allowed:?}"
             );
         }
     }

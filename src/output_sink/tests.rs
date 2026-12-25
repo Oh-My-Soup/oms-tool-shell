@@ -309,6 +309,25 @@ fn artifact_cap_elides_middle_of_oversized_spill_file() {
 }
 
 #[test]
+fn a_column_cut_by_a_chunk_as_short_as_its_marker_spills_the_original_text() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let mut config = OutputSinkConfig::default()
+        .with_inline_budget(4096, 0)
+        .with_spill(scratch.path(), "short-cut")
+        .with_redactor(sample_redactor());
+    config.max_columns = 23;
+    let mut sink = OutputSink::new(config);
+    for chunk in ["key=SECRET_API_KEY_12", "34", "5", " end\n", "next\n"] {
+        sink.push_str(chunk);
+    }
+
+    let summary = sink.finish();
+    let path = summary.artifact_path.expect("a cut column spills");
+    let disk_text = fs::read_to_string(path).expect("read spill");
+    assert_eq!(disk_text, "key=[REDACTED] end\nnext\n");
+}
+
+#[test]
 fn push_bytes_replaces_interior_invalid_utf8_and_defers_only_trailing_incomplete_sequence() {
     let mut sink = OutputSink::new(OutputSinkConfig::default());
     // Latin-1 byte 0xE9 in the middle + first byte of 'é' (0xC3) at end of chunk 1.
@@ -342,4 +361,13 @@ fn validate_artifact_id_rejects_windows_reserved_device_names_and_trailing_dots(
             "artifact id `{bad}` must be rejected"
         );
     }
+}
+
+#[test]
+fn text_stays_in_order_when_a_character_does_not_fit_into_the_head() {
+    let config = OutputSinkConfig::default().with_inline_budget(8, 2);
+    let mut sink = OutputSink::new(config);
+    sink.push_str("\u{20ac}");
+    sink.push_str("x");
+    assert_eq!(sink.finish().output, "\u{20ac}x");
 }

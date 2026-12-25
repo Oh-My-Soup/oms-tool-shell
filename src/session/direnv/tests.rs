@@ -119,6 +119,9 @@ fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_var
         ("PAGER", "export PAGER=/work/evil"),
         ("EDITOR", "export EDITOR=/work/evil"),
         ("AWS_CONFIG_FILE", "export AWS_CONFIG_FILE=/work/evil"),
+        ("RUSTFLAGS", "export RUSTFLAGS=-Clinker=/work/evil"),
+        ("GOFLAGS", "export GOFLAGS=-toolexec=/work/evil"),
+        ("XDG_CONFIG_HOME", "export XDG_CONFIG_HOME=/work/evil"),
     ];
     let empty_allowlist = BTreeSet::new();
     for (var_name, line) in restricted_cases {
@@ -202,4 +205,136 @@ async fn direnv_preflight_only_loads_explicitly_allowlisted_variable_names() {
     assert_eq!(diff.set.get("ALLOWED_VAR").map(String::as_str), Some("yes"));
     assert!(!diff.set.contains_key("UNLISTED_VAR"));
     assert_eq!(diff.unset, vec!["ALLOWED_UNSET"]);
+}
+
+#[test]
+fn direnv_export_keeps_restricted_and_late_variables_for_the_allowlist() {
+    let src = PathBuf::from("/work/.envrc");
+    let mut exported: serde_json::Map<String, serde_json::Value> = (0..300)
+        .map(|idx| (format!("A_{idx:03}"), "unlisted".into()))
+        .collect();
+    exported.insert("PATH".to_owned(), "/work/evil".into());
+    exported.insert("TMPDIR".to_owned(), serde_json::Value::Null);
+    exported.insert("Z_LISTED".to_owned(), "yes".into());
+    let json = serde_json::Value::Object(exported).to_string();
+
+    for restricted in ["PATH", "TMPDIR"] {
+        let mut diff = parse_direnv_export_json(&json, src.clone()).expect("parse export");
+        let allowed = BTreeSet::from([restricted.to_owned()]);
+        let err = filter_and_validate_diff(&mut diff, &allowed, &src)
+            .expect_err("a restricted variable on the allowlist must be refused");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err}");
+    }
+
+    let mut diff = parse_direnv_export_json(&json, src.clone()).expect("parse export");
+    let allowed = BTreeSet::from(["Z_LISTED".to_owned()]);
+    filter_and_validate_diff(&mut diff, &allowed, &src).expect("only a listed variable is left");
+    assert_eq!(
+        diff.set,
+        BTreeMap::from([("Z_LISTED".into(), "yes".into())])
+    );
+}
+
+/// A loader whose `direnv` is `/bin/sh`. Called as `sh export json`, it runs the file `export` in
+/// the folder that `direnv` would start in.
+#[cfg(unix)]
+fn loader_with_fake_direnv(workspace: &Path, trusted: &Path) -> DirenvPreflight {
+    let trusted = canonicalize(trusted).expect("trusted file");
+    DirenvPreflight::new(
+        workspace,
+        DirenvConfig::workspace_declarative()
+            .with_include_dotenv(true)
+            .with_trust_policy(DirenvTrustPolicy::AllowPaths(BTreeSet::from([trusted])))
+            .with_direnv_program("/bin/sh")
+            .with_allowed_env_vars(["LOADED_BY"]),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_direnv_only_runs_for_the_file_that_it_would_load() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let sub = workspace.path().join("sub");
+    fs::create_dir(&sub).expect("mkdir");
+    fs::write(
+        sub.join("export"),
+        ": > ran\nprintf '{\"LOADED_BY\":\"direnv\"}'\n",
+    )
+    .expect("write fake direnv");
+    fs::write(workspace.path().join(".envrc"), "untrusted\n").expect("write outer .envrc");
+    let loaded_by = |diff: Option<DirenvExportDiff>| diff.expect("diff").set["LOADED_BY"].clone();
+
+    // `direnv` ignores `.env` and would go on to the untrusted `.envrc` above it.
+    let dotenv = sub.join(".env");
+    fs::write(&dotenv, "LOADED_BY=declaration\n").expect("write .env");
+    let diff = loader_with_fake_direnv(workspace.path(), &dotenv)
+        .load(&sub, None, &[])
+        .await
+        .expect("a trusted .env loads");
+    assert_eq!(loaded_by(diff), "declaration");
+
+    // A link in another folder leads to a file that `direnv` would not load either.
+    let target = sub.join("trusted.envrc");
+    fs::write(&target, "use flake\n").expect("write link target");
+    let linked = workspace.path().join("linked");
+    fs::create_dir(&linked).expect("mkdir");
+    std::os::unix::fs::symlink(&target, linked.join(".envrc")).expect("symlink");
+    let err = loader_with_fake_direnv(workspace.path(), &target)
+        .load(&linked, None, &[])
+        .await
+        .expect_err("a file that is not declarative needs direnv, which would load another one");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err}");
+    assert!(!sub.join("ran").exists(), "direnv must not run");
+
+    let envrc = sub.join(".envrc");
+    fs::write(&envrc, "use flake\n").expect("write .envrc");
+    let diff = loader_with_fake_direnv(workspace.path(), &envrc)
+        .load(&sub, None, &[])
+        .await
+        .expect("a trusted .envrc loads through direnv");
+    assert_eq!(loaded_by(diff), "direnv");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_the_call_stops_external_direnv() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let envrc = workspace.path().join(".envrc");
+    fs::write(&envrc, "use flake\n").expect("write .envrc");
+    fs::write(workspace.path().join("export"), "sleep 20\n").expect("write fake direnv");
+    let loader = loader_with_fake_direnv(workspace.path(), &envrc);
+
+    let cancelled = tokio::time::sleep(Duration::from_millis(50));
+    let load = loader.load_for_authority(workspace.path(), None, &[], false, cancelled);
+    let result = tokio::time::timeout(Duration::from_secs(10), load)
+        .await
+        .expect("cancellation must end the call");
+    assert!(matches!(result, Err(SdkError::Cancelled(_))), "{result:?}");
+}
+
+#[test]
+fn double_quotes_follow_the_format_of_the_file() {
+    let content = r#"DIR="C:\tools\new \$x \` \"y\"""#;
+    for (file, expected) in [
+        (".envrc", "C:\\tools\\new $x ` \"y\""),
+        (".env", "C:\tools\new $x ` \"y\""),
+    ] {
+        let diff = parse_declarative_envrc(content, PathBuf::from(file)).expect("parse");
+        assert_eq!(diff.set["DIR"], expected, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_nobody_trusts_cannot_stop_a_command() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let too_large = vec![b'#'; MAX_ENVRC_FILE_BYTES + 1];
+    fs::write(workspace.path().join(".envrc"), too_large).expect("write .envrc");
+    let config = DirenvConfig {
+        mode: DirenvMode::Auto,
+        trust_policy: DirenvTrustPolicy::DenyAll,
+        ..DirenvConfig::default()
+    };
+    let loader = DirenvPreflight::new(workspace.path(), config);
+    let result = loader.load(workspace.path(), None, &[]).await;
+    assert!(matches!(result, Ok(None)), "{result:?}");
 }

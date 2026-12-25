@@ -43,7 +43,7 @@ use self::{
         ProcessOutcome, build_background_promoted_output, build_classic_output, build_pty_output,
         build_service_started_output, build_streaming_output, finalize_outcome,
     },
-    spawn::{merge_env_overlay, spawn_managed_process},
+    spawn::{merge_env_overlay, restore_session, spawn_managed_process},
 };
 use crate::{
     jobs::{ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, ShellJobController},
@@ -52,10 +52,11 @@ use crate::{
     pty::{ActivePtySession, PtyControlHandle, PtyExecutionConfig},
     sandbox::unsandboxed_env,
     session::{
-        CapturedSessionState, DirenvMode, DirenvPreflight, ShellSessionKey, ShellSessionState,
-        ShellSessionStore, apply_direnv_preflight, workspace_path::map_workspace_path_error,
+        CapturedSessionState, DirenvMode, DirenvPreflight, SessionStateCapture, ShellSessionKey,
+        ShellSessionState, ShellSessionStore, StateUpdateReport, apply_direnv_preflight,
+        workspace_path::map_workspace_path_error,
     },
-    shell_program::ShellInvocation,
+    shell_program::{self, ShellInvocation},
 };
 
 /// When the capture of a command stops.
@@ -249,9 +250,37 @@ impl ShellTool {
         }
     }
 
-    fn uses_streaming_pipeline(&self, input: &ShellInput) -> bool {
-        input.auto_background_ms.is_some()
-            || self.config.auto_background_after.is_some()
+    /// When a command goes on in the background. Never if the host did not enable background jobs,
+    /// because then nothing can read or stop such a job.
+    fn auto_background_after(&self, input: &ShellInput) -> Option<Duration> {
+        if !self.config.enable_background_jobs {
+            return None;
+        }
+
+        input
+            .auto_background_ms
+            .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)))
+            .or(self.config.auto_background_after)
+            .or(self.jobs.config().default_auto_background_after)
+    }
+
+    /// Store what a command changed in its session.
+    fn save_session(
+        &self,
+        key: ShellSessionKey,
+        state: &mut ShellSessionState,
+        captured: &CapturedSessionState,
+        base_env: &[(String, String)],
+        command: &str,
+    ) -> StateUpdateReport {
+        let report =
+            state.apply_captured_state_str(&captured.raw, &captured.nonce, base_env, command);
+        self.sessions.save(key, state.clone());
+        report
+    }
+
+    fn uses_streaming_pipeline(&self, auto_background_after: Option<Duration>) -> bool {
+        auto_background_after.is_some()
             || self.config.scratch_dir.is_some()
             || self.config.output_head_bytes > 0
             || self.config.output_max_columns > 0
@@ -304,16 +333,11 @@ impl ShellTool {
                     .map_err(|error| {
                         SdkError::Internal(format!("failed waiting on shell child: {error}"))
                     })?;
-                let outcome = finalize_outcome(&cap);
+                let outcome = finalize_outcome(&cap, max_output_bytes);
                 let captured_state = if outcome.cancelled || outcome.timed_out {
                     None
                 } else {
-                    state_capture.as_ref().and_then(|capture| {
-                        capture.read_bounded().map(|raw| CapturedSessionState {
-                            raw,
-                            nonce: capture.nonce().to_owned(),
-                        })
-                    })
+                    state_capture.as_ref().and_then(SessionStateCapture::read)
                 };
                 drop(sandbox);
                 drop(state_capture);
@@ -327,16 +351,11 @@ impl ShellTool {
                     })?
             }
         };
-        let outcome = finalize_outcome(&captured);
+        let outcome = finalize_outcome(&captured, max_output_bytes);
         let captured_state = if outcome.cancelled || outcome.timed_out {
             None
         } else {
-            state_capture.as_ref().and_then(|capture| {
-                capture.read_bounded().map(|raw| CapturedSessionState {
-                    raw,
-                    nonce: capture.nonce().to_owned(),
-                })
-            })
+            state_capture.as_ref().and_then(SessionStateCapture::read)
         };
         drop(state_capture);
         Ok((outcome, base_env, captured_state))
@@ -349,12 +368,12 @@ impl ShellTool {
     async fn run_pty_command(
         &self,
         command_text: &str,
-        checked: &CheckedCommand,
+        checked: &mut CheckedCommand,
         pty_size: PtySize,
         cwd: &Path,
         limits: CaptureLimits,
         extra_env: Option<&[(String, String)]>,
-        session_state: Option<&ShellSessionState>,
+        mut session: Option<(ShellSessionKey, &mut ShellSessionState)>,
         invocation: &ToolInvocation,
         ctx: &mut ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
@@ -362,10 +381,19 @@ impl ShellTool {
         if let Some(overlay) = extra_env {
             merge_env_overlay(&mut env, overlay);
         }
-        if let Some(state) = session_state {
+        let base_env = env.clone();
+        let mut state_capture = None;
+        if let Some((_, state)) = &session {
             env = state.merge_into_env(&env, false);
+            state_capture = Some(SessionStateCapture::unsandboxed_temp()?);
         }
-        let ShellInvocation { args, variable } = ShellInvocation::new(command_text);
+        let wrapped_command = restore_session(
+            command_text,
+            session.as_ref().map(|(_, state)| &**state),
+            state_capture.as_ref(),
+        );
+        shell_program::check_length(&wrapped_command).map_err(SdkError::InvalidArgument)?;
+        let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
         env.extend(variable.map(|(name, val)| (name.to_owned(), val.to_owned())));
         let args_owned: Vec<String> = args.into_iter().map(ToOwned::to_owned).collect();
 
@@ -381,8 +409,9 @@ impl ShellTool {
             ..PtyExecutionConfig::default()
         };
 
-        let session = ActivePtySession::spawn(&checked.shell, &args_owned, cwd, &env, pty_cfg)?;
-        let control = session.control();
+        check_not_cancelled(ctx)?;
+        let session_pty = ActivePtySession::spawn(&checked.shell, &args_owned, cwd, &env, pty_cfg)?;
+        let control = session_pty.control();
         let _guard = ActivePtyRegistryGuard::register(
             Arc::clone(&self.active_ptys),
             invocation.logical_call_id,
@@ -393,7 +422,7 @@ impl ShellTool {
                 .send((invocation.logical_call_id, control)),
         );
 
-        let outcome = session
+        let outcome = session_pty
             .wait_with_progress(ctx.cancel.clone(), Some(&ctx.progress))
             .await?;
 
@@ -403,11 +432,20 @@ impl ShellTool {
             ));
         }
 
+        let captured = state_capture
+            .as_ref()
+            .filter(|_| !outcome.timed_out)
+            .and_then(SessionStateCapture::read);
+        if let (Some((key, state)), Some(captured)) = (session.as_mut(), captured) {
+            let report = self.save_session(*key, state, &captured, &base_env, command_text);
+            checked.extra.session_report = Some(report);
+        }
+
         Ok(build_pty_output(
             &outcome,
             &checked.analysis,
             checked.authority,
-            cwd,
+            session.as_ref().map_or(cwd, |(_, state)| state.cwd()),
             u64::try_from(limits.timeout.as_millis()).unwrap_or(MAX_TIMEOUT_MS),
             limits.max_output_bytes,
             &checked.extra,
@@ -618,6 +656,7 @@ impl Tool for ShellTool {
                     Some(Duration::from_millis(timeout_ms)),
                     &preflight_env,
                     sandboxed,
+                    ctx.cancel.cancelled(),
                 )
                 .await?
             {
@@ -708,23 +747,20 @@ impl Tool for ShellTool {
             return self
                 .run_pty_command(
                     &command_to_run,
-                    &checked,
+                    &mut checked,
                     pty_size,
                     &cwd,
                     limits,
                     direnv_overlay.as_deref(),
-                    session_state.as_ref(),
+                    session_state.as_mut().map(|state| (session_key, state)),
                     &invocation,
                     &mut ctx,
                 )
                 .await;
         }
 
-        if self.uses_streaming_pipeline(&input) {
-            let auto_bg = input
-                .auto_background_ms
-                .map(|ms| Duration::from_millis(ms.min(MAX_TIMEOUT_MS)))
-                .or(self.config.auto_background_after);
+        let auto_bg = self.auto_background_after(&input);
+        if self.uses_streaming_pipeline(auto_bg) {
             let (process, base_env, state_capture) = spawn_managed_process(
                 &self.config,
                 &command_to_run,
@@ -778,14 +814,14 @@ impl Tool for ShellTool {
                         (session_state.as_mut(), outcome.captured_state.as_ref())
                     {
                         if !outcome.timed_out {
-                            let report = state.apply_captured_state_str(
-                                &captured.raw,
-                                &captured.nonce,
+                            let report = self.save_session(
+                                session_key,
+                                state,
+                                captured,
                                 &base_env,
                                 &command_to_run,
                             );
                             checked.extra.session_report = Some(report);
-                            self.sessions.save(session_key, state.clone());
                         }
                     }
                     let total_bytes = outcome.stdout_bytes.saturating_add(outcome.stderr_bytes);
@@ -838,14 +874,9 @@ impl Tool for ShellTool {
 
         if let (Some(state), Some(captured)) = (session_state.as_mut(), captured_state.as_ref()) {
             if !outcome.timed_out {
-                let report = state.apply_captured_state_str(
-                    &captured.raw,
-                    &captured.nonce,
-                    &base_env,
-                    &command_to_run,
-                );
+                let report =
+                    self.save_session(session_key, state, captured, &base_env, &command_to_run);
                 checked.extra.session_report = Some(report);
-                self.sessions.save(session_key, state.clone());
             }
         }
 

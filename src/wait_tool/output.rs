@@ -14,7 +14,8 @@ use serde::Serialize;
 use super::WaitTarget;
 use crate::{
     jobs::{JobKind, JobStatus, ServiceReadinessStatus, ShellJobSnapshot, WaitJobState},
-    output_sink::truncate_head_utf8,
+    output_sink::{truncate_head_utf8, truncate_tail_utf8},
+    pipe_streams::PipeStreamPage,
 };
 
 /// Maximum total UTF-8 bytes of inline job output included across all jobs in one `wait` response.
@@ -25,6 +26,60 @@ const MAX_WAIT_TOTAL_OUTPUT_BYTES: usize = 128 * 1024;
 
 /// Maximum UTF-8 bytes of each job's `command` string serialized into `details_json`.
 const MAX_WAIT_COMMAND_PREVIEW_BYTES: usize = 512;
+
+/// Maximum UTF-8 bytes of the lines in one `read_output` response, which holds them twice.
+const MAX_PAGE_BYTES: usize = 128 * 1024;
+
+/// Which lines stay when a page is too large.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageEnd {
+    First,
+    Last,
+}
+
+/// Shorten `page` to [`MAX_PAGE_BYTES`]. Returns whether something was left out. One line always
+/// stays, cut if it is too long, so that a caller who reads on from the next line gets ahead.
+pub(super) fn bound_page(page: &mut PipeStreamPage, keep: PageEnd) -> bool {
+    let sizes = page.lines.iter().map(|line| line.len().saturating_add(1));
+    let fitting = match keep {
+        PageEnd::First => count_fitting(sizes),
+        PageEnd::Last => count_fitting(sizes.rev()),
+    };
+    if fitting == page.lines.len() {
+        return false;
+    }
+
+    let kept = fitting.max(1);
+    match keep {
+        PageEnd::First => page.lines.truncate(kept),
+        PageEnd::Last => {
+            let dropped = page.lines.len().saturating_sub(kept);
+            page.lines.drain(..dropped);
+            page.from_line = page.from_line.saturating_add(dropped as u64);
+        }
+    }
+
+    if fitting == 0 {
+        for line in &mut page.lines {
+            *line = match keep {
+                PageEnd::First => truncate_head_utf8(line, MAX_PAGE_BYTES).to_owned(),
+                PageEnd::Last => truncate_tail_utf8(line, MAX_PAGE_BYTES).to_owned(),
+            };
+        }
+    }
+    true
+}
+
+/// How many of the leading `sizes` together stay within [`MAX_PAGE_BYTES`].
+fn count_fitting(sizes: impl Iterator<Item = usize>) -> usize {
+    let mut total = 0usize;
+    sizes
+        .take_while(|size| {
+            total = total.saturating_add(*size);
+            total <= MAX_PAGE_BYTES
+        })
+        .count()
+}
 
 /// Summary parameters describing one completed wait pass.
 #[derive(Clone, Copy)]
@@ -58,6 +113,7 @@ struct WaitJobEntry<'a> {
     output_bytes: usize,
     output_truncated: bool,
     output_omitted: bool,
+    output_incomplete: bool,
 }
 
 impl<'a> WaitJobEntry<'a> {
@@ -89,6 +145,7 @@ impl<'a> WaitJobEntry<'a> {
             output_bytes: snap.output_preview.len(),
             output_truncated,
             output_omitted,
+            output_incomplete: snap.output_incomplete,
         }
     }
 }
@@ -185,6 +242,11 @@ pub(super) fn build_wait_output(
                     &snap.output_preview,
                     &mut remaining_output_bytes,
                 );
+                if snap.output_incomplete {
+                    rendered.push_str(
+                        "  [output may be incomplete: a background process was still running]\n",
+                    );
+                }
                 settled_entries.push(WaitJobEntry::from_snapshot(snap, omitted));
             }
         }
@@ -274,4 +336,44 @@ fn append_bounded_job_output(
     rendered.push_str(job_id);
     rendered.push_str("\"]]\n");
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(lines: Vec<String>) -> PipeStreamPage {
+        PipeStreamPage {
+            stream_id: 0,
+            uri: String::new(),
+            first_kept_line: 1,
+            from_line: 5,
+            total_lines: 4 + lines.len() as u64,
+            lines,
+            dropped_prefix_bytes: 0,
+            binary: false,
+            open: false,
+        }
+    }
+
+    #[test]
+    fn a_line_longer_than_a_page_is_cut_and_still_shown() {
+        let long = format!("start{}end", "x".repeat(MAX_PAGE_BYTES));
+        for (keep, shown, from_line) in [(PageEnd::First, "start", 5), (PageEnd::Last, "end", 6)] {
+            let mut page = page(vec![long.clone(), long.clone()]);
+            assert!(bound_page(&mut page, keep));
+            assert_eq!(page.lines.len(), 1);
+            assert_eq!(page.lines[0].len(), MAX_PAGE_BYTES);
+            assert!(page.lines[0].contains(shown));
+            assert_eq!(page.from_line, from_line);
+        }
+    }
+
+    #[test]
+    fn a_page_that_fits_is_left_alone() {
+        let mut small = page(vec!["a".to_owned(), String::new()]);
+        let before = small.clone();
+        assert!(!bound_page(&mut small, PageEnd::Last));
+        assert_eq!(small, before);
+    }
 }

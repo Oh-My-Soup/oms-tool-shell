@@ -15,6 +15,7 @@
 mod spill;
 #[cfg(test)]
 mod tests;
+mod text_stream;
 mod types;
 
 use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc};
@@ -23,7 +24,7 @@ use oms_contracts::ContentDigest;
 use oms_sdk::sanitize_terminal_text;
 
 use self::spill::SpillWriter;
-pub(crate) use self::spill::is_windows_reserved_device_name;
+pub(crate) use self::{spill::is_windows_reserved_device_name, text_stream::TextStream};
 pub use self::{
     spill::{OutputArtifactError, spill_artifact_uri, validate_artifact_id},
     types::{
@@ -397,12 +398,14 @@ impl OutputSink {
         self.saw_data = true;
         self.total_lines = self.total_lines.saturating_add(count_newlines(chunk));
 
+        let dropped_before = self.column_dropped_bytes;
         let capped = if self.max_columns > 0 {
             self.apply_column_cap(chunk, first_line)
         } else {
             chunk.to_owned()
         };
-        let capped_this_chunk = capped.len() < chunk.len();
+        // The marker for a cut can be longer than what it replaces, so the lengths prove nothing.
+        let capped_this_chunk = self.column_dropped_bytes > dropped_before;
         let tail_budget = self.inline_max_bytes.saturating_sub(self.head.len());
         let will_overflow = self.tail.len().saturating_add(capped.len()) > tail_budget;
 
@@ -415,7 +418,9 @@ impl OutputSink {
         }
 
         let mut remaining_for_tail = capped.as_str();
-        if self.head_limit > 0 && self.head.len() < self.head_limit {
+        // Once the tail holds something, later text in the head would come before it.
+        let is_head_open = self.tail.is_empty() && self.head.len() < self.head_limit;
+        if is_head_open {
             let room = self.head_limit.saturating_sub(self.head.len());
             if remaining_for_tail.len() <= room {
                 self.head.push_str(remaining_for_tail);

@@ -1,6 +1,6 @@
 //! Process spawning and environment overlay helpers for [`super::ShellTool`].
 
-use std::{collections::BTreeMap, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 use oms_confinement::{StdioConfig, spawn_clean_env, spawn_confined_with_stdio};
 use oms_contracts::ToolInvocation;
@@ -68,14 +68,8 @@ pub(super) async fn spawn_managed_process(
             } else {
                 None
             };
-            let wrapped_command = match (session_state, &state_capture) {
-                (Some(state), Some(capture)) => state.wrap_command_for_persistence_with_nonce(
-                    command_text,
-                    capture.path(),
-                    capture.nonce(),
-                ),
-                _ => command_text.to_owned(),
-            };
+            let wrapped_command =
+                restore_session(command_text, session_state, state_capture.as_ref());
             shell_program::check_length(&wrapped_command).map_err(SdkError::InvalidArgument)?;
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
             if let Some((var_name, var_val)) = variable {
@@ -117,14 +111,8 @@ pub(super) async fn spawn_managed_process(
             } else {
                 None
             };
-            let wrapped_command = match (session_state, &state_capture) {
-                (Some(state), Some(capture)) => state.wrap_command_for_persistence_with_nonce(
-                    command_text,
-                    capture.path(),
-                    capture.nonce(),
-                ),
-                _ => command_text.to_owned(),
-            };
+            let wrapped_command =
+                restore_session(command_text, session_state, state_capture.as_ref());
             shell_program::check_length(&wrapped_command).map_err(SdkError::InvalidArgument)?;
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
             env.extend(variable.map(|(name, val)| (name.to_owned(), val.to_owned())));
@@ -144,6 +132,24 @@ pub(super) async fn spawn_managed_process(
                 state_capture,
             ))
         }
+    }
+}
+
+/// `command` with the aliases and functions of the session, and with the capture of its changes to
+/// the session if there is a place for them.
+pub(super) fn restore_session<'a>(
+    command: &'a str,
+    session_state: Option<&ShellSessionState>,
+    state_capture: Option<&SessionStateCapture>,
+) -> Cow<'a, str> {
+    match (session_state, state_capture) {
+        (None, _) => Cow::Borrowed(command),
+        (Some(state), None) => state.restore_before(command),
+        (Some(state), Some(capture)) => Cow::Owned(state.wrap_command_for_persistence_with_nonce(
+            command,
+            capture.path(),
+            capture.nonce(),
+        )),
     }
 }
 

@@ -116,7 +116,7 @@ impl AliasExpander<'_, '_> {
                     }
                     self.push_output_str("$'")?;
                     self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
-                } else if matches!(after_dollar, Some('(' | '{')) {
+                } else if matches!(after_dollar, Some('(' | '{' | '[')) {
                     self.step_dollar_expansion(false)?;
                 } else {
                     let _ = self.next_char();
@@ -198,7 +198,7 @@ impl AliasExpander<'_, '_> {
                     }
                     self.push_output_str("$'")?;
                     self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
-                } else if matches!(after_dollar, Some('(' | '{')) {
+                } else if matches!(after_dollar, Some('(' | '{' | '[')) {
                     self.step_dollar_expansion(false)?;
                 } else {
                     let _ = self.next_char();

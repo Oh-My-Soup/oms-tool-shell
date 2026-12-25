@@ -1,7 +1,6 @@
 //! Async process stream readers, draining helpers, and background/service event loops.
 
 use std::{
-    borrow::Cow,
     process::ExitStatus,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -15,14 +14,16 @@ use tokio::{
 };
 
 use super::{
-    JobKey, JobStatus, ManagedProcess, ShellJobController, StreamingProcessOutcome, lock_str,
+    JobKey, JobStatus, ManagedProcess, ShellJobController, StreamingProcessOutcome,
+    exit_drain::{DrainStep, ExitDrain},
+    lock_str,
     probes::{
         DEFAULT_READINESS_POLL_MS, RegexLineMatcher, ServiceReadinessSpec, ServiceReadinessStatus,
         probe_tcp_once,
     },
 };
 use crate::{
-    output_sink::{OutputRedactor, OutputSink, OutputSinkConfig},
+    output_sink::{OutputSink, OutputSinkConfig, TextStream, truncate_head_utf8},
     pipe_streams::{PipeStreamKind, PipeStreams},
     session::{CapturedSessionState, SessionStateCapture},
 };
@@ -84,10 +85,38 @@ const STREAM_READ_CHUNK_BYTES: usize = 8 * 1024;
 /// Grace window to drain remaining pipe bytes after a child process exits.
 const STREAM_DRAIN_WINDOW: Duration = Duration::from_millis(200);
 
+/// Longest part of a command that names the producer of a stream.
+const MAX_PRODUCER_LABEL_BYTES: usize = 512;
+
+/// Longest part of an output line that shows by what a service became ready.
+const MAX_READY_LINE_BYTES: usize = 512;
+
 #[derive(Clone, Copy)]
 pub(super) enum StreamOrigin {
     Stdout,
     Stderr,
+}
+
+/// One matcher per stream, because the lines of both can arrive in turns.
+struct ReadinessMatchers {
+    stdout: RegexLineMatcher,
+    stderr: RegexLineMatcher,
+}
+
+impl ReadinessMatchers {
+    fn new(regex: Regex) -> Self {
+        Self {
+            stdout: RegexLineMatcher::new(regex.clone()),
+            stderr: RegexLineMatcher::new(regex),
+        }
+    }
+
+    fn push_text(&mut self, origin: StreamOrigin, text: &str) -> Option<&str> {
+        match origin {
+            StreamOrigin::Stdout => self.stdout.push_text(text),
+            StreamOrigin::Stderr => self.stderr.push_text(text),
+        }
+    }
 }
 
 pub(super) struct StreamChunkMsg {
@@ -122,13 +151,15 @@ impl StreamHandles {
         command: &str,
         stream_ring_bytes: usize,
     ) -> Result<Self, SdkError> {
+        // Every result lists the streams, so a long command must not be repeated in full.
+        let producer = truncate_head_utf8(command, MAX_PRODUCER_LABEL_BYTES);
         let streams = PipeStreams::new(job_id, stream_ring_bytes);
         let stdout_id =
-            streams.register_stream(PipeStreamKind::Stdout, "stdout", command, "stdout")?;
+            streams.register_stream(PipeStreamKind::Stdout, "stdout", producer, "stdout")?;
         let stderr_id =
-            streams.register_stream(PipeStreamKind::Stderr, "stderr", command, "stderr")?;
+            streams.register_stream(PipeStreamKind::Stderr, "stderr", producer, "stderr")?;
         let combined_id =
-            streams.register_stream(PipeStreamKind::Combined, "combined", command, "output")?;
+            streams.register_stream(PipeStreamKind::Combined, "combined", producer, "output")?;
         Ok(Self {
             streams,
             stdout_id,
@@ -136,14 +167,25 @@ impl StreamHandles {
             combined_id,
         })
     }
+
+    /// Show the recorder a NUL byte, by which it tells binary output. Text has none left.
+    fn mark_binary(&self, origin: StreamOrigin) {
+        let stream_id = match origin {
+            StreamOrigin::Stdout => self.stdout_id,
+            StreamOrigin::Stderr => self.stderr_id,
+        };
+        self.streams.push_bytes(stream_id, &[0]);
+        self.streams.push_bytes(self.combined_id, &[0]);
+    }
 }
 
 pub(super) struct StreamBuffers {
     pub(super) combined: OutputSink,
     pub(super) stdout: OutputSink,
     pub(super) stderr: OutputSink,
-    stdout_redactor: Option<Box<dyn OutputRedactor>>,
-    stderr_redactor: Option<Box<dyn OutputRedactor>>,
+    /// `None` once the stream has ended.
+    stdout_text: Option<TextStream>,
+    stderr_text: Option<TextStream>,
     pub(super) stdout_bytes: u64,
     pub(super) stderr_bytes: u64,
 }
@@ -151,56 +193,48 @@ pub(super) struct StreamBuffers {
 impl StreamBuffers {
     pub(super) fn new(combined_cfg: OutputSinkConfig) -> Self {
         let stream_cap = combined_cfg.inline_max_bytes;
-        let stdout_redactor = combined_cfg
-            .redactor
-            .as_deref()
-            .map(OutputRedactor::new_stream);
-        let stderr_redactor = combined_cfg
-            .redactor
-            .as_deref()
-            .map(OutputRedactor::new_stream);
+        let redactor = combined_cfg.redactor.clone();
+        let new_text = || Some(TextStream::new(redactor.as_deref()));
+        let (stdout_text, stderr_text) = (new_text(), new_text());
         Self {
             combined: OutputSink::new(combined_cfg),
             stdout: OutputSink::new(plain_stream_sink_config(stream_cap)),
             stderr: OutputSink::new(plain_stream_sink_config(stream_cap)),
-            stdout_redactor,
-            stderr_redactor,
+            stdout_text,
+            stderr_text,
             stdout_bytes: 0,
             stderr_bytes: 0,
         }
     }
 
-    /// Redact `msg` on its own stream redactor BEFORE combining stdout and stderr so secrets
-    /// split across pipe reads are scrubbed even when the other stream interleaves (`CS-55`).
-    pub(super) fn ingest<'a>(
-        &mut self,
-        msg: &'a StreamChunkMsg,
-        handles: &StreamHandles,
-    ) -> Cow<'a, [u8]> {
-        let redacted = match msg.origin {
-            StreamOrigin::Stdout => match self.stdout_redactor.as_mut() {
-                Some(redactor) => Cow::Owned(redactor.push_chunk(&msg.bytes)),
-                None => Cow::Borrowed(msg.bytes.as_slice()),
-            },
-            StreamOrigin::Stderr => match self.stderr_redactor.as_mut() {
-                Some(redactor) => Cow::Owned(redactor.push_chunk(&msg.bytes)),
-                None => Cow::Borrowed(msg.bytes.as_slice()),
-            },
+    /// Turn `msg` into redacted text on its own stream BEFORE combining stdout and stderr so
+    /// secrets, characters, and line breaks split across pipe reads stay whole even when the other
+    /// stream interleaves (`CS-55`).
+    pub(super) fn ingest(&mut self, msg: &StreamChunkMsg, handles: &StreamHandles) -> Vec<u8> {
+        let text_stream = match msg.origin {
+            StreamOrigin::Stdout => self.stdout_text.as_mut(),
+            StreamOrigin::Stderr => self.stderr_text.as_mut(),
         };
-        self.push_redacted(msg.origin, redacted.as_ref(), handles);
+        let Some(text_stream) = text_stream else {
+            return Vec::new();
+        };
+
+        let redacted = text_stream.push(&msg.bytes);
+        self.push_redacted(msg.origin, &redacted, handles);
+        if msg.bytes.contains(&0) {
+            handles.mark_binary(msg.origin);
+        }
         redacted
     }
 
     /// Flush any trailing bytes held back by the per-stream redactors before closing streams or
     /// reading final previews. Safe to call more than once.
     pub(super) fn finish_redactors(&mut self, handles: &StreamHandles) {
-        if let Some(redactor) = self.stdout_redactor.take() {
-            let tail = redactor.finish();
-            self.push_redacted(StreamOrigin::Stdout, &tail, handles);
+        if let Some(text_stream) = self.stdout_text.take() {
+            self.push_redacted(StreamOrigin::Stdout, &text_stream.finish(), handles);
         }
-        if let Some(redactor) = self.stderr_redactor.take() {
-            let tail = redactor.finish();
-            self.push_redacted(StreamOrigin::Stderr, &tail, handles);
+        if let Some(text_stream) = self.stderr_text.take() {
+            self.push_redacted(StreamOrigin::Stderr, &text_stream.finish(), handles);
         }
     }
 
@@ -240,6 +274,8 @@ fn plain_stream_sink_config(inline_max_bytes: usize) -> OutputSinkConfig {
     }
 }
 
+/// Read `reader` to its end. After the call has its result, the rest is read and discarded, so that
+/// a background process that goes on writing is not stopped by a closed pipe.
 pub(super) fn spawn_stream_reader<R>(
     mut reader: R,
     origin: StreamOrigin,
@@ -250,25 +286,18 @@ where
 {
     tokio::spawn(async move {
         let mut buf = vec![0_u8; STREAM_READ_CHUNK_BYTES];
+        let mut is_collected = true;
         loop {
-            match reader.read(&mut buf).await {
+            let count = match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    let Some(slice) = buf.get(..count) else {
-                        break;
-                    };
-                    if sender
-                        .send(StreamChunkMsg {
-                            origin,
-                            bytes: slice.to_vec(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                Ok(count) => count,
+            };
+            if !is_collected {
+                continue;
             }
+
+            let bytes = buf.get(..count).unwrap_or_default().to_vec();
+            is_collected = sender.send(StreamChunkMsg { origin, bytes }).await.is_ok();
         }
     })
 }
@@ -285,35 +314,32 @@ pub(super) fn abort_readers(
     }
 }
 
+/// Wait for the readers to see the end of the output. Returns whether they did. A background process
+/// can keep the pipe open for as long as it runs, and its reader then goes on without the call.
 pub(super) async fn wait_readers(
     stdout_reader: Option<tokio::task::JoinHandle<()>>,
     stderr_reader: Option<tokio::task::JoinHandle<()>>,
 ) -> bool {
     let mut complete = true;
     for handle in [stdout_reader, stderr_reader].into_iter().flatten() {
-        if tokio::time::timeout(STREAM_DRAIN_WINDOW, handle)
-            .await
-            .is_err()
-        {
-            complete = false;
-        }
+        let ended = tokio::time::timeout(STREAM_DRAIN_WINDOW, handle).await;
+        complete &= ended.is_ok();
     }
     complete
 }
 
+/// Collect the output that a finished process left behind. Returns whether all of it was seen.
 pub(super) async fn drain_remaining_chunks(
     chunk_rx: &mut mpsc::Receiver<StreamChunkMsg>,
     handles: &StreamHandles,
     buffers: &mut StreamBuffers,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + STREAM_DRAIN_WINDOW;
+    let mut drain = ExitDrain::new(STREAM_DRAIN_WINDOW);
     loop {
-        match tokio::time::timeout_at(deadline, chunk_rx.recv()).await {
-            Ok(Some(msg)) => {
-                drop(buffers.ingest(&msg, handles));
-            }
-            Ok(None) => return true,
-            Err(_) => return false,
+        match drain.next(chunk_rx).await {
+            DrainStep::Chunk(msg) => drop(buffers.ingest(&msg, handles)),
+            DrainStep::Closed => return true,
+            DrainStep::WindowOver => return false,
         }
     }
 }
@@ -396,12 +422,14 @@ pub(super) fn spawn_promoted_background_task(
             }
         };
 
+        let mut output_incomplete = false;
         if matches!(stop_status, JobStatus::Cancelled | JobStatus::TimedOut) {
             drop(process.kill_and_reap().await);
             abort_readers(stdout_reader, stderr_reader);
         } else if !pipes_closed {
-            let _drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
-            let _readers = wait_readers(stdout_reader, stderr_reader).await;
+            let drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
+            let readers_done = wait_readers(stdout_reader, stderr_reader).await;
+            output_incomplete = !(drained && readers_done);
         }
         // Drop the child/sandbox BEFORE cleaning up any unsandboxed state file so the child's
         // EXIT trap cannot recreate the temp file after cleanup.
@@ -412,7 +440,14 @@ pub(super) fn spawn_promoted_background_task(
         let summary = buffers.combined.finish();
         let artifact = summary.to_tool_artifact();
         if let Some(ctrl) = controller.upgrade() {
-            ctrl.complete_job(&job_key, instance_id, stop_status, summary, artifact);
+            ctrl.complete_job(
+                &job_key,
+                instance_id,
+                stop_status,
+                output_incomplete,
+                summary,
+                artifact,
+            );
         }
     });
 }
@@ -441,9 +476,9 @@ pub(super) fn spawn_named_service_task(
 ) {
     tokio::spawn(async move {
         let mut buffers = StreamBuffers::new(sink_config);
-        let mut regex_matcher = compiled_regex.map(RegexLineMatcher::new);
+        let mut regex_matchers = compiled_regex.map(ReadinessMatchers::new);
         let tcp_probe = readiness.as_ref().and_then(|spec| spec.tcp_port.clone());
-        let mut regex_ready = regex_matcher.is_none();
+        let mut regex_ready = regex_matchers.is_none();
         let mut tcp_ready = tcp_probe.is_none();
         let mut readiness_resolved = readiness.is_none();
         let mut readiness_details: Vec<String> = Vec::new();
@@ -536,11 +571,12 @@ pub(super) fn spawn_named_service_task(
                             *lock_str(&preview) = buffers.combined.preview();
 
                             if !readiness_resolved && !regex_ready && !redacted.is_empty() {
-                                let lossy = String::from_utf8_lossy(redacted.as_ref());
-                                let sanitized = sanitize_terminal_text(&lossy);
-                                if let Some(matcher) = &mut regex_matcher {
-                                    if let Some(line) = matcher.push_text(&sanitized) {
+                                let text = String::from_utf8_lossy(&redacted);
+                                if let Some(matchers) = &mut regex_matchers {
+                                    if let Some(line) = matchers.push_text(msg.origin, &text) {
                                         regex_ready = true;
+                                        // Every result about the service repeats this line.
+                                        let line = truncate_head_utf8(line, MAX_READY_LINE_BYTES);
                                         readiness_details.push(format!(
                                             "matched output line: {line}"
                                         ));
@@ -570,17 +606,21 @@ pub(super) fn spawn_named_service_task(
             }
         };
 
+        let mut output_incomplete = false;
         if matches!(final_status, JobStatus::Cancelled | JobStatus::TimedOut) {
             drop(process.kill_and_reap().await);
             abort_readers(stdout_reader, stderr_reader);
         } else if !pipes_closed {
-            let _drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
-            let _readers = wait_readers(stdout_reader, stderr_reader).await;
+            let drained = drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
+            let readers_done = wait_readers(stdout_reader, stderr_reader).await;
+            output_incomplete = !(drained && readers_done);
         }
         // Drop the process and any sandbox `TempDir` before finalizing records.
         drop(process);
         buffers.finish_redactors(&handles);
         handles.streams.close_all();
+        // Without a controller nobody reads the summary, but this also completes the spill file.
+        let summary = buffers.combined.finish();
         if let Some(ctrl) = controller.upgrade() {
             if !readiness_resolved {
                 ctrl.set_readiness(
@@ -592,9 +632,15 @@ pub(super) fn spawn_named_service_task(
                     final_status.clone(),
                 );
             }
-            let summary = buffers.combined.finish();
             let artifact = summary.to_tool_artifact();
-            ctrl.complete_job(&job_key, instance_id, final_status, summary, artifact);
+            ctrl.complete_job(
+                &job_key,
+                instance_id,
+                final_status,
+                output_incomplete,
+                summary,
+                artifact,
+            );
         }
         readiness_notify.notify_waiters();
     });
@@ -604,7 +650,10 @@ pub(super) fn spawn_named_service_task(
 mod tests {
     use std::fs;
 
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
+    use crate::output_sink::OutputRedactor;
 
     #[derive(Clone)]
     struct LiteralTestRedactor {
@@ -661,6 +710,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_background_process_can_go_on_writing_after_the_result() {
+        let (mut background_process, pipe) = tokio::io::duplex(64);
+        let (chunk_tx, chunk_rx) = mpsc::channel(1);
+        let reader = spawn_stream_reader(pipe, StreamOrigin::Stdout, chunk_tx);
+
+        assert!(!wait_readers(Some(reader), None).await);
+        drop(chunk_rx);
+
+        let writes = background_process.write_all(&[b'x'; 1024]);
+        let written = tokio::time::timeout(Duration::from_secs(5), writes).await;
+        assert!(matches!(written, Ok(Ok(()))), "{written:?}");
+    }
+
+    #[test]
+    fn readiness_lines_of_one_stream_are_not_mixed_with_the_other() {
+        let regex = Regex::new("^READY$").expect("regex");
+        let mut matchers = ReadinessMatchers::new(regex);
+        assert_eq!(matchers.push_text(StreamOrigin::Stdout, "REA"), None);
+        assert_eq!(matchers.push_text(StreamOrigin::Stderr, "DY\n"), None);
+        assert_eq!(
+            matchers.push_text(StreamOrigin::Stdout, "DY\n"),
+            Some("READY")
+        );
+    }
+
+    #[test]
+    fn characters_and_line_breaks_split_between_reads_stay_whole() {
+        let handles = StreamHandles::create("job", "serve", 1024).expect("handles");
+        let mut buffers = StreamBuffers::new(OutputSinkConfig::default());
+        let mut text = Vec::new();
+        for bytes in [&b"pr\xc3"[..], b"\xaat\r", b"\nnext\n"] {
+            let msg = StreamChunkMsg {
+                origin: StreamOrigin::Stdout,
+                bytes: bytes.to_vec(),
+            };
+            text.extend(buffers.ingest(&msg, &handles));
+        }
+        assert_eq!(text, "pr\u{ea}t\nnext\n".as_bytes());
+
+        let page = handles.streams.read_lines(handles.stdout_id, 1, 10);
+        assert_eq!(page.expect("stream").lines, ["pr\u{ea}t", "next"]);
+    }
+
     #[test]
     fn stream_buffers_redacts_split_secret_across_interleaved_stderr_before_combining() {
         let scratch = tempfile::tempdir().expect("scratch");
@@ -709,7 +802,7 @@ mod tests {
                 bytes: bytes.to_vec(),
             };
             let emitted = buffers.ingest(&msg, &handles);
-            emitted_progress.extend_from_slice(emitted.as_ref());
+            emitted_progress.extend_from_slice(&emitted);
         }
 
         let outcome = finish_foreground(Some(0), false, false, false, &handles, buffers, None);
@@ -774,5 +867,25 @@ mod tests {
             "stderr={}",
             outcome.stderr
         );
+    }
+
+    #[test]
+    fn redacted_output_is_still_recognized_as_binary() {
+        let config = OutputSinkConfig::default().with_redactor(LiteralTestRedactor::shared(b"key"));
+        let handles = StreamHandles::create("job", "cat image", 1024).expect("handles");
+        let mut buffers = StreamBuffers::new(config);
+        let msg = StreamChunkMsg {
+            origin: StreamOrigin::Stdout,
+            bytes: b"head\0tail".to_vec(),
+        };
+        drop(buffers.ingest(&msg, &handles));
+
+        let is_binary = |stream_id| {
+            let page = handles.streams.read_lines(stream_id, 1, 1);
+            page.expect("stream").binary
+        };
+        assert!(is_binary(handles.stdout_id));
+        assert!(is_binary(handles.combined_id));
+        assert!(!is_binary(handles.stderr_id));
     }
 }

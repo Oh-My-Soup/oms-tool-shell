@@ -1,6 +1,7 @@
 //! Pre-spawn command analysis, authority checks, and policy guards for [`super::ShellTool`].
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -24,7 +25,7 @@ use crate::{
         ApplyPatchPolicy, BashPatternDecision, GitGuardDecision, POSIX_SHELL_PROGRAM_HANDLE,
         ShellCommandAnalysis, ShellRisk, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE,
         analyze_shell_command, detect_apply_patch, detect_blocked_control_chars,
-        detect_persistent_session_hijack, extract_inline_aliases,
+        detect_persistent_session_hijack, evaluated_texts, extract_inline_aliases,
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
@@ -198,7 +199,7 @@ pub(super) fn check_command(
     // 1. Configurable `BashPatternPolicy` (`deny` / `prompt`).
     if let Some(policy) = &config.pattern_policy {
         let decision = policy.evaluate(&input.command, &analysis);
-        apply_stricter_pattern_decision(config, &mut analysis, &mut extra, decision)?;
+        apply_pattern_decision(&mut extra, decision)?;
     }
 
     // 2. Configurable `GitGuardPolicy` guarding destructive git ops.
@@ -302,74 +303,15 @@ pub(super) fn check_command(
     //     Expand any Call-1 inline aliases and re-check all policy guards fail-closed.
     if config.persistent_session {
         let inline_aliases = extract_inline_aliases(&input.command);
-        if !inline_aliases.is_empty() {
-            let inline_expanded = expand_session_aliases(&input.command, &inline_aliases)?;
-            if inline_expanded != input.command {
-                let expanded_analysis = analyze_shell_command(&inline_expanded);
-                if expanded_analysis.is_blocked() {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "refused inline-alias-expanded shell command due to blocked control characters: {}",
-                        expanded_analysis.reasons.join("; ")
-                    )));
-                }
-                merge_shell_analysis(&mut analysis, &expanded_analysis, None);
-                if let Some(policy) = &config.pattern_policy {
-                    let expanded_decision = policy.evaluate(&inline_expanded, &expanded_analysis);
-                    apply_stricter_pattern_decision(
-                        config,
-                        &mut analysis,
-                        &mut extra,
-                        expanded_decision,
-                    )?;
-                }
-                if let GitGuardDecision::Blocked(violation) =
-                    config.git_guard.evaluate(&inline_expanded, working_dir)
-                {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "git guard blocked inline-alias-expanded command: {} ({})",
-                        violation.reason, violation.suggestion
-                    )));
-                }
-                let expanded_patch = detect_apply_patch(&inline_expanded);
-                if expanded_patch.is_apply_patch() {
-                    match config.apply_patch_policy {
-                        ApplyPatchPolicy::Allow => {}
-                        ApplyPatchPolicy::InterceptAdvisory => {
-                            return Err(SdkError::InvalidArgument(
-                                "detected Codex-style `apply_patch` inside inline-alias-expanded command; use the dedicated structured file edit/patch tool instead"
-                                    .to_owned(),
-                            ));
-                        }
-                        ApplyPatchPolicy::Reject => {
-                            return Err(SdkError::CapabilityDenied(
-                                "refused `apply_patch` inside inline-alias-expanded command under configured apply_patch policy"
-                                    .to_owned(),
-                            ));
-                        }
-                    }
-                }
-                match config
-                    .interceptor
-                    .evaluate(&inline_expanded, service_name.is_some())
-                {
-                    ToolRedirectDecision::Pass => {}
-                    ToolRedirectDecision::Advise(matched) => {
-                        let note = format!(
-                            "[advisory: {} (prefer `{}`)]",
-                            matched.message, matched.suggested_tool
-                        );
-                        if !extra.advisories.contains(&note) {
-                            extra.advisories.push(note);
-                        }
-                    }
-                    ToolRedirectDecision::Block(matched) => {
-                        return Err(SdkError::InvalidArgument(format!(
-                            "Blocked: {} (use `{}` instead)",
-                            matched.message, matched.suggested_tool
-                        )));
-                    }
-                }
-            }
+        for expanded in expand_everywhere(&input.command, &inline_aliases)? {
+            check_inline_expansion(
+                config,
+                &mut analysis,
+                &mut extra,
+                &expanded,
+                service_name.is_some(),
+                working_dir,
+            )?;
         }
     }
 
@@ -401,12 +343,7 @@ pub(super) fn check_command(
             }
             if let Some(policy) = &config.pattern_policy {
                 let rewritten_decision = policy.evaluate(&cmd, &rewritten_analysis);
-                apply_stricter_pattern_decision(
-                    config,
-                    &mut analysis,
-                    &mut extra,
-                    rewritten_decision,
-                )?;
+                apply_pattern_decision(&mut extra, rewritten_decision)?;
             }
             if let GitGuardDecision::Blocked(violation) =
                 config.git_guard.evaluate(&cmd, working_dir)
@@ -532,6 +469,76 @@ pub(super) fn check_command(
     })
 }
 
+/// The texts that the shell runs for `command` once `aliases` are replaced in it, as far as they
+/// differ from it. Next to the command itself, these are the texts it passes to `eval` and `trap`.
+fn expand_everywhere(
+    command: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<Vec<String>, SdkError> {
+    if aliases.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut expanded_texts = Vec::new();
+    for text in std::iter::once(command.to_owned()).chain(evaluated_texts(command)) {
+        let expanded = expand_session_aliases(&text, aliases)?;
+        if expanded != text {
+            expanded_texts.push(expanded);
+        }
+    }
+    Ok(expanded_texts)
+}
+
+/// Run all policy guards on a command in which its own aliases were replaced.
+fn check_inline_expansion(
+    config: &ShellToolConfig,
+    analysis: &mut ShellCommandAnalysis,
+    extra: &mut ExtraOutputContext,
+    expanded: &str,
+    is_service: bool,
+    working_dir: Option<&Path>,
+) -> Result<(), SdkError> {
+    let expanded_analysis = analyze_shell_command(expanded);
+    if expanded_analysis.is_blocked() {
+        return Err(SdkError::CapabilityDenied(format!(
+            "refused inline-alias-expanded shell command due to blocked control characters: {}",
+            expanded_analysis.reasons.join("; ")
+        )));
+    }
+    merge_shell_analysis(analysis, &expanded_analysis, None);
+
+    if let Some(policy) = &config.pattern_policy {
+        apply_pattern_decision(extra, policy.evaluate(expanded, &expanded_analysis))?;
+    }
+
+    if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(expanded, working_dir) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "git guard blocked inline-alias-expanded command: {} ({})",
+            violation.reason, violation.suggestion
+        )));
+    }
+
+    if detect_apply_patch(expanded).is_apply_patch() {
+        check_expanded_apply_patch(config.apply_patch_policy)?;
+    }
+
+    apply_tool_redirect(config, extra, is_service, expanded)
+}
+
+fn check_expanded_apply_patch(policy: ApplyPatchPolicy) -> Result<(), SdkError> {
+    match policy {
+        ApplyPatchPolicy::Allow => Ok(()),
+        ApplyPatchPolicy::InterceptAdvisory => Err(SdkError::InvalidArgument(
+            "detected Codex-style `apply_patch` inside inline-alias-expanded command; use the dedicated structured file edit/patch tool instead"
+                .to_owned(),
+        )),
+        ApplyPatchPolicy::Reject => Err(SdkError::CapabilityDenied(
+            "refused `apply_patch` inside inline-alias-expanded command under configured apply_patch policy"
+                .to_owned(),
+        )),
+    }
+}
+
 /// Re-evaluate all security & policy guards against persisted session aliases and functions that
 /// will replay before `checked.effective_command` (fail closed!).
 pub(super) fn check_session_replay(
@@ -582,40 +589,27 @@ pub(super) fn check_session_replay(
     // 2. Expand persisted aliases at command-head positions so split alias+arg attacks
     //    (e.g. `alias gp='git push'` followed by `gp --force`) are caught!
     let expanded_command = expand_session_aliases(&checked.effective_command, session.aliases())?;
-    let inline_aliases = extract_inline_aliases(&checked.effective_command);
-    let combined_inline_expanded = if !inline_aliases.is_empty() && !session.aliases().is_empty() {
-        let mut merged_aliases = session.aliases().clone();
-        merged_aliases.extend(inline_aliases);
-        let merged = expand_session_aliases(&checked.effective_command, &merged_aliases)?;
-        (merged != expanded_command).then_some(merged)
-    } else {
-        None
-    };
+    let mut all_aliases = session.aliases().clone();
+    all_aliases.extend(extract_inline_aliases(&checked.effective_command));
+    let mut other_expansions = expand_everywhere(&checked.effective_command, &all_aliases)?;
+    other_expansions.retain(|expanded| *expanded != expanded_command);
+
     let mut expanded_function_bodies: Vec<String> = Vec::new();
-    if !session.aliases().is_empty() {
-        for (_, fn_body) in &function_bodies {
-            if !fn_body.is_empty() {
-                let expanded_body = expand_session_aliases(fn_body, session.aliases())?;
-                if expanded_body != *fn_body {
-                    snippets.push(expanded_body.clone());
-                    expanded_function_bodies.push(expanded_body);
-                }
-            }
-        }
+    for (_, fn_body) in &function_bodies {
+        expanded_function_bodies.extend(expand_everywhere(fn_body, &all_aliases)?);
     }
+    snippets.extend(expanded_function_bodies.iter().cloned());
     let preamble = session.replay_preamble();
     let combined_replay = format!("{preamble}\n{}", checked.effective_command);
     snippets.push(expanded_command.clone());
-    if let Some(merged) = &combined_inline_expanded {
-        snippets.push(merged.clone());
-    }
+    snippets.extend(other_expansions.iter().cloned());
     snippets.push(combined_replay);
 
     // 3. Re-run persistent-session integrity guard, built-in security analysis, GitGuardPolicy,
     //    ApplyPatchPolicy, and BashPatternPolicy across every snippet.
     for snippet in [&expanded_command]
         .into_iter()
-        .chain(combined_inline_expanded.iter())
+        .chain(other_expansions.iter())
         .chain(expanded_function_bodies.iter())
     {
         if let Some(reason) = detect_persistent_session_hijack(snippet) {
@@ -664,50 +658,29 @@ pub(super) fn check_session_replay(
 
         if let Some(policy) = &config.pattern_policy {
             let decision = policy.evaluate(snippet, &snippet_analysis);
-            match decision {
-                BashPatternDecision::Deny {
-                    rule_pattern,
-                    matched_segment,
-                } => {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "persisted session replay denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
-                    )));
-                }
-                BashPatternDecision::Prompt {
-                    rule_pattern,
-                    matched_segment,
-                } => {
-                    apply_stricter_pattern_decision(
-                        config,
-                        &mut checked.analysis,
-                        &mut checked.extra,
-                        BashPatternDecision::Prompt {
-                            rule_pattern,
-                            matched_segment,
-                        },
-                    )?;
-                }
-                BashPatternDecision::Unmatched => {}
-            }
+            apply_pattern_decision(&mut checked.extra, decision)?;
         }
     }
 
     // 4. Re-run tool-redirection interceptor when alias expansion changed the command AND across
     //    every persisted function body (including alias-expanded bodies) so persisted functions
     //    cannot bypass `ToolRedirectPolicy::Block`.
+    let is_service = checked.service_name.is_some();
+    let mut redirect =
+        |text: &str| apply_tool_redirect(config, &mut checked.extra, is_service, text);
     if expanded_command != checked.effective_command {
-        apply_tool_redirect(config, checked, &expanded_command)?;
+        redirect(&expanded_command)?;
     }
-    if let Some(merged) = &combined_inline_expanded {
-        apply_tool_redirect(config, checked, merged)?;
+    for expanded in &other_expansions {
+        redirect(expanded)?;
     }
     for (_, fn_body) in &function_bodies {
         if !fn_body.is_empty() {
-            apply_tool_redirect(config, checked, fn_body)?;
+            redirect(fn_body)?;
         }
     }
     for expanded_body in &expanded_function_bodies {
-        apply_tool_redirect(config, checked, expanded_body)?;
+        redirect(expanded_body)?;
     }
 
     Ok(())
@@ -715,21 +688,19 @@ pub(super) fn check_session_replay(
 
 fn apply_tool_redirect(
     config: &ShellToolConfig,
-    checked: &mut CheckedCommand,
+    extra: &mut ExtraOutputContext,
+    is_service: bool,
     command: &str,
 ) -> Result<(), SdkError> {
-    match config
-        .interceptor
-        .evaluate(command, checked.service_name.is_some())
-    {
+    match config.interceptor.evaluate(command, is_service) {
         ToolRedirectDecision::Pass => Ok(()),
         ToolRedirectDecision::Advise(matched) => {
             let note = format!(
                 "[advisory: {} (prefer `{}`)]",
                 matched.message, matched.suggested_tool
             );
-            if !checked.extra.advisories.contains(&note) {
-                checked.extra.advisories.push(note);
+            if !extra.advisories.contains(&note) {
+                extra.advisories.push(note);
             }
             Ok(())
         }
@@ -781,55 +752,31 @@ fn merge_shell_analysis(
     }
 }
 
-/// Apply `incoming` [`BashPatternDecision`] monotonically on top of `extra.pattern_decision`:
-/// `Deny > Prompt > Unmatched` (a prior `Prompt` is never weakened).
+/// Refuse a command that a [`BashPatternDecision`] denies or wants the user to confirm.
 ///
-/// Under `automatic_approval`, a `Prompt` match fails closed (`CS-34`) because no interactive
-/// approval dialog can be presented to the user.
-fn apply_stricter_pattern_decision(
-    config: &ShellToolConfig,
-    analysis: &mut ShellCommandAnalysis,
+/// The runtime decides whether to ask before a tool runs, from the capabilities of the call, and
+/// may answer from an earlier approval. A tool can neither ask the user itself nor demand that the
+/// runtime does so, so a `prompt` rule can only be honored by not running the command.
+fn apply_pattern_decision(
     extra: &mut ExtraOutputContext,
     incoming: BashPatternDecision,
 ) -> Result<(), SdkError> {
-    match incoming {
+    match &incoming {
         BashPatternDecision::Deny {
             rule_pattern,
             matched_segment,
-        } => {
-            return Err(SdkError::CapabilityDenied(format!(
-                "shell command denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
-            )));
-        }
+        } => Err(SdkError::CapabilityDenied(format!(
+            "shell command denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
+        ))),
         BashPatternDecision::Prompt {
             rule_pattern,
             matched_segment,
-        } => {
-            if config.automatic_approval {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "shell command matched pattern prompt rule `{rule_pattern}` (matched `{matched_segment}`), which cannot run under automatic_approval"
-                )));
-            }
-            analysis.requires_explicit_prompt = true;
-            let reason = format!("matched pattern prompt rule `{rule_pattern}`");
-            if !analysis.reasons.contains(&reason) {
-                analysis.reasons.push(reason);
-            }
-            if !matches!(
-                extra.pattern_decision,
-                Some(BashPatternDecision::Prompt { .. })
-            ) {
-                extra.pattern_decision = Some(BashPatternDecision::Prompt {
-                    rule_pattern,
-                    matched_segment,
-                });
-            }
-        }
+        } => Err(SdkError::CapabilityDenied(format!(
+            "shell command matched pattern prompt rule `{rule_pattern}` (matched `{matched_segment}`). It was not run, because this tool cannot ask the user about a single command, with or without automatic_approval. The user can run it, or change the rule."
+        ))),
         BashPatternDecision::Unmatched => {
-            if extra.pattern_decision.is_none() {
-                extra.pattern_decision = Some(BashPatternDecision::Unmatched);
-            }
+            extra.pattern_decision = Some(incoming);
+            Ok(())
         }
     }
-    Ok(())
 }

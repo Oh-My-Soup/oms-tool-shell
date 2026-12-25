@@ -482,12 +482,71 @@ fn expands_aliases_in_bash_append_assignment_coproc_and_function_compound_heads(
         ),
         // Non-head argument words must remain unexpanded.
         ("echo then gp", "echo then gp"),
-        ("coproc echo gp", "coproc echo gp"),
     ] {
         assert_eq!(
             expand_session_aliases(input, &aliases).expect("expand bash command-head form"),
             expected,
             "input={input:?}"
+        );
+    }
+}
+
+/// Bash 5.2 expands `gp` in every command here, apart from the `${ ...; }` form, which needs 5.3.
+#[test]
+fn fails_closed_where_names_and_globs_hide_an_alias_position() {
+    let aliases = make_aliases(&[("gp", "git push"), ("ob", "{")]);
+    for command in [
+        "coproc echo gp",
+        "coproc -- gp --force origin main",
+        "coproc ./x gp --force origin main",
+        "coproc time gp --force origin main",
+        "coproc MYP X=1 gp --force origin main",
+        "coproc \"MYP\" { gp --force origin main; }",
+        "coproc M\"YP\" { gp --force origin main; }",
+        "coproc $name gp --force origin main",
+        "coproc MYP ob gp --force origin main; }",
+        "myfn() ob gp --force origin main; }; myfn",
+        "function myfn ob gp --force origin main; }; myfn",
+        "case a in @(a|b)) gp --force origin main ;; esac",
+        "case a in a|@(b)) gp --force origin main ;; esac",
+        "case a in !(b)) gp --force origin main ;; esac",
+        "echo \"$( case a in @(a|b)) true; gp --force origin main ;; esac )\"",
+        "X=@(a) gp --force origin main",
+        "X=!(a) gp --force origin main",
+        ">@(a) gp --force origin main",
+        "true $[ '$(gp --force origin main)' ]",
+        "echo \"$[ '$(gp --force origin main)' ]\"",
+        "a=($[ '$(gp --force origin main)' ])",
+        "cat <<X\n$[ '$(gp --force origin main)' ]\nX",
+        "echo ${ gp --force origin main; }",
+        "echo \"${| gp --force origin main; }\"",
+    ] {
+        let refused = expand_session_aliases(command, &aliases);
+        assert!(
+            matches!(refused, Err(SdkError::CapabilityDenied(_))),
+            "command={command:?}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn expands_aliases_next_to_syntax_that_only_resembles_a_refused_one() {
+    let aliases = make_aliases(&[("gp", "git push")]);
+    for (command, expected) in [
+        ("if !(gp); then :; fi", "if !(git push); then :; fi"),
+        (
+            "case a in (a|b) gp;; esac",
+            "case a in (a|b) git push;; esac",
+        ),
+        ("coproc MYP { gp; }", "coproc MYP { git push; }"),
+        ("echo a* ?b; gp", "echo a* ?b; git push"),
+        ("echo ${x} $((1)); gp", "echo ${x} $((1)); git push"),
+        ("f() { gp; }", "f() { git push; }"),
+        ("f()\n{ gp; }", "f()\n{ git push; }"),
+    ] {
+        assert_eq!(
+            expand_session_aliases(command, &aliases).expect("supported syntax"),
+            expected
         );
     }
 }

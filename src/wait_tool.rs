@@ -27,7 +27,7 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
-use self::output::{WaitOutputSummary, build_wait_output};
+use self::output::{PageEnd, WaitOutputSummary, bound_page, build_wait_output};
 use crate::jobs::{ServiceReadinessStatus, ShellJobController, ShellJobSnapshot, WaitJobState};
 
 /// Canonical tool identifier advertised by [`WaitTool`].
@@ -444,7 +444,7 @@ impl WaitTool {
             .max_lines
             .unwrap_or(DEFAULT_READ_OUTPUT_LINES)
             .clamp(1, MAX_READ_OUTPUT_LINES);
-        let page = match input.from_line {
+        let mut page = match input.from_line {
             Some(from_line) => {
                 streams.read_lines(input.stream.stream_id(), from_line.max(1), max_lines)
             }
@@ -456,6 +456,11 @@ impl WaitTool {
                 input.stream.as_str()
             ))
         })?;
+        let keep = match input.from_line {
+            Some(_) => PageEnd::First,
+            None => PageEnd::Last,
+        };
+        let is_cut = bound_page(&mut page, keep);
         let mut rendered = format!(
             "Job `{}` [{:?}] stream={} lines={}-{} of {}",
             snapshot.job_id,
@@ -473,6 +478,11 @@ impl WaitTool {
             rendered.push('\n');
             rendered.push_str(&page.lines.join("\n"));
         }
+        if is_cut {
+            rendered.push_str(
+                "\n[the page was too large, so it has fewer lines; read others with `from_line`]",
+            );
+        }
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: rendered }],
             details_json: serde_json::json!({
@@ -481,6 +491,7 @@ impl WaitTool {
                 "status": snapshot.status,
                 "stream": input.stream.as_str(),
                 "page": page,
+                "page_cut": is_cut,
             }),
             is_error: false,
             artifacts: Vec::new(),
@@ -707,7 +718,8 @@ impl Tool for WaitTool {
                 .iter()
                 .any(|state| is_pending_for_target(state, input.wait_for));
 
-            if any_matched && !any_still_pending {
+            // Another `wait` may have reported the last job already, so a match is not required.
+            if !any_still_pending {
                 break;
             }
             if any_matched && first_settled_at.is_none() {

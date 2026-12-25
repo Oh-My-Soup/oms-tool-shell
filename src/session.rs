@@ -11,13 +11,14 @@ mod store;
 pub(crate) mod workspace_path;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
     path::{Path, PathBuf},
 };
 
 use oms_contracts::{BranchId, SessionId};
-use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary};
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -36,13 +37,13 @@ pub use self::{
 use self::{
     env_guard::{is_code_loading_env_var, is_ephemeral_env_var, is_sandbox_protected_env_var},
     replay::validate_function_definition,
-    snapshot::{
-        extract_posix_function_definitions, extract_unset_function_names, generate_snapshot_nonce,
-        parse_state_snapshot,
-    },
+    snapshot::{extract_posix_function_definitions, generate_snapshot_nonce, parse_state_snapshot},
     workspace_path::map_workspace_path_error,
 };
-use crate::{policy::detect_blocked_control_chars, sandbox::ShellSandbox};
+use crate::{
+    policy::{detect_blocked_control_chars, unset_function_names},
+    sandbox::ShellSandbox,
+};
 
 /// Default maximum total UTF-8 byte length of the replayed alias and function preamble
 /// prepended to each shell command (16 KiB — comfortably under Linux's 128 KiB single-argument
@@ -128,7 +129,7 @@ pub struct StateUpdateReport {
     pub omitted_functions: Vec<String>,
 }
 
-const MAX_STATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// RAII handle to a single invocation's session state capture file and per-invocation marker nonce.
 ///
@@ -177,16 +178,27 @@ impl SessionStateCapture {
         &self.nonce
     }
 
-    /// Read the captured state file into memory (bounded to `MAX_STATE_FILE_BYTES`) before its
-    /// backing `TempDir` or `TempPath` is dropped.
-    pub(crate) fn read_bounded(&self) -> Option<String> {
-        let path = self.path();
-        let meta = fs::metadata(path).ok()?;
-        if meta.len() > MAX_STATE_FILE_BYTES {
-            return None;
-        }
-        fs::read_to_string(path).ok()
+    /// Read the captured state before the backing `TempDir` or `TempPath` is dropped.
+    pub(crate) fn read(&self) -> Option<CapturedSessionState> {
+        Some(CapturedSessionState {
+            raw: read_state_file(self.path())?,
+            nonce: self.nonce.clone(),
+        })
     }
+}
+
+/// Read a state file of at most [`MAX_STATE_FILE_BYTES`]. The command knows its path and can put
+/// something else there, such as a link to a device that never ends, so only a regular file counts.
+fn read_state_file(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let directory = ConfinedRoot::open(path.parent()?).ok()?;
+    let read = directory
+        .read_file_bounded(name, MAX_STATE_FILE_BYTES)
+        .ok()?;
+    if read.truncated {
+        return None;
+    }
+    String::from_utf8(read.bytes).ok()
 }
 
 /// Captured raw state snapshot plus the exact per-invocation marker nonce expected by the parser.
@@ -395,10 +407,14 @@ impl ShellSessionState {
                 "refused unsetting protected environment variable `{name}`"
             )));
         }
-        self.exported_env.remove(name);
-        if self.unset_env.len() < self.limits.max_env_vars {
-            self.unset_env.insert(name.to_owned());
+        if !self.unset_env.contains(name) && self.unset_env.len() >= self.limits.max_env_vars {
+            return Err(SdkError::InvalidArgument(format!(
+                "maximum unset environment variables ({}) reached; cannot unset `{name}`",
+                self.limits.max_env_vars
+            )));
         }
+        self.exported_env.remove(name);
+        self.unset_env.insert(name.to_owned());
         Ok(())
     }
 
@@ -620,11 +636,11 @@ impl ShellSessionState {
         // expansion, or restoring persisted aliases so neither persisted functions (such as
         // `trap`, `pwd`, `printf`, `export`, `alias`, `declare`, `typeset`, `true`, `exit`,
         // `shopt`) nor persisted aliases can hijack the wrapper or EXIT trap.
-        script.push_str("__oms_state_file=");
-        script.push_str(&posix_single_quote(&state_file.to_string_lossy()));
-        script.push('\n');
+        //
+        // The function takes the exit code as an argument and holds the path of the state file
+        // itself. A variable for either could be changed by many commands, such as `read` or
+        // `printf -v`, also through a name that is put together at run time.
         script.push_str("__oms_capture_state() {\n");
-        script.push_str("  __oms_ec=$?\n");
         // Keep every wrapper invocation strictly redirected away from user stdout/stderr and strip
         // any user-defined functions shadowing wrapper builtins before capturing state so a
         // hijacked builtin can never leak output to stdout on exit.
@@ -672,24 +688,42 @@ impl ShellSessionState {
         script.push_str("' '");
         script.push_str(nonce_tail);
         script.push_str("'\n");
-        script.push_str("    } > \"$__oms_state_file\" || true\n");
-        script.push_str("    return \"$__oms_ec\"\n");
+        // `>|` also writes to the existing file after `set -C`.
+        script.push_str("    } >| ");
+        script.push_str(&posix_single_quote(&state_file.to_string_lossy()));
+        script.push_str(" || true\n");
+        script.push_str("    return \"$1\"\n");
         script.push_str("  } >/dev/null 2>&1\n");
         script.push_str("}\n");
         // Backslash-escape the trap target so a user-defined alias named `__oms_capture_state`
         // cannot hijack the EXIT trap when `shopt -s expand_aliases` is active.
-        script.push_str("trap '\\__oms_capture_state' EXIT\n");
-        script.push_str(&self.replay_functions_preamble());
+        script.push_str("trap '\\__oms_capture_state \"$?\"' EXIT\n");
+        self.push_restored_command(&mut script, user_command);
+        script
+    }
+
+    /// `user_command` with the aliases and functions of this session, for a process whose own
+    /// changes are not captured.
+    pub(crate) fn restore_before<'a>(&self, user_command: &'a str) -> Cow<'a, str> {
+        if self.aliases.is_empty() && self.functions.is_empty() {
+            return Cow::Borrowed(user_command);
+        }
+
+        let mut script = String::new();
+        self.push_restored_command(&mut script, user_command);
+        Cow::Owned(script)
+    }
+
+    fn push_restored_command(&self, script: &mut String, user_command: &str) {
         // Replay aliases BEFORE enabling `expand_aliases` so restored alias definitions can never
         // trigger alias expansion during preamble replay.
-        script.push_str(&self.replay_aliases_preamble(true));
+        script.push_str(&self.replay_preamble());
         // Enable alias expansion in bash non-interactive shells; harmless no-op in dash/sh.
         script.push_str("command shopt -s expand_aliases 2>/dev/null || command true\n");
         script.push_str(user_command);
         if !user_command.ends_with('\n') {
             script.push('\n');
         }
-        script
     }
 
     /// Parse the captured state file produced by [`Self::wrap_command_for_persistence`] and apply
@@ -702,13 +736,7 @@ impl ShellSessionState {
     ) -> StateUpdateReport {
         let nonce = self.capture_nonce.clone();
         self.capture_nonce = generate_snapshot_nonce();
-        let Ok(meta) = fs::metadata(state_file) else {
-            return self.finish_report(StateUpdateReport::default());
-        };
-        if meta.len() > MAX_STATE_FILE_BYTES {
-            return self.finish_report(StateUpdateReport::default());
-        }
-        let Ok(raw) = fs::read_to_string(state_file) else {
+        let Some(raw) = read_state_file(state_file) else {
             return self.finish_report(StateUpdateReport::default());
         };
         self.apply_captured_state_str(&raw, &nonce, base_env, executed_command)
@@ -760,7 +788,10 @@ impl ShellSessionState {
             }
         }
         for &base_key in base_map.keys() {
-            if !is_ephemeral_env_var(base_key)
+            // `export -p` leaves out names such as `ProgramFiles(x86)`, so their absence there
+            // does not mean that the command unset them.
+            if is_safe_posix_ident(base_key)
+                && !is_ephemeral_env_var(base_key)
                 && !is_sandbox_protected_env_var(base_key)
                 && !is_code_loading_env_var(base_key)
                 && !parsed.env.contains_key(base_key)
@@ -795,8 +826,18 @@ impl ShellSessionState {
         }
 
         // 3. Reconcile aliases within both `max_aliases` and the shared `max_replay_bytes` cap.
-        let mut used_replay_bytes = 0usize;
+        //    Without a function dump, the functions of earlier calls stay and use up their part.
         self.aliases.clear();
+        let unset_functions = if parsed.saw_function_dump {
+            self.functions.clear();
+            Vec::new()
+        } else {
+            unset_function_names(executed_command)
+        };
+        for name in &unset_functions {
+            self.functions.remove(name);
+        }
+        let mut used_replay_bytes = self.replay_preamble_bytes();
         for (name, body) in parsed.aliases {
             if is_reserved_oms_name(&name)
                 || !is_safe_alias_name(&name)
@@ -821,7 +862,6 @@ impl ShellSessionState {
         //    POSIX-script function extraction for shells like `dash` lacking `declare -f`),
         //    strictly enforcing `max_functions`, `max_function_body_bytes`, and `max_replay_bytes`.
         if parsed.saw_function_dump {
-            self.functions.clear();
             for (name, definition) in parsed.functions {
                 if is_reserved_oms_name(&name) || is_reserved_shell_name(&name) {
                     continue;
@@ -844,12 +884,13 @@ impl ShellSessionState {
                 }
             }
         } else {
-            for unset_fn in extract_unset_function_names(executed_command) {
-                self.functions.remove(&unset_fn);
-            }
-            used_replay_bytes = self.replay_preamble_bytes();
             for (name, definition) in extract_posix_function_definitions(executed_command) {
                 if is_reserved_oms_name(&name) || is_reserved_shell_name(&name) {
+                    continue;
+                }
+                // Whether the command removed the function before or after it defined it is unknown.
+                if unset_functions.contains(&name) {
+                    report.omitted_functions.push(name);
                     continue;
                 }
                 if definition.len() > self.limits.max_function_body_bytes
@@ -892,7 +933,7 @@ impl ShellSessionState {
 /// Convert a captured `pwd` line into a native [`PathBuf`], translating MSYS2 (`/c/...`) and
 /// Cygwin (`/cygdrive/c/...`) drive paths on Windows so `fs::symlink_metadata` resolves them.
 fn parse_captured_cwd_for_platform(raw_cwd: &str, windows: bool) -> PathBuf {
-    let trimmed = raw_cwd.trim().trim_end_matches('\r');
+    let trimmed = raw_cwd.trim_end_matches('\r');
     if !windows {
         return PathBuf::from(trimmed);
     }

@@ -59,7 +59,7 @@ fn no_shell() -> bool {
 }
 
 #[tokio::test]
-async fn pattern_policy_denies_before_spawn_and_fails_closed_on_prompt_under_automatic_approval() {
+async fn pattern_policy_refuses_deny_and_prompt_rules_before_spawn() {
     if no_shell() {
         return;
     }
@@ -86,38 +86,29 @@ async fn pattern_policy_denies_before_spawn_and_fails_closed_on_prompt_under_aut
     assert!(matches!(err, SdkError::CapabilityDenied(_)));
     assert!(!marker.exists());
 
-    // Prompt rule elevates `requires_explicit_prompt` when interactive approval is active.
-    let prompted = tool
-        .execute(
-            make_invocation(2, json!({ "command": "echo prompt-me now" })),
-            make_ctx(2),
-        )
-        .await
-        .expect("prompted benign command executes when automatic_approval is false");
-    assert_eq!(prompted.details_json["requires_explicit_prompt"], true);
-    assert_eq!(
-        prompted.details_json["pattern_decision"]["decision"],
-        "prompt"
-    );
-
-    // Under `automatic_approval`, a `Prompt` rule MUST fail closed (`CS-34`) instead of running
-    // without prompting!
+    // The tool cannot ask the user, and the runtime may answer from an earlier approval, so a
+    // `Prompt` rule refuses the command whether or not calls are approved automatically.
     let auto_tool = ShellTool::new(
         shell_config(workspace.path())
             .with_automatic_approval(true)
             .with_pattern_policy(policy),
     );
-    let auto_err = auto_tool
-        .execute(
-            make_invocation(3, json!({ "command": "echo prompt-me now" })),
-            make_ctx(3),
-        )
-        .await
-        .expect_err("prompt rule must fail closed under automatic_approval");
-    assert!(
-        matches!(auto_err, SdkError::CapabilityDenied(ref msg) if msg.contains("automatic_approval")),
-        "{auto_err}"
-    );
+    let prompted_cmd = json!({ "command": format!("echo prompt-me > '{}'", marker.display()) });
+    for tool in [&tool, &auto_tool] {
+        let err = tool
+            .execute(make_invocation(2, prompted_cmd.clone()), make_ctx(2))
+            .await
+            .expect_err("prompt rule must refuse before spawn");
+        assert!(
+            matches!(&err, SdkError::CapabilityDenied(msg) if msg.contains("cannot ask the user")),
+            "{err}"
+        );
+        assert!(!marker.exists());
+        assert!(
+            tool.invocation_capabilities(&prompted_cmd).is_err(),
+            "the runtime must not ask for a call that cannot run"
+        );
+    }
 }
 
 #[tokio::test]
@@ -507,14 +498,14 @@ fn git_guard_inspects_inline_shell_wrappers_fails_closed_at_max_depth_and_catche
 }
 
 #[tokio::test]
-async fn worktree_rewrite_preserves_pattern_prompt_and_rechecks_rewritten_command() {
+async fn worktree_rewrite_keeps_prompt_rules_and_rechecks_the_rewritten_command() {
     if no_shell() {
         return;
     }
     let workspace = tempfile::tempdir().expect("tempdir");
 
-    // 1. `BashPatternPolicy::Prompt` on the original `git worktree add` command must survive
-    //    `WorktreeRewritePolicy::Rewrite` (`requires_explicit_prompt` and reason retained!).
+    // 1. A `Prompt` rule for the original `git worktree add` also applies when that command is
+    //    rewritten.
     let prompt_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
         "git worktree *",
         BashPatternApproval::Prompt,
@@ -524,7 +515,7 @@ async fn worktree_rewrite_preserves_pattern_prompt_and_rechecks_rewritten_comman
             .with_pattern_policy(prompt_policy)
             .with_worktree_rewrite(WorktreeRewritePolicy::rewriting(["echo", "oms"])),
     );
-    let output = tool
+    let prompted = tool
         .execute(
             make_invocation(
                 50,
@@ -533,20 +524,10 @@ async fn worktree_rewrite_preserves_pattern_prompt_and_rechecks_rewritten_comman
             make_ctx(50),
         )
         .await
-        .expect("rewritten prompted command executes");
-    assert_eq!(output.details_json["requires_explicit_prompt"], true);
-    assert_eq!(
-        output.details_json["pattern_decision"]["decision"],
-        "prompt"
-    );
-    let reasons = output.details_json["reasons"]
-        .as_array()
-        .expect("reasons array");
+        .expect_err("a prompt rule for the original command must refuse it");
     assert!(
-        reasons.iter().any(|reason| reason
-            .as_str()
-            .is_some_and(|text| text.contains("git worktree *"))),
-        "original pattern prompt reason must be preserved: {reasons:?}"
+        matches!(&prompted, SdkError::CapabilityDenied(msg) if msg.contains("git worktree *")),
+        "{prompted}"
     );
 
     // 2. A `BashPatternPolicy::Deny` matching the rewritten command must refuse BEFORE spawn!

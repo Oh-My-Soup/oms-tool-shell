@@ -1721,3 +1721,392 @@ async fn interleaved_stdout_and_stderr_spill_redacts_split_secret_before_combini
         "stdout={stdout}"
     );
 }
+
+/// What `output` takes up in an RPC frame, which holds the details as JSON.
+fn frame_bytes(output: &oms_contracts::ToolOutput) -> usize {
+    let details = serde_json::to_vec(&output.details_json).expect("serialize details");
+    output_text(output).len() + details.len()
+}
+
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+#[tokio::test]
+async fn results_with_the_largest_output_fit_into_an_rpc_frame() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let classic = ShellTool::new(shell_config(workspace.path()));
+    let streaming = ShellTool::new(shell_config(workspace.path()).with_output_shaping(1024, 0));
+
+    // A quote takes two bytes in JSON, and a byte that is not UTF-8 takes three as text.
+    for (tool, filler) in [
+        (&classic, "\""),
+        (&classic, "\\377"),
+        (&streaming, "\""),
+        (&streaming, "\\377"),
+    ] {
+        let command = format!("head -c 600000 /dev/zero | tr '\\0' '{filler}'");
+        let output = tool
+            .execute(
+                make_invocation(
+                    SHELL_TOOL_ID,
+                    400,
+                    json!({ "command": command, "max_output_bytes": 524_288 }),
+                ),
+                make_ctx(400),
+            )
+            .await
+            .expect("command runs");
+
+        assert!(output_text(&output).len() > 500_000, "the text stays whole");
+        let size = frame_bytes(&output);
+        assert!(size < MAX_FRAME_BYTES, "filler={filler}: {size} bytes");
+        assert_eq!(output.details_json["truncated"], true);
+        assert_eq!(output.details_json["details_shortened"], true);
+    }
+}
+
+#[tokio::test]
+async fn read_output_pages_stay_below_the_rpc_frame_limit() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_job_controller_config(JobControllerConfig {
+                stream_ring_bytes: 4 * 1024 * 1024,
+                ..JobControllerConfig::default()
+            })
+            .with_auto_background_after(Duration::from_millis(50)),
+    );
+    let wait_tool = WaitTool::new(Arc::clone(shell_tool.job_controller()));
+    let command = "sleep 0.3; head -c 2000000 /dev/zero | tr '\\0' '\"' | fold -w 4000";
+    let promoted = shell_tool
+        .execute(
+            make_invocation(SHELL_TOOL_ID, 410, json!({ "command": command })),
+            make_ctx(410),
+        )
+        .await
+        .expect("promoted");
+    let job_id = promoted.details_json["job_id"].as_str().expect("job_id");
+    let call = async |args: serde_json::Value| {
+        wait_tool
+            .execute(make_invocation(WAIT_TOOL_ID, 411, args), make_ctx(411))
+            .await
+            .expect("wait call")
+    };
+    call(json!({ "job_ids": [job_id], "timeout_ms": 20_000 })).await;
+
+    let read = json!({ "action": "read_output", "job_ids": [job_id], "max_lines": 1000 });
+    let tail = call(read.clone()).await;
+    let mut from_start = read;
+    from_start["from_line"] = json!(1);
+    let first = call(from_start.clone()).await;
+    let line_count = |output: &oms_contracts::ToolOutput| {
+        output.details_json["page"]["lines"]
+            .as_array()
+            .expect("lines")
+            .len() as u64
+    };
+    for output in [&tail, &first] {
+        assert!(line_count(output) > 0);
+        assert!(frame_bytes(output) < MAX_FRAME_BYTES / 2);
+        assert_eq!(output.details_json["page_cut"], true);
+    }
+    let page = &tail.details_json["page"];
+    assert_eq!(
+        page["from_line"].as_u64().expect("from_line") + line_count(&tail) - 1,
+        page["total_lines"].as_u64().expect("total_lines"),
+        "without `from_line`, the last lines are shown"
+    );
+
+    from_start["from_line"] = json!(line_count(&first) + 1);
+    let second = call(from_start).await;
+    assert_eq!(
+        second.details_json["page"]["from_line"],
+        json!(line_count(&first) + 1)
+    );
+    assert!(line_count(&second) > 0);
+}
+
+#[tokio::test]
+async fn a_wait_ends_when_another_one_reported_the_last_job() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(
+        shell_config(workspace.path()).with_auto_background_after(Duration::from_millis(50)),
+    );
+    let wait_tool = WaitTool::new(Arc::clone(shell_tool.job_controller()));
+    shell_tool
+        .execute(
+            make_invocation(SHELL_TOOL_ID, 420, json!({ "command": "sleep 0.5" })),
+            make_ctx(420),
+        )
+        .await
+        .expect("promoted");
+
+    let started = Instant::now();
+    let wait = |call_id: u64| {
+        wait_tool.execute(
+            make_invocation(WAIT_TOOL_ID, call_id, json!({ "timeout_ms": 20_000 })),
+            make_ctx(call_id),
+        )
+    };
+    let (first, second) = tokio::join!(wait(421), wait(422));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    for output in [first, second] {
+        let output = output.expect("wait succeeds");
+        assert_eq!(output.details_json["timed_out"], false);
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_controller_completes_the_spill_file_of_a_service() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_background_jobs(true)
+            .with_scratch_dir(scratch.path())
+            .with_output_redactor(sample_redactor()),
+    );
+    // The redactor holds back the end, because it could be the start of a secret.
+    let command = "printf '%0300d\\n' 0; printf 'last SECRET_KEY'; echo up >&2; sleep 30";
+    tool.execute(
+        make_invocation(
+            SHELL_TOOL_ID,
+            430,
+            json!({
+                "command": command,
+                "name": "spilling",
+                "ready": { "log": "up" },
+                "max_output_bytes": 64
+            }),
+        ),
+        make_ctx(430),
+    )
+    .await
+    .expect("service starts");
+    drop(tool);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let spilled: String = fs::read_dir(scratch.path())
+            .expect("read scratch")
+            .map(|entry| fs::read_to_string(entry.expect("entry").path()).expect("read spill"))
+            .collect();
+        if spilled.contains("SECRET_KEY") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "incomplete spill: {spilled}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_process_that_never_stops_writing_does_not_hold_up_the_result() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_output_shaping(128, 0)
+            // Redaction makes reading slower than writing, so the output never runs dry.
+            .with_output_redactor(sample_redactor()),
+    );
+    let call = tool.execute(
+        make_invocation(
+            SHELL_TOOL_ID,
+            440,
+            json!({ "command": "yes & exit 0", "timeout_ms": 5_000 }),
+        ),
+        make_ctx(440),
+    );
+    let output = tokio::time::timeout(Duration::from_secs(20), call)
+        .await
+        .expect("the call must end although the output never does")
+        .expect("command runs");
+    assert_eq!(output.details_json["exit_code"], 0);
+    assert_eq!(output.details_json["output_incomplete"], true);
+}
+
+#[tokio::test]
+async fn a_secret_that_terminal_sequences_interrupt_is_redacted() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_output_shaping(1024, 0)
+            .with_output_redactor(sample_redactor()),
+    );
+    // As `grep --color KEY` prints it.
+    let command = "printf 'token=SECRET_\\033[1mKEY\\033[0m_999\\n'";
+    let output = tool
+        .execute(
+            make_invocation(SHELL_TOOL_ID, 450, json!({ "command": command })),
+            make_ctx(450),
+        )
+        .await
+        .expect("command runs");
+    assert_eq!(output_text(&output), "token=[REDACTED]\n");
+    assert_eq!(output.details_json["stdout"], "token=[REDACTED]\n");
+}
+
+#[tokio::test]
+async fn commands_go_on_in_the_background_only_if_the_host_enabled_it() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let threshold = Duration::from_millis(50);
+    let controller = JobControllerConfig {
+        default_auto_background_after: Some(threshold),
+        ..JobControllerConfig::default()
+    };
+    let config = || shell_config(workspace.path());
+    for (call_id, config, is_background) in [
+        (
+            460,
+            config()
+                .with_auto_background_after(threshold)
+                .with_background_jobs(false),
+            false,
+        ),
+        (
+            461,
+            config()
+                .with_job_controller_config(controller.clone())
+                .with_output_shaping(128, 0),
+            false,
+        ),
+        (
+            462,
+            config()
+                .with_job_controller_config(controller.clone())
+                .with_background_jobs(true),
+            true,
+        ),
+    ] {
+        let output = ShellTool::new(config)
+            .execute(
+                make_invocation(SHELL_TOOL_ID, call_id, json!({ "command": "sleep 0.5" })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect("command runs");
+        let went_on = output.details_json.get("job_id").is_some();
+        assert_eq!(went_on, is_background, "{}", output.details_json);
+    }
+}
+
+#[tokio::test]
+async fn a_service_can_use_the_functions_and_aliases_of_the_session() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_background_jobs(true),
+    );
+    let run = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation(SHELL_TOOL_ID, call_id, args),
+            make_ctx(call_id),
+        )
+    };
+    run(
+        470,
+        json!({ "command": "greet() { echo \"up $1\"; }; alias hold='sleep 30'" }),
+    )
+    .await
+    .expect("definitions");
+
+    let service = run(
+        471,
+        json!({
+            "command": "greet now\nhold",
+            "name": "greeter",
+            "ready": { "log": "^up now$" }
+        }),
+    )
+    .await
+    .expect("service starts");
+    assert!(!service.is_error, "{}", output_text(&service));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_background_process_outlives_a_job_and_the_job_says_so() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_background_jobs(true),
+    );
+    let wait_tool = WaitTool::new(Arc::clone(tool.job_controller()));
+    let script = "(i=0; while [ $i -lt 20 ]; do echo tick; sleep 0.1; i=$((i+1)); done; echo done > survived) & sleep 0.3";
+    let job = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                480,
+                json!({ "command": script, "auto_background_ms": 50 }),
+            ),
+            make_ctx(480),
+        )
+        .await
+        .expect("promoted");
+    let wait_args = json!({ "job_ids": [job.details_json["job_id"]], "timeout_ms": 10_000 });
+    let waited = wait_tool
+        .execute(make_invocation(WAIT_TOOL_ID, 481, wait_args), make_ctx(481))
+        .await
+        .expect("wait succeeds");
+    assert_eq!(
+        waited.details_json["settled"][0]["output_incomplete"], true,
+        "{}",
+        waited.details_json
+    );
+    assert!(output_text(&waited).contains("may be incomplete"));
+
+    let survived = workspace.path().join("survived");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !survived.exists() {
+        assert!(Instant::now() < deadline, "the closed pipe stopped it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_long_line_that_makes_a_service_ready_is_shortened() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(shell_config(workspace.path()).with_background_jobs(true));
+    let args = json!({
+        "command": "printf 'READY %020000d\\n' 0; sleep 30",
+        "name": "wordy",
+        "ready": { "log": "^READY" }
+    });
+    let service = tool
+        .execute(make_invocation(SHELL_TOOL_ID, 490, args), make_ctx(490))
+        .await
+        .expect("service starts");
+    let readiness = service.details_json["readiness"].to_string();
+    assert!(readiness.contains("READY 000"), "{readiness}");
+    assert!(readiness.len() < 1024, "{} bytes", readiness.len());
+}

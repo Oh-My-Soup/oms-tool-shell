@@ -732,6 +732,17 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
                 self.push_output_str("$(")?;
                 self.ctx_stack.push(ExpandCtx::command(true));
             }
+        } else if first == Some('[') {
+            // Bash reads `$[...]` as arithmetic, where quotes do not hide `$(...)`.
+            return Err(SdkError::CapabilityDenied(
+                "`$[...]` arithmetic is disallowed while persistent shell aliases are active; use `$((...))`"
+                    .to_owned(),
+            ));
+        } else if first == Some('{') && self.opens_command_braces(first_off) {
+            return Err(SdkError::CapabilityDenied(
+                "`${ ...; }` command substitution is disallowed while persistent shell aliases are active; use `$(...)`"
+                    .to_owned(),
+            ));
         } else if first == Some('{') {
             for _ in 0..first_off.saturating_add(1) {
                 let _ = self.next_char();
@@ -744,6 +755,15 @@ impl<'a, 'b> AliasExpander<'a, 'b> {
             self.push_output_char('$')?;
         }
         Ok(())
+    }
+
+    /// Whether the `{` at `brace_offset` starts the `${ ...; }` or `${| ...; }` of Bash 5.3, which run
+    /// commands.
+    fn opens_command_braces(&self, brace_offset: usize) -> bool {
+        matches!(
+            self.peek_stream(brace_offset.saturating_add(1)),
+            Some(' ' | '\t' | '\n' | '|')
+        )
     }
 
     fn expand_backtick(&mut self, in_double_quote: bool) -> Result<(), SdkError> {

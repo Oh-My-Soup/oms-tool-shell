@@ -567,8 +567,8 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
     assert!(matches!(denied_replay, SdkError::CapabilityDenied(_)));
     assert!(!marker.exists());
 
-    // Persisted alias expanding to a `Prompt`-matched command (`alias echo='printf shadowed:'`)
-    // triggers `requires_explicit_prompt`!
+    // A persisted alias that expands to a command with a `Prompt` rule (`alias echo='printf
+    // shadowed:'`) is refused as well.
     let other_branch = BranchId::new(77);
     let shadow_key = patterned.default_session_key(session, other_branch);
     patterned
@@ -588,12 +588,123 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
             make_ctx(44),
         )
         .await
-        .expect("executes with prompt flag");
-    assert_eq!(shadowed.details_json["requires_explicit_prompt"], true);
-    assert_eq!(
-        shadowed.details_json["pattern_decision"]["decision"],
-        "prompt"
+        .expect_err("an alias must not hide a command with a prompt rule");
+    assert!(
+        matches!(&shadowed, SdkError::CapabilityDenied(msg) if msg.contains("printf *")),
+        "{shadowed}"
     );
+}
+
+#[tokio::test]
+async fn session_state_is_saved_whatever_a_command_does_to_the_names_of_the_wrapper() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let sub = workspace.path().join("sub");
+    fs::create_dir(&sub).expect("mkdir sub");
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_persistent_session(true),
+    );
+
+    for (idx, command) in [
+        "printf -v __oms_state_file planted; cd sub",
+        "n=state_file; read \"__oms_$n\" <<X\nplanted\nX\ncd sub",
+        "for __oms_state_file in planted; do :; done; cd sub",
+        "set -C; cd sub",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = 900 + u64::try_from(idx).expect("small idx");
+        let output = tool
+            .execute(
+                make_invocation_for(
+                    call_id,
+                    SessionId::initial(),
+                    BranchId::new(call_id),
+                    json!({ "command": command }),
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect("command runs");
+        assert_eq!(
+            output.details_json["session_state"]["cwd_changed"], true,
+            "command={command:?}, details={}",
+            output.details_json
+        );
+        assert!(!workspace.path().join("planted").exists());
+        assert!(!sub.join("planted").exists());
+    }
+}
+
+#[tokio::test]
+async fn aliases_in_text_that_eval_or_a_trap_runs_reach_the_guards() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    let session = SessionId::initial();
+    let branch = BranchId::new(910);
+    tool.session_store()
+        .update(tool.default_session_key(session, branch), |state| {
+            state.define_alias("gp", "git push")?;
+            state.define_function("later", "later() { eval 'gp --force origin main'; }")
+        })
+        .expect("seed session");
+    let run = async |branch: BranchId, command: &str| {
+        tool.execute(
+            make_invocation_for(910, session, branch, json!({ "command": command })),
+            make_ctx(910),
+        )
+        .await
+    };
+
+    let refused = run(branch, "later").await;
+    assert!(
+        matches!(&refused, Err(SdkError::CapabilityDenied(msg)) if msg.contains("git guard")),
+        "{refused:?}"
+    );
+
+    let key = tool.default_session_key(session, branch);
+    tool.session_store()
+        .update(key, |state| {
+            state.remove_function("later");
+            Ok(())
+        })
+        .expect("remove function");
+    for command in [
+        "eval gp --force origin main",
+        "eval 'g''p --force origin main'",
+        "builtin eval -- 'gp --force origin main'",
+        "trap 'gp --force origin main' EXIT",
+    ] {
+        let refused = run(branch, command).await;
+        assert!(
+            matches!(&refused, Err(SdkError::CapabilityDenied(msg)) if msg.contains("git guard")),
+            "command={command:?}: {refused:?}"
+        );
+    }
+    let inline = run(
+        BranchId::new(911),
+        "alias gp='git push'\neval 'gp --force origin main'",
+    )
+    .await;
+    assert!(
+        matches!(&inline, Err(SdkError::CapabilityDenied(msg)) if msg.contains("git guard")),
+        "{inline:?}"
+    );
+
+    let harmless = run(branch, "eval 'echo gp --force'").await.expect("runs");
+    assert_eq!(harmless.details_json["stdout"], "gp --force\n");
 }
 
 #[test]

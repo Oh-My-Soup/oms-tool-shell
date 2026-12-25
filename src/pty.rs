@@ -14,7 +14,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,11 +24,14 @@ use oms_contracts::ToolArtifact;
 use oms_platform_pty::{
     PtyChild, PtyCommand, PtyError, PtyExitStatus, PtyMaster, PtySize, PtyWriter, open_pty,
 };
-use oms_sdk::{CancelSignal, ProgressReporter, SdkError, sanitize_terminal_text};
+use oms_sdk::{CancelSignal, ProgressReporter, SdkError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::output_sink::{OutputSink, OutputSinkConfig, OutputSummary};
+use crate::{
+    jobs::{DrainStep, ExitDrain},
+    output_sink::{OutputRedactor, OutputSink, OutputSinkConfig, OutputSummary, TextStream},
+};
 
 /// Default bounded capacity of the live PTY event channel (`CS-37`).
 pub const DEFAULT_PTY_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -116,9 +119,11 @@ impl Default for PtyExecutionConfig {
 pub struct PtyOutputChunk {
     /// Strictly increasing sequence number starting at 1.
     pub seq: u64,
-    /// Raw bytes received from the PTY master (ANSI sequences preserved for TUI renderers).
+    /// Bytes received from the PTY master (ANSI sequences preserved for TUI renderers). Secrets
+    /// are redacted, except for one that such a sequence interrupts.
     pub raw: Vec<u8>,
-    /// Sanitized plain-text representation of this chunk.
+    /// Plain text without terminal sequences and secrets. An end that can still change, such as
+    /// half a character, follows with the next chunk.
     pub sanitized: String,
 }
 
@@ -566,8 +571,8 @@ impl ActivePtySession {
         mut cancel: CancelSignal,
         progress: Option<&ProgressReporter>,
     ) -> Result<PtyRunOutcome, SdkError> {
-        let mut sink = OutputSink::new(self.config.output_sink.clone());
-        let seq_counter = AtomicU64::new(0);
+        let shared = Arc::clone(&self.shared);
+        let mut output = PtyOutput::new(&shared, progress, &self.config.output_sink);
         let deadline = tokio::time::Instant::now() + self.config.timeout;
         let poll_interval = self
             .config
@@ -590,24 +595,15 @@ impl ActivePtySession {
 
                 () = cancel.cancelled() => {
                     cancelled = true;
-                    self.shared.terminate_process_tree();
+                    self.terminate().await;
                     break;
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
-                    self.shared.terminate_process_tree();
+                    self.terminate().await;
                     break;
                 }
-                maybe_chunk = self.chunk_rx.recv(), if !reader_eof => {
-                    if let Some(raw) = maybe_chunk {
-                        self.handle_raw_chunk(&raw, &seq_counter, &mut sink, progress).await?;
-                    } else {
-                        reader_eof = true;
-                        if exit_status.is_some() {
-                            break;
-                        }
-                    }
-                }
+                // Before the output, because a process that never stops writing would hide the exit.
                 _ = status_ticker.tick() => {
                     if let Some(status) = self.shared.try_wait_child().map_err(|err| {
                         SdkError::Internal(format!("failed polling PTY child status: {err}"))
@@ -616,20 +612,17 @@ impl ActivePtySession {
                         break;
                     }
                 }
+                maybe_chunk = self.chunk_rx.recv(), if !reader_eof => {
+                    match maybe_chunk {
+                        Some(raw) => output.accept(raw).await?,
+                        None => reader_eof = true,
+                    }
+                }
                 _ = wait_ticker.tick() => {
                     let notice = lock_mutex(&self.shared.input_wait)
                         .poll(Instant::now(), self.config.input_wait);
                     if let Some((idle_ms, tail_line)) = notice {
-                        drop(self.shared.event_tx.try_send(PtyEvent::InputWaitNotice {
-                            idle_ms,
-                            tail_line: tail_line.clone(),
-                        }));
-                        if let Some(reporter) = progress {
-                            let msg = format!(
-                                "PTY command appears to be waiting for input ({idle_ms}ms idle): {tail_line}"
-                            );
-                            reporter.emit(msg, Some(sink.total_bytes()), None).await?;
-                        }
+                        output.report_input_wait(idle_ms, tail_line).await?;
                     }
                 }
             }
@@ -637,12 +630,9 @@ impl ActivePtySession {
 
         // On normal exit, drain remaining buffered PTY output briefly before closing master.
         if exit_status.is_some() && !reader_eof {
-            let drain_deadline = tokio::time::Instant::now() + PTY_DRAIN_WINDOW;
-            while let Ok(Some(raw)) =
-                tokio::time::timeout_at(drain_deadline, self.chunk_rx.recv()).await
-            {
-                self.handle_raw_chunk(&raw, &seq_counter, &mut sink, progress)
-                    .await?;
+            let mut drain = ExitDrain::new(PTY_DRAIN_WINDOW);
+            while let DrainStep::Chunk(raw) = drain.next(&mut self.chunk_rx).await {
+                output.accept(raw).await?;
             }
         }
 
@@ -651,6 +641,7 @@ impl ActivePtySession {
             drop(tokio::time::timeout(Duration::from_millis(200), reader_task).await);
         }
         self.completed = true;
+        let summary = output.finish(cancelled).await?;
 
         let exit_code = exit_status.and_then(PtyExitStatus::code);
         let signal = exit_status.and_then(PtyExitStatus::signal);
@@ -661,7 +652,6 @@ impl ActivePtySession {
             cancelled,
         }));
 
-        let summary = sink.finish();
         let artifact = summary.to_tool_artifact();
         let (input_wait_detected, input_wait_notices) = {
             let tracker = lock_mutex(&self.shared.input_wait);
@@ -680,49 +670,118 @@ impl ActivePtySession {
         })
     }
 
-    async fn handle_raw_chunk(
-        &self,
-        raw: &[u8],
-        seq_counter: &AtomicU64,
-        sink: &mut OutputSink,
-        progress: Option<&ProgressReporter>,
-    ) -> Result<(), SdkError> {
-        let lossy = String::from_utf8_lossy(raw);
-        let normalized = if lossy.contains('\r') {
-            lossy.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            lossy.into_owned()
+    /// Kill the process tree on a thread that may block, because it waits for the process to end.
+    async fn terminate(&self) {
+        let shared = Arc::clone(&self.shared);
+        drop(tokio::task::spawn_blocking(move || shared.terminate_process_tree()).await);
+    }
+}
+
+/// Passes the output of a PTY on to its readers. Secrets are redacted first, so that no reader
+/// gets one, and no input-wait notice quotes one.
+struct PtyOutput<'run> {
+    shared: &'run PtySharedState,
+    progress: Option<&'run ProgressReporter>,
+    raw_redactor: Option<Box<dyn OutputRedactor>>,
+    text: TextStream,
+    sink: OutputSink,
+    last_seq: u64,
+}
+
+impl<'run> PtyOutput<'run> {
+    fn new(
+        shared: &'run PtySharedState,
+        progress: Option<&'run ProgressReporter>,
+        config: &OutputSinkConfig,
+    ) -> Self {
+        let redactor = config.redactor.as_deref();
+        Self {
+            shared,
+            progress,
+            raw_redactor: redactor.map(OutputRedactor::new_stream),
+            text: TextStream::new(redactor),
+            sink: OutputSink::new(config.clone()),
+            last_seq: 0,
+        }
+    }
+
+    async fn accept(&mut self, raw: Vec<u8>) -> Result<(), SdkError> {
+        let text = self.text.push(&raw);
+        let raw = match self.raw_redactor.as_mut() {
+            Some(redactor) => redactor.push_chunk(&raw),
+            None => raw,
         };
-        let sanitized = sanitize_terminal_text(&normalized);
-        sink.push_bytes(raw);
+        self.deliver(raw, &text).await
+    }
+
+    /// Pass on what was still held back, and close the output.
+    async fn finish(mut self, cancelled: bool) -> Result<OutputSummary, SdkError> {
+        if cancelled {
+            self.progress = None;
+        }
+
+        let raw = self
+            .raw_redactor
+            .take()
+            .map_or_default(OutputRedactor::finish);
+        let text = std::mem::replace(&mut self.text, TextStream::new(None)).finish();
+        self.deliver(raw, &text).await?;
+
+        Ok(self.sink.finish())
+    }
+
+    async fn deliver(&mut self, raw: Vec<u8>, text: &[u8]) -> Result<(), SdkError> {
+        if raw.is_empty() && text.is_empty() {
+            return Ok(());
+        }
+
+        let sanitized = String::from_utf8_lossy(text).into_owned();
+        self.sink.push_bytes(text);
         lock_mutex(&self.shared.input_wait).record_output(&sanitized, Instant::now());
 
-        let seq = seq_counter
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
+        self.last_seq = self.last_seq.saturating_add(1);
         drop(
             self.shared
                 .event_tx
                 .try_send(PtyEvent::Output(PtyOutputChunk {
-                    seq,
-                    raw: raw.to_vec(),
-                    sanitized: sanitized.clone(),
+                    seq: self.last_seq,
+                    raw,
+                    sanitized,
                 })),
         );
 
-        if let Some(reporter) = progress {
-            if !sanitized.is_empty() {
-                let bytes = sanitized.as_bytes();
-                let payload = bytes
-                    .get(..bytes.len().min(MAX_PTY_PROGRESS_CHUNK_BYTES))
-                    .unwrap_or_default()
-                    .to_vec();
-                reporter
-                    .emit_with_chunk("pty output chunk", Some(sink.total_bytes()), None, payload)
-                    .await?;
-            }
-        }
-        Ok(())
+        let Some(reporter) = self.progress.filter(|_| !text.is_empty()) else {
+            return Ok(());
+        };
+        let payload = text
+            .get(..text.len().min(MAX_PTY_PROGRESS_CHUNK_BYTES))
+            .unwrap_or_default()
+            .to_vec();
+        reporter
+            .emit_with_chunk(
+                "pty output chunk",
+                Some(self.sink.total_bytes()),
+                None,
+                payload,
+            )
+            .await
+    }
+
+    async fn report_input_wait(&self, idle_ms: u64, tail_line: String) -> Result<(), SdkError> {
+        let message =
+            format!("PTY command appears to be waiting for input ({idle_ms}ms idle): {tail_line}");
+        drop(
+            self.shared
+                .event_tx
+                .try_send(PtyEvent::InputWaitNotice { idle_ms, tail_line }),
+        );
+
+        let Some(reporter) = self.progress else {
+            return Ok(());
+        };
+        reporter
+            .emit(message, Some(self.sink.total_bytes()), None)
+            .await
     }
 }
 
@@ -780,5 +839,38 @@ mod tests {
         assert!(looks_like_input_wait("Proceed?", true));
         assert!(!looks_like_input_wait("Compiling crate v0.1.0", true));
         assert!(!looks_like_input_wait("", false));
+    }
+
+    /// On some systems a background process keeps the terminal open after the shell has ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_that_never_stops_hides_neither_the_exit_nor_the_end() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let Ok(shell) = crate::ShellToolConfig::new(folder.path()).check_shell() else {
+            return;
+        };
+        let args = ["-c".to_owned(), "exit 3".to_owned()];
+        let config = PtyExecutionConfig::default();
+        let mut session =
+            ActivePtySession::spawn(&shell, &args, folder.path(), &[], config).expect("spawn PTY");
+        let (chunk_tx, chunk_rx) = mpsc::channel(256);
+        session.chunk_rx = chunk_rx;
+        let writer = tokio::spawn(async move {
+            while chunk_tx
+                .send(vec![b'y'; MAX_PTY_READ_CHUNK_BYTES])
+                .await
+                .is_ok()
+            {}
+        });
+
+        let run = tokio::spawn(session.wait_with_progress(CancelSignal::never(), None));
+        let outcome = tokio::time::timeout(Duration::from_secs(20), run).await;
+        writer.abort();
+
+        let outcome = outcome
+            .expect("the PTY must not read forever")
+            .expect("join")
+            .expect("PTY outcome");
+        assert_eq!(outcome.exit_code, Some(3));
+        assert!(!outcome.timed_out);
     }
 }

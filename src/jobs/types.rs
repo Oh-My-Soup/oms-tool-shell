@@ -111,6 +111,10 @@ pub struct ShellJobSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<ToolArtifact>,
     pub started_at_ms: u64,
+    /// Whether a background process still had the output open when the command ended, so that its
+    /// later output is missing.
+    #[serde(default)]
+    pub output_incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
     /// Monotonic controller event sequence stamped when this job settles or reaches `Ready`.
