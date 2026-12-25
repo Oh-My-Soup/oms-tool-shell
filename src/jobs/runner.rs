@@ -1,6 +1,7 @@
 //! Async process stream readers, draining helpers, and background/service event loops.
 
 use std::{
+    borrow::Cow,
     process::ExitStatus,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -21,7 +22,7 @@ use super::{
     },
 };
 use crate::{
-    output_sink::{OutputSink, OutputSinkConfig},
+    output_sink::{OutputRedactor, OutputSink, OutputSinkConfig},
     pipe_streams::{PipeStreamKind, PipeStreams},
     session::{CapturedSessionState, SessionStateCapture},
 };
@@ -51,9 +52,10 @@ pub(super) fn finish_foreground(
     cancelled: bool,
     output_incomplete: bool,
     handles: &StreamHandles,
-    buffers: StreamBuffers,
+    mut buffers: StreamBuffers,
     captured_state: Option<CapturedSessionState>,
 ) -> StreamingProcessOutcome {
+    buffers.finish_redactors(handles);
     handles.streams.close_all();
     let streams_snapshot = handles.streams.snapshot();
     let summary = buffers.combined.finish();
@@ -140,6 +142,8 @@ pub(super) struct StreamBuffers {
     pub(super) combined: OutputSink,
     pub(super) stdout: OutputSink,
     pub(super) stderr: OutputSink,
+    stdout_redactor: Option<Box<dyn OutputRedactor>>,
+    stderr_redactor: Option<Box<dyn OutputRedactor>>,
     pub(super) stdout_bytes: u64,
     pub(super) stderr_bytes: u64,
 }
@@ -147,31 +151,78 @@ pub(super) struct StreamBuffers {
 impl StreamBuffers {
     pub(super) fn new(combined_cfg: OutputSinkConfig) -> Self {
         let stream_cap = combined_cfg.inline_max_bytes;
+        let stdout_redactor = combined_cfg
+            .redactor
+            .as_deref()
+            .map(OutputRedactor::new_stream);
+        let stderr_redactor = combined_cfg
+            .redactor
+            .as_deref()
+            .map(OutputRedactor::new_stream);
         Self {
             combined: OutputSink::new(combined_cfg),
             stdout: OutputSink::new(plain_stream_sink_config(stream_cap)),
             stderr: OutputSink::new(plain_stream_sink_config(stream_cap)),
+            stdout_redactor,
+            stderr_redactor,
             stdout_bytes: 0,
             stderr_bytes: 0,
         }
     }
 
-    pub(super) fn ingest(&mut self, msg: &StreamChunkMsg, handles: &StreamHandles) {
-        let len = msg.bytes.len() as u64;
-        match msg.origin {
+    /// Redact `msg` on its own stream redactor BEFORE combining stdout and stderr so secrets
+    /// split across pipe reads are scrubbed even when the other stream interleaves (`CS-55`).
+    pub(super) fn ingest<'a>(
+        &mut self,
+        msg: &'a StreamChunkMsg,
+        handles: &StreamHandles,
+    ) -> Cow<'a, [u8]> {
+        let redacted = match msg.origin {
+            StreamOrigin::Stdout => match self.stdout_redactor.as_mut() {
+                Some(redactor) => Cow::Owned(redactor.push_chunk(&msg.bytes)),
+                None => Cow::Borrowed(msg.bytes.as_slice()),
+            },
+            StreamOrigin::Stderr => match self.stderr_redactor.as_mut() {
+                Some(redactor) => Cow::Owned(redactor.push_chunk(&msg.bytes)),
+                None => Cow::Borrowed(msg.bytes.as_slice()),
+            },
+        };
+        self.push_redacted(msg.origin, redacted.as_ref(), handles);
+        redacted
+    }
+
+    /// Flush any trailing bytes held back by the per-stream redactors before closing streams or
+    /// reading final previews. Safe to call more than once.
+    pub(super) fn finish_redactors(&mut self, handles: &StreamHandles) {
+        if let Some(redactor) = self.stdout_redactor.take() {
+            let tail = redactor.finish();
+            self.push_redacted(StreamOrigin::Stdout, &tail, handles);
+        }
+        if let Some(redactor) = self.stderr_redactor.take() {
+            let tail = redactor.finish();
+            self.push_redacted(StreamOrigin::Stderr, &tail, handles);
+        }
+    }
+
+    fn push_redacted(&mut self, origin: StreamOrigin, bytes: &[u8], handles: &StreamHandles) {
+        if bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len() as u64;
+        match origin {
             StreamOrigin::Stdout => {
                 self.stdout_bytes = self.stdout_bytes.saturating_add(len);
-                handles.streams.push_bytes(handles.stdout_id, &msg.bytes);
-                self.stdout.push_bytes(&msg.bytes);
+                handles.streams.push_bytes(handles.stdout_id, bytes);
+                self.stdout.push_bytes(bytes);
             }
             StreamOrigin::Stderr => {
                 self.stderr_bytes = self.stderr_bytes.saturating_add(len);
-                handles.streams.push_bytes(handles.stderr_id, &msg.bytes);
-                self.stderr.push_bytes(&msg.bytes);
+                handles.streams.push_bytes(handles.stderr_id, bytes);
+                self.stderr.push_bytes(bytes);
             }
         }
-        handles.streams.push_bytes(handles.combined_id, &msg.bytes);
-        self.combined.push_bytes(&msg.bytes);
+        handles.streams.push_bytes(handles.combined_id, bytes);
+        self.combined.push_bytes(bytes);
     }
 }
 
@@ -265,7 +316,9 @@ pub(super) async fn drain_remaining_chunks(
     let deadline = tokio::time::Instant::now() + STREAM_DRAIN_WINDOW;
     loop {
         match tokio::time::timeout_at(deadline, chunk_rx.recv()).await {
-            Ok(Some(msg)) => buffers.ingest(&msg, handles),
+            Ok(Some(msg)) => {
+                drop(buffers.ingest(&msg, handles));
+            }
             Ok(None) => return true,
             Err(_) => return false,
         }
@@ -282,11 +335,11 @@ pub(super) async fn drain_remaining_chunks_with_progress(
     loop {
         match tokio::time::timeout_at(deadline, chunk_rx.recv()).await {
             Ok(Some(msg)) => {
-                buffers.ingest(&msg, handles);
+                let redacted = buffers.ingest(&msg, handles);
                 if let Some(emit) = progress.as_mut() {
                     emit_throttled_progress(
                         emit.reporter,
-                        &msg.bytes,
+                        redacted.as_ref(),
                         buffers.combined.total_bytes(),
                         emit.max_chunk_bytes,
                         emit.throttle,
@@ -365,7 +418,7 @@ pub(super) fn spawn_promoted_background_task(
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
-                            buffers.ingest(&msg, &handles);
+                            drop(buffers.ingest(&msg, &handles));
                             *lock_str(&preview) = buffers.combined.preview();
                         }
                         None => {
@@ -387,6 +440,7 @@ pub(super) fn spawn_promoted_background_task(
         // EXIT trap cannot recreate the temp file after cleanup.
         drop(process);
         drop(state_capture);
+        buffers.finish_redactors(&handles);
         handles.streams.close_all();
         let summary = buffers.combined.finish();
         let artifact = summary.to_tool_artifact();
@@ -511,11 +565,11 @@ pub(super) fn spawn_named_service_task(
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
-                            buffers.ingest(&msg, &handles);
+                            let redacted = buffers.ingest(&msg, &handles);
                             *lock_str(&preview) = buffers.combined.preview();
 
-                            if !readiness_resolved && !regex_ready {
-                                let lossy = String::from_utf8_lossy(&msg.bytes);
+                            if !readiness_resolved && !regex_ready && !redacted.is_empty() {
+                                let lossy = String::from_utf8_lossy(redacted.as_ref());
                                 let sanitized = sanitize_terminal_text(&lossy);
                                 if let Some(matcher) = &mut regex_matcher {
                                     if let Some(line) = matcher.push_text(&sanitized) {
@@ -558,6 +612,7 @@ pub(super) fn spawn_named_service_task(
         }
         // Drop the process and any sandbox `TempDir` before finalizing records.
         drop(process);
+        buffers.finish_redactors(&handles);
         handles.streams.close_all();
         if let Some(ctrl) = controller.upgrade() {
             if !readiness_resolved {
@@ -576,4 +631,181 @@ pub(super) fn spawn_named_service_task(
         }
         readiness_notify.notify_waiters();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct LiteralTestRedactor {
+        secret: Vec<u8>,
+        pending: Vec<u8>,
+    }
+
+    impl LiteralTestRedactor {
+        fn shared(secret: &[u8]) -> Arc<dyn OutputRedactor> {
+            Arc::new(Self {
+                secret: secret.to_vec(),
+                pending: Vec::new(),
+            })
+        }
+
+        fn drain(&mut self, final_flush: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while pos < self.pending.len() {
+                let rest = self.pending.get(pos..).unwrap_or_default();
+                if rest.starts_with(&self.secret) {
+                    out.extend_from_slice(b"[REDACTED]");
+                    pos = pos.saturating_add(self.secret.len());
+                    continue;
+                }
+                if !final_flush && self.secret.len() > rest.len() && self.secret.starts_with(rest) {
+                    break;
+                }
+                if let Some(&byte) = self.pending.get(pos) {
+                    out.push(byte);
+                }
+                pos = pos.saturating_add(1);
+            }
+            self.pending.drain(..pos);
+            out
+        }
+    }
+
+    impl OutputRedactor for LiteralTestRedactor {
+        fn new_stream(&self) -> Box<dyn OutputRedactor> {
+            Box::new(Self {
+                secret: self.secret.clone(),
+                pending: Vec::new(),
+            })
+        }
+
+        fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+            self.pending.extend_from_slice(chunk);
+            self.drain(false)
+        }
+
+        fn finish(mut self: Box<Self>) -> Vec<u8> {
+            self.drain(true)
+        }
+    }
+
+    #[test]
+    fn stream_buffers_redacts_split_secret_across_interleaved_stderr_before_combining() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let secret = b"ghp_Zq81LmN0pQrStUvWxYz4567AbCDEF890";
+        let cfg = OutputSinkConfig::default()
+            .with_inline_budget(192, 48)
+            .with_spill(scratch.path(), "interleaved-secret")
+            .with_redactor(LiteralTestRedactor::shared(secret));
+        let handles =
+            StreamHandles::create("job-interleave", "emit-logs", 64 * 1024).expect("handles");
+        let mut buffers = StreamBuffers::new(cfg);
+
+        // Interleave a stderr warning right between the two halves of a stdout secret, plus a
+        // reverse split on stderr across an interleaved stdout line, plus enough filler to spill.
+        let chunks = [
+            (
+                StreamOrigin::Stdout,
+                b"padding-line-01: filling inline budget so output spills cleanly to disk\n"
+                    .as_slice(),
+            ),
+            (
+                StreamOrigin::Stdout,
+                b"request 197 authorization=ghp_Zq81LmN0pQrStUvWxYz4567AbC".as_slice(),
+            ),
+            (StreamOrigin::Stderr, b"WARN slow request 195\n".as_slice()),
+            (StreamOrigin::Stdout, b"DEF890\n".as_slice()),
+            (
+                StreamOrigin::Stderr,
+                b"stderr-secret=ghp_Zq81LmN0pQrSt".as_slice(),
+            ),
+            (
+                StreamOrigin::Stdout,
+                b"padding-line-02: interleaved stdout while stderr holds prefix\n".as_slice(),
+            ),
+            (StreamOrigin::Stderr, b"UvWxYz4567AbCDEF890\n".as_slice()),
+            (
+                StreamOrigin::Stdout,
+                b"trailing benign prefix ghp_not_secret".as_slice(),
+            ),
+        ];
+
+        let mut emitted_progress = Vec::new();
+        for (origin, bytes) in chunks {
+            let msg = StreamChunkMsg {
+                origin,
+                bytes: bytes.to_vec(),
+            };
+            let emitted = buffers.ingest(&msg, &handles);
+            emitted_progress.extend_from_slice(emitted.as_ref());
+        }
+
+        let outcome = finish_foreground(Some(0), false, false, false, &handles, buffers, None);
+        let progress_text = String::from_utf8(emitted_progress).expect("utf8 progress");
+        let spill_path = outcome
+            .summary
+            .artifact_path
+            .as_ref()
+            .expect("output must spill to disk");
+        let disk_text = fs::read_to_string(spill_path).expect("read spill artifact");
+        let stdout_page = handles
+            .streams
+            .read_lines(handles.stdout_id, 1, 50)
+            .expect("stdout stream")
+            .lines
+            .join("\n");
+        let stderr_page = handles
+            .streams
+            .read_lines(handles.stderr_id, 1, 50)
+            .expect("stderr stream")
+            .lines
+            .join("\n");
+        let combined_page = handles
+            .streams
+            .read_lines(handles.combined_id, 1, 50)
+            .expect("combined stream")
+            .lines
+            .join("\n");
+
+        for (label, text) in [
+            ("spill_file", disk_text.as_str()),
+            ("combined_inline", outcome.summary.output.as_str()),
+            ("stdout_summary", outcome.stdout.as_str()),
+            ("stderr_summary", outcome.stderr.as_str()),
+            ("progress_chunks", progress_text.as_str()),
+            ("pipe_stdout", stdout_page.as_str()),
+            ("pipe_stderr", stderr_page.as_str()),
+            ("pipe_combined", combined_page.as_str()),
+        ] {
+            assert!(
+                !text.contains("ghp_Zq81") && !text.contains("4567AbC") && !text.contains("DEF890"),
+                "{label} leaked secret fragment: {text}"
+            );
+        }
+
+        assert!(
+            disk_text.contains("request 197 authorization=")
+                && disk_text.contains("[REDACTED]")
+                && disk_text.contains("WARN slow request 195")
+                && disk_text.contains("trailing benign prefix ghp_not_secret"),
+            "spill_file={disk_text}"
+        );
+        assert!(
+            outcome
+                .stdout
+                .contains("request 197 authorization=[REDACTED]"),
+            "stdout={}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stderr.contains("stderr-secret=[REDACTED]"),
+            "stderr={}",
+            outcome.stderr
+        );
+    }
 }

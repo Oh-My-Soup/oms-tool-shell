@@ -229,16 +229,8 @@ fn extract_restriction_segments(command: &str) -> (Vec<String>, bool) {
         unwrap_launchers: true,
     };
 
-    let mut last_slice_key: Option<(usize, usize, usize, usize)> = None;
     let outcome = walk_simple_commands(command, options, &mut acc, |cmd| {
-        let slice_key = (
-            cmd.depth,
-            cmd.stage_idx,
-            cmd.part_idx,
-            cmd.full_tokens.len(),
-        );
-        if last_slice_key != Some(slice_key) {
-            last_slice_key = Some(slice_key);
+        if cmd.is_first_in_slice {
             push_unique_segment(&mut segments, normalize_whitespace(cmd.stage_text));
             if !cmd.full_tokens.is_empty() {
                 let full_joined = cmd

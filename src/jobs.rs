@@ -503,13 +503,13 @@ impl ShellJobController {
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
-                            buffers.ingest(&msg, &handles);
+                            let redacted = buffers.ingest(&msg, &handles);
                             if spec.stream_progress {
                                 if let Some(reporter) = &progress {
                                     let prev_emit = last_progress_emit;
                                     if let Err(err) = emit_throttled_progress(
                                         reporter,
-                                        &msg.bytes,
+                                        redacted.as_ref(),
                                         buffers.combined.total_bytes(),
                                         self.config.progress_chunk_max_bytes,
                                         throttle,
@@ -647,6 +647,7 @@ impl ShellJobController {
                 });
                 drop(process);
                 drop(state_capture);
+                buffers.finish_redactors(&handles);
                 if spec.stream_progress && !emitted_progress && buffers.combined.total_bytes() > 0 {
                     if let Some(reporter) = &progress {
                         let preview = buffers.combined.preview();

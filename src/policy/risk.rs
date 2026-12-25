@@ -157,6 +157,11 @@ impl AnalysisAccumulator {
         false
     }
 
+    /// Whether this analysis has already exhausted [`MAX_ANALYSIS_BYTES`].
+    pub(super) const fn is_budget_exhausted(&self) -> bool {
+        self.used_bytes > MAX_ANALYSIS_BYTES
+    }
+
     /// Whether text at this depth is still analyzed.
     pub(super) fn may_nest(&mut self, depth: usize) -> bool {
         let may_nest = depth < MAX_NESTED_ANALYSIS_DEPTH;
