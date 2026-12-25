@@ -51,6 +51,9 @@ pub(super) struct ShellScan {
 pub(super) struct NestedPayload {
     pub(super) text: String,
     pub(super) source: PayloadSource,
+    /// `(pipeline_idx, stage_idx)` of the top-level stage that opened a here-document (`None` for
+    /// command substitutions or payloads inside nested frames).
+    pub(super) owner: Option<(usize, usize)>,
 }
 
 /// Whether a text must be a command.
@@ -901,6 +904,7 @@ impl<'a> Scanner<'a> {
         self.scan.nested_payloads.push(NestedPayload {
             text,
             source: PayloadSource::Commands,
+            owner: None,
         });
     }
 

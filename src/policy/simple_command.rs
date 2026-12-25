@@ -12,7 +12,10 @@ use super::{
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
-    inline_code::{ShellCodeArg, find_inline_code, find_shell_c_payload, short_flag_cluster},
+    inline_code::{
+        ShellCodeArg, find_inline_code, find_shell_c_payload, find_su_command_payload,
+        short_flag_cluster,
+    },
     launcher::{
         begins_with_named_group, env_split_string, find_program, is_foreign_shell,
         is_grouping_or_shell_prefix_keyword, is_pipe_interpreter, is_posix_shell,
@@ -185,10 +188,9 @@ fn analyze_words(
                 },
                 format!("detected privilege escalation wrapper `{bin}`"),
             );
-            // `su user -c 'command'`
+            // `su user -c 'command'`, `su -lc 'command'`, `su me --command='command'`
             if matches!(bin, "su" | "runuser") {
-                let mut words = args.iter().skip_while(|arg| *arg != "-c");
-                if let Some(code) = words.nth(1) {
+                if let Some(code) = find_su_command_payload(args) {
                     analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
                 }
             }

@@ -88,14 +88,6 @@ fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_var
         "export LD_AUDIT=/work/audit.so",
         "export DYLD_INSERT_LIBRARIES=/work/lib.dylib",
         "export GIT_SSH_COMMAND='sh -c evil'",
-        "export GIT_DIR=fixtures/data.git",
-        "export GIT_WORK_TREE=/work/other",
-        "export RUSTC=/work/fake-rustc",
-        "export CC=/work/fake-cc",
-        "export MAKEFLAGS=-B",
-        "export PAGER=/work/evil-pager",
-        "export EDITOR=/work/evil-editor",
-        "export AWS_CONFIG_FILE=/work/aws-config",
         "export NODE_OPTIONS='--require=/work/evil.js'",
         "export GIT_CONFIG_GLOBAL=/work/gitconfig",
         "export TMPDIR=/work/tmp",
@@ -111,6 +103,38 @@ fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_var
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
             "line={blocked_line}, err={err}"
+        );
+    }
+
+    // `.envrc`-only restricted build/editor/repo variables are parsed cleanly so unlisted entries
+    // in `.envrc` are ignored, while explicitly allowlisting them fails closed in
+    // `filter_and_validate_diff` and `apply_direnv_preflight` strips them in depth.
+    for envrc_only in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "RUSTC",
+        "CC",
+        "MAKEFLAGS",
+        "PAGER",
+        "EDITOR",
+        "AWS_CONFIG_FILE",
+    ] {
+        let line = format!("export {envrc_only}=/work/evil");
+        let mut parsed =
+            parse_declarative_envrc(&line, src.clone()).expect("unlisted envrc var parses");
+        let empty_allowlist = BTreeSet::new();
+        filter_and_validate_diff(&mut parsed, &empty_allowlist, &src)
+            .expect("unlisted envrc var is ignored cleanly");
+        assert!(parsed.set.is_empty());
+
+        let mut parsed_listed =
+            parse_declarative_envrc(&line, src.clone()).expect("listed envrc var parses");
+        let allowlisted = BTreeSet::from([envrc_only.to_owned()]);
+        let err = filter_and_validate_diff(&mut parsed_listed, &allowlisted, &src)
+            .expect_err("explicitly allowlisted restricted envrc var must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "var={envrc_only}, err={err}"
         );
     }
 

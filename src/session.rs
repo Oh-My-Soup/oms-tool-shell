@@ -8,6 +8,7 @@ mod names;
 pub(crate) mod replay;
 mod snapshot;
 mod store;
+pub(crate) mod workspace_path;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +17,7 @@ use std::{
 };
 
 use oms_contracts::{BranchId, SessionId};
-use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError};
+use oms_platform_fs_safe::WorkspaceBoundary;
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -39,8 +40,9 @@ use self::{
         extract_posix_function_definitions, extract_unset_function_names, generate_snapshot_nonce,
         parse_state_snapshot,
     },
+    workspace_path::map_workspace_path_error,
 };
-use crate::policy::detect_blocked_control_chars;
+use crate::{policy::detect_blocked_control_chars, sandbox::ShellSandbox};
 
 /// Default maximum total UTF-8 byte length of the replayed alias and function preamble
 /// prepended to each shell command (16 KiB — comfortably under Linux's 128 KiB single-argument
@@ -49,38 +51,25 @@ pub const DEFAULT_MAX_REPLAY_BYTES: usize = 16 * 1024;
 
 /// Typed session identity key for [`ShellSessionStore`] (`CS-27`).
 ///
-/// Sandboxed and unsandboxed calls keep separate states (`sandboxed: bool`) so functions,
-/// aliases, or variables captured inside the sandbox are never replayed outside it.
+/// Sandboxed ([`ShellSandbox::Workspace`]) and unsandboxed ([`ShellSandbox::Off`]) calls keep
+/// separate states so functions, aliases, or variables captured inside the sandbox are never
+/// replayed outside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ShellSessionKey {
     pub session_id: SessionId,
     pub branch_id: BranchId,
-    #[serde(default = "default_sandboxed_scope")]
-    pub sandboxed: bool,
-}
-
-const fn default_sandboxed_scope() -> bool {
-    true
+    #[serde(default)]
+    pub sandbox: ShellSandbox,
 }
 
 impl ShellSessionKey {
-    /// Construct a sandboxed [`ShellSessionKey`] from typed `oms-contracts` IDs.
-    pub const fn new(session_id: SessionId, branch_id: BranchId) -> Self {
-        Self::scoped(session_id, branch_id, true)
-    }
-
-    /// Construct a [`ShellSessionKey`] explicitly scoped to sandboxed or unsandboxed execution.
-    pub const fn scoped(session_id: SessionId, branch_id: BranchId, sandboxed: bool) -> Self {
+    /// Construct a [`ShellSessionKey`] scoped to `session_id`, `branch_id`, and `sandbox`.
+    pub const fn new(session_id: SessionId, branch_id: BranchId, sandbox: ShellSandbox) -> Self {
         Self {
             session_id,
             branch_id,
-            sandboxed,
+            sandbox,
         }
-    }
-
-    /// Construct an unsandboxed [`ShellSessionKey`].
-    pub const fn unsandboxed(session_id: SessionId, branch_id: BranchId) -> Self {
-        Self::scoped(session_id, branch_id, false)
     }
 }
 
@@ -329,22 +318,12 @@ impl ShellSessionState {
                 self.workspace_root.display()
             ))
         })?;
-        let contained = boundary.resolve(&candidate).map_err(|err| match err {
-            WorkspacePathError::OutsideRoot { .. }
-            | WorkspacePathError::SymlinkEscape { .. }
-            | WorkspacePathError::ParentTraversal
-            | WorkspacePathError::HomeDirectory
-            | WorkspacePathError::Unresolvable {
-                is_symlink: true, ..
-            } => SdkError::CapabilityDenied(format!(
-                "working directory `{}` escapes workspace root `{}`: {err}",
-                target.as_ref().display(),
-                self.workspace_root.display()
-            )),
-            other => SdkError::NotFound(format!(
-                "working directory `{}` could not be resolved: {other}",
-                target.as_ref().display()
-            )),
+        let contained = boundary.resolve(&candidate).map_err(|err| {
+            map_workspace_path_error(
+                &err,
+                &format!("working directory `{}`", target.as_ref().display()),
+                SdkError::NotFound,
+            )
         })?;
         let canon_target = canonicalize(&contained.absolute).map_err(|err| {
             SdkError::NotFound(format!(

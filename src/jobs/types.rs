@@ -195,6 +195,13 @@ pub(crate) enum ForegroundOrBackground {
     Backgrounded(ShellJobSnapshot),
 }
 
+/// Snapshot plus internal reporting state returned to [`crate::WaitTool`].
+pub(crate) struct WaitJobState {
+    pub(crate) snapshot: ShellJobSnapshot,
+    pub(crate) instance_id: u64,
+    pub(crate) unreported: bool,
+}
+
 /// Parameters describing one process execution managed by [`super::ShellJobController`].
 pub(crate) struct ProcessLaunchSpec {
     pub(crate) session_id: SessionId,

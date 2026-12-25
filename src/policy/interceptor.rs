@@ -11,7 +11,7 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    command_walk::{WalkOptions, walk_simple_commands},
+    command_walk::{StageFilter, WalkOptions, walk_simple_commands},
     host_system::HostSystem,
     risk::AnalysisAccumulator,
 };
@@ -291,12 +291,10 @@ fn non_piped_candidates(
     let mut candidates = Vec::new();
     let options = WalkOptions {
         max_depth: MAX_INTERCEPTOR_WALK_DEPTH,
-        non_piped_only: true,
-        include_here_strings: false,
+        stage_filter: StageFilter::NonPipedOnly,
         descend_wrappers: false,
         descend_alias_bodies: true,
         unwrap_launchers: true,
-        include_input_payloads: false,
     };
 
     let _ = walk_simple_commands(command, options, &mut acc, |cmd| {

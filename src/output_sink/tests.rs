@@ -2,8 +2,71 @@ use std::{fs, sync::Arc};
 
 use super::*;
 
-fn test_redactor() -> OutputRedactor {
-    Arc::new(|text: &str| text.replace("SECRET_API_KEY_12345", "[REDACTED]"))
+/// Test streaming literal redactor that holds back any trailing prefix matching one of its
+/// patterns (mirroring `oms_security_runtime::StreamingLiteralRedactor` behavior).
+#[derive(Clone)]
+struct StreamingTestRedactor {
+    patterns: Vec<Vec<u8>>,
+    replacement: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl StreamingTestRedactor {
+    fn shared(patterns: &[&[u8]]) -> Arc<dyn OutputRedactor> {
+        Arc::new(Self {
+            patterns: patterns.iter().map(|pat| pat.to_vec()).collect(),
+            replacement: b"[REDACTED]".to_vec(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn flush_buffer(&mut self, final_flush: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < self.pending.len() {
+            let rest = &self.pending[pos..];
+            if let Some(pat) = self.patterns.iter().find(|pat| rest.starts_with(pat)) {
+                out.extend_from_slice(&self.replacement);
+                pos = pos.saturating_add(pat.len());
+                continue;
+            }
+            if !final_flush
+                && self
+                    .patterns
+                    .iter()
+                    .any(|pat| pat.len() > rest.len() && pat.starts_with(rest))
+            {
+                break;
+            }
+            out.push(self.pending[pos]);
+            pos = pos.saturating_add(1);
+        }
+        self.pending.drain(..pos);
+        out
+    }
+}
+
+impl OutputRedactor for StreamingTestRedactor {
+    fn new_stream(&self) -> Box<dyn OutputRedactor> {
+        Box::new(Self {
+            patterns: self.patterns.clone(),
+            replacement: self.replacement.clone(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        self.flush_buffer(false)
+    }
+
+    fn finish(mut self: Box<Self>) -> Vec<u8> {
+        self.flush_buffer(true)
+    }
+}
+
+fn sample_redactor() -> Arc<dyn OutputRedactor> {
+    StreamingTestRedactor::shared(&[b"SECRET_API_KEY_12345"])
 }
 
 #[test]
@@ -12,7 +75,7 @@ fn middle_elision_spills_to_disk_artifact_with_sha256_digest() {
     let config = OutputSinkConfig::default()
         .with_inline_budget(256, 96)
         .with_spill(scratch.path(), "shell-run-alpha")
-        .with_redactor(test_redactor());
+        .with_redactor(sample_redactor());
     let mut sink = OutputSink::new(config);
     for idx in 1..=60 {
         sink.push_str(&format!(
@@ -69,7 +132,7 @@ fn spill_fails_closed_without_redactor_and_redacts_secrets_without_overwriting_e
         OutputSinkConfig::default()
             .with_inline_budget(64, 32)
             .with_spill(scratch.path(), "job-1")
-            .with_redactor(test_redactor()),
+            .with_redactor(sample_redactor()),
     );
     run_a.push_str("prefix-run-a ");
     run_a.push_str("SECRET_API_");
@@ -85,7 +148,7 @@ fn spill_fails_closed_without_redactor_and_redacts_secrets_without_overwriting_e
         OutputSinkConfig::default()
             .with_inline_budget(64, 32)
             .with_spill(scratch.path(), "job-1")
-            .with_redactor(test_redactor()),
+            .with_redactor(sample_redactor()),
     );
     for idx in 0..10 {
         run_b.push_str(&format!("run-b-line-{idx}: different-payload\n"));
@@ -112,13 +175,106 @@ fn spill_fails_closed_without_redactor_and_redacts_secrets_without_overwriting_e
 }
 
 #[test]
+fn streaming_redactor_scrubs_secrets_across_64kib_lines_multiline_pem_and_head_tail_boundary() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let pem_secret = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----";
+    let boundary_secret = "BOUNDARY_SECRET_TOKEN_XYZ987";
+    let long_line_secret = "MINIFIED_JSON_SECRET_64K_SPLIT";
+    let redactor = StreamingTestRedactor::shared(&[
+        pem_secret.as_bytes(),
+        boundary_secret.as_bytes(),
+        long_line_secret.as_bytes(),
+    ]);
+
+    // 1. Secret straddling the 64 KiB point inside a single minified JSON line with NO newlines.
+    let mut long_sink = OutputSink::new(
+        OutputSinkConfig::default()
+            .with_inline_budget(128, 64)
+            .with_spill(scratch.path(), "long-json")
+            .with_redactor(Arc::clone(&redactor)),
+    );
+    let pad_before = "a".repeat(65_530);
+    let pad_after = "z".repeat(4_096);
+    long_sink.push_str(&pad_before);
+    long_sink.push_str("MINIFIED_JSON_");
+    long_sink.push_str("SECRET_64K_SPLIT");
+    long_sink.push_str(&pad_after);
+    let long_summary = long_sink.finish();
+    let long_disk = fs::read_to_string(long_summary.artifact_path.expect("path")).expect("read");
+    assert!(!long_disk.contains(long_line_secret));
+    assert!(!long_disk.contains("MINIFIED_JSON_"));
+    assert!(long_disk.contains("[REDACTED]"));
+
+    // 2. Multiline PEM private key split across lines and chunks.
+    let mut pem_sink = OutputSink::new(
+        OutputSinkConfig::default()
+            .with_inline_budget(64, 32)
+            .with_spill(scratch.path(), "pem-key")
+            .with_redactor(Arc::clone(&redactor)),
+    );
+    pem_sink.push_str("header-line-before-key-padding-padding\n");
+    pem_sink.push_str("-----BEGIN PRIVATE KEY-----\n");
+    pem_sink.push_str("MIIEvQIBADANBgkq\n");
+    pem_sink.push_str("-----END PRIVATE KEY-----\n");
+    pem_sink.push_str("trailer-line-after-key-padding-padding\n");
+    let pem_summary = pem_sink.finish();
+    let pem_disk = fs::read_to_string(pem_summary.artifact_path.expect("path")).expect("read");
+    assert!(!pem_disk.contains("MIIEvQIBADANBgkq"), "disk={pem_disk}");
+    assert!(!pem_disk.contains("BEGIN PRIVATE KEY"), "disk={pem_disk}");
+    assert!(pem_disk.contains("[REDACTED]"), "disk={pem_disk}");
+
+    // 3. Secret straddling the exact `artifact_head_bytes` boundary (head=64, max=256):
+    //    because redaction runs BEFORE head/tail splitting, neither the head nor the tail may
+    //    contain any raw prefix/suffix of the secret.
+    for prefix_len in [54usize, 55] {
+        let mut head_split_sink = OutputSink::new(
+            OutputSinkConfig::default()
+                .with_inline_budget(48, 24)
+                .with_artifact_cap(256, 64)
+                .with_spill(scratch.path(), "head-boundary")
+                .with_redactor(Arc::clone(&redactor)),
+        );
+        // `prefix_len` bytes of prefix + 28-byte secret -> straddles byte 64 directly!
+        head_split_sink.push_str(&"H".repeat(prefix_len));
+        head_split_sink.push_str("BOUNDARY_SECRET_");
+        head_split_sink.push_str("TOKEN_XYZ987");
+        head_split_sink.push_str(&"M".repeat(400));
+        head_split_sink.push_str("\nFINAL_TAIL_MARKER\n");
+        let split_summary = head_split_sink.finish();
+        let split_disk = fs::read_to_string(split_summary.artifact_path.expect("path"))
+            .expect("read split spill");
+        assert!(
+            !split_disk.contains("BOUNDARY_SECRET"),
+            "secret prefix leaked into artifact head (prefix_len={prefix_len}): {split_disk}"
+        );
+        assert!(
+            !split_disk.contains("TOKEN_XYZ987"),
+            "secret suffix leaked into artifact (prefix_len={prefix_len}): {split_disk}"
+        );
+        if prefix_len == 54 {
+            assert!(split_disk.contains("[REDACTED]"), "disk={split_disk}");
+        } else {
+            assert!(split_disk.contains("[REDACTED"), "disk={split_disk}");
+        }
+        assert!(
+            split_disk.contains("[ARTIFACT TRUNCATED:"),
+            "disk={split_disk}"
+        );
+        assert!(
+            split_disk.contains("FINAL_TAIL_MARKER"),
+            "disk={split_disk}"
+        );
+    }
+}
+
+#[test]
 fn small_output_does_not_create_spill_file() {
     let scratch = tempfile::tempdir().expect("scratch dir");
     let mut sink = OutputSink::new(
         OutputSinkConfig::default()
             .with_inline_budget(4096, 1024)
             .with_spill(scratch.path(), "small-run")
-            .with_redactor(test_redactor()),
+            .with_redactor(sample_redactor()),
     );
     sink.push_str("hello world\n");
     let summary = sink.finish();
@@ -138,7 +294,7 @@ fn artifact_cap_elides_middle_of_oversized_spill_file() {
             .with_inline_budget(64, 32)
             .with_artifact_cap(256, 96)
             .with_spill(scratch.path(), "capped-run")
-            .with_redactor(test_redactor()),
+            .with_redactor(sample_redactor()),
     );
     for idx in 1..=50 {
         sink.push_str(&format!("entry-{idx:02}-abcdefghijkl\n"));

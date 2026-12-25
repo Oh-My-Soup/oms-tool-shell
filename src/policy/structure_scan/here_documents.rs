@@ -11,6 +11,8 @@ pub(super) struct PendingHereDocument {
     is_expanded: bool,
     /// How many frames were open at the `<<`.
     frame_count: usize,
+    /// Top-level `(pipeline_idx, stage_idx)` where `<<` appeared, if outside nested frames.
+    owner: Option<(usize, usize)>,
 }
 
 impl<'a> Scanner<'a> {
@@ -87,11 +89,16 @@ impl<'a> Scanner<'a> {
             self.take(1);
         }
         self.scan.has_unclear_end |= quote.is_some();
+        let owner = self
+            .stack
+            .is_empty()
+            .then_some((self.scan.pipelines.len(), self.pipeline.len()));
         self.pending_documents.push(PendingHereDocument {
             delimiter,
             strips_tabs,
             is_expanded: !has_quotes,
             frame_count: self.stack.len(),
+            owner,
         });
     }
 
@@ -126,6 +133,7 @@ impl<'a> Scanner<'a> {
             self.scan.nested_payloads.push(NestedPayload {
                 text,
                 source: PayloadSource::Input,
+                owner: document.owner,
             });
         }
     }

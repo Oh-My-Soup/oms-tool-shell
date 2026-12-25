@@ -12,7 +12,8 @@ use std::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    command_walk::{WalkOptions, walk_simple_commands},
+    command_walk::{StageFilter, WalkOptions, walk_simple_commands},
+    git_command,
     host_system::HostSystem,
     risk::{AnalysisAccumulator, ShellCommandAnalysis},
 };
@@ -222,27 +223,57 @@ fn extract_restriction_segments(command: &str) -> (Vec<String>, bool) {
     let mut segments = Vec::new();
     let options = WalkOptions {
         max_depth: MAX_PATTERN_WALK_DEPTH,
-        non_piped_only: false,
-        include_here_strings: true,
+        stage_filter: StageFilter::All,
         descend_wrappers: true,
         descend_alias_bodies: true,
         unwrap_launchers: true,
-        include_input_payloads: false,
     };
 
+    let mut last_slice_key: Option<(usize, usize, usize, usize)> = None;
     let outcome = walk_simple_commands(command, options, &mut acc, |cmd| {
-        push_unique_segment(&mut segments, normalize_whitespace(cmd.stage_text));
-        if !cmd.full_tokens.is_empty() {
-            let full_joined = cmd
-                .full_tokens
-                .iter()
-                .map(|tok| tok.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            push_unique_segment(&mut segments, normalize_whitespace(&full_joined));
+        let slice_key = (
+            cmd.depth,
+            cmd.stage_idx,
+            cmd.part_idx,
+            cmd.full_tokens.len(),
+        );
+        if last_slice_key != Some(slice_key) {
+            last_slice_key = Some(slice_key);
+            push_unique_segment(&mut segments, normalize_whitespace(cmd.stage_text));
+            if !cmd.full_tokens.is_empty() {
+                let full_joined = cmd
+                    .full_tokens
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                push_unique_segment(&mut segments, normalize_whitespace(&full_joined));
+            }
         }
         if !cmd.words.is_empty() {
             push_unique_segment(&mut segments, normalize_whitespace(&cmd.words.join(" ")));
+        }
+        if let Some(program) = cmd.program_name() {
+            let args = cmd.args();
+            if cmd
+                .words
+                .first()
+                .is_some_and(|head| head.as_str() != program.as_ref())
+            {
+                let normalized_cmd = if args.is_empty() {
+                    program.as_ref().to_owned()
+                } else {
+                    format!("{program} {}", args.join(" "))
+                };
+                push_unique_segment(&mut segments, normalize_whitespace(&normalized_cmd));
+            }
+            if program.as_ref() == "git" {
+                let (_, subcmd_slice) = git_command::split_options(args);
+                if !subcmd_slice.is_empty() {
+                    let stripped_git = format!("git {}", subcmd_slice.join(" "));
+                    push_unique_segment(&mut segments, normalize_whitespace(&stripped_git));
+                }
+            }
         }
         ControlFlow::Continue(())
     });

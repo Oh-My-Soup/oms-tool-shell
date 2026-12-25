@@ -1,6 +1,7 @@
 //! Async process stream readers, draining helpers, and background/service event loops.
 
 use std::{
+    process::ExitStatus,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -13,7 +14,7 @@ use tokio::{
 };
 
 use super::{
-    JobKey, JobStatus, ManagedProcess, ShellJobController, lock_str,
+    JobKey, JobStatus, ManagedProcess, ShellJobController, StreamingProcessOutcome, lock_str,
     probes::{
         DEFAULT_READINESS_POLL_MS, RegexLineMatcher, ServiceReadinessSpec, ServiceReadinessStatus,
         probe_tcp_once,
@@ -21,9 +22,59 @@ use super::{
 };
 use crate::{
     output_sink::{OutputSink, OutputSinkConfig},
-    pipe_streams::PipeStreams,
-    session::SessionStateCapture,
+    pipe_streams::{PipeStreamKind, PipeStreams},
+    session::{CapturedSessionState, SessionStateCapture},
 };
+
+pub(super) enum LoopStop {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+    PromoteToBackground,
+}
+
+pub(super) fn service_artifact_id(instance_id: u64, name: &str) -> String {
+    let prefix = format!("svc-{instance_id}-");
+    let max_name = 64usize.saturating_sub(prefix.len());
+    let truncated = name.get(..name.len().min(max_name)).unwrap_or("");
+    let cleaned = truncated.trim_end_matches('.');
+    if cleaned.is_empty() {
+        format!("svc-{instance_id}")
+    } else {
+        format!("{prefix}{cleaned}")
+    }
+}
+
+pub(super) fn finish_foreground(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    output_incomplete: bool,
+    handles: &StreamHandles,
+    buffers: StreamBuffers,
+    captured_state: Option<CapturedSessionState>,
+) -> StreamingProcessOutcome {
+    handles.streams.close_all();
+    let streams_snapshot = handles.streams.snapshot();
+    let summary = buffers.combined.finish();
+    let artifact = summary.to_tool_artifact();
+    let stdout = buffers.stdout.finish().output;
+    let stderr = buffers.stderr.finish().output;
+    StreamingProcessOutcome {
+        exit_code,
+        timed_out,
+        cancelled,
+        stdout,
+        stderr,
+        stdout_bytes: buffers.stdout_bytes,
+        stderr_bytes: buffers.stderr_bytes,
+        output_incomplete,
+        summary,
+        artifact,
+        streams_snapshot,
+        captured_state,
+    }
+}
 
 /// Maximum bytes read per single stdout/stderr chunk in streaming capture.
 const STREAM_READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -61,6 +112,28 @@ pub(super) struct StreamHandles {
     pub(super) stdout_id: u32,
     pub(super) stderr_id: u32,
     pub(super) combined_id: u32,
+}
+
+impl StreamHandles {
+    pub(super) fn create(
+        job_id: &str,
+        command: &str,
+        stream_ring_bytes: usize,
+    ) -> Result<Self, SdkError> {
+        let streams = PipeStreams::new(job_id, stream_ring_bytes);
+        let stdout_id =
+            streams.register_stream(PipeStreamKind::Stdout, "stdout", command, "stdout")?;
+        let stderr_id =
+            streams.register_stream(PipeStreamKind::Stderr, "stderr", command, "stderr")?;
+        let combined_id =
+            streams.register_stream(PipeStreamKind::Combined, "combined", command, "output")?;
+        Ok(Self {
+            streams,
+            stdout_id,
+            stderr_id,
+            combined_id,
+        })
+    }
 }
 
 pub(super) struct StreamBuffers {

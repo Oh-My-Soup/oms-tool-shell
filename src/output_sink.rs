@@ -17,7 +17,7 @@ mod spill;
 mod tests;
 mod types;
 
-use std::{fmt, path::PathBuf};
+use std::{collections::VecDeque, fmt, path::PathBuf, sync::Arc};
 
 use oms_contracts::ContentDigest;
 use oms_sdk::sanitize_terminal_text;
@@ -51,7 +51,7 @@ pub struct OutputSink {
     artifact_tail_budget: usize,
     scratch_dir: Option<PathBuf>,
     artifact_id: Option<String>,
-    redactor: Option<OutputRedactor>,
+    redactor: Option<Arc<dyn OutputRedactor>>,
 
     head: String,
     head_lines: u64,
@@ -72,9 +72,10 @@ pub struct OutputSink {
 
     spilling: bool,
     spill_writer: Option<SpillWriter>,
+    artifact_redactor: Option<Box<dyn OutputRedactor>>,
     artifact_head_written: usize,
     artifact_head_closed: bool,
-    artifact_tail_ring: String,
+    artifact_tail_ring: VecDeque<u8>,
     artifact_tail_incoming_bytes: u64,
     artifact_elided_bytes: u64,
     artifact_error: Option<OutputArtifactError>,
@@ -136,9 +137,10 @@ impl OutputSink {
             column_last_cut_line: 0,
             spilling: false,
             spill_writer: None,
+            artifact_redactor: None,
             artifact_head_written: 0,
             artifact_head_closed: false,
-            artifact_tail_ring: String::new(),
+            artifact_tail_ring: VecDeque::new(),
             artifact_tail_incoming_bytes: 0,
             artifact_elided_bytes: 0,
             artifact_error: None,
@@ -521,18 +523,21 @@ impl OutputSink {
             let (Some(dir), Some(id), Some(redactor)) = (
                 self.scratch_dir.as_deref(),
                 self.artifact_id.as_deref(),
-                self.redactor.clone(),
+                self.redactor.as_deref(),
             ) else {
                 return;
             };
-            match SpillWriter::open(dir, id, redactor) {
+            match SpillWriter::open(dir, id) {
                 Ok(writer) => {
                     self.spill_writer = Some(writer);
-                    // Replay earlier retained bytes verbatim before appending the overflowing chunk.
+                    self.artifact_redactor = Some(redactor.new_stream());
+                    // Replay earlier retained bytes verbatim through the streaming redactor before
+                    // appending the overflowing chunk so secrets spanning the inline/spill or
+                    // head/tail boundaries are always redacted completely (`CS-55`).
                     let head_copy = self.head.clone();
                     let tail_copy = self.tail.clone();
-                    self.emit_to_artifact(&head_copy);
-                    self.emit_to_artifact(&tail_copy);
+                    self.push_raw_to_artifact(head_copy.as_bytes());
+                    self.push_raw_to_artifact(tail_copy.as_bytes());
                 }
                 Err(err) => {
                     self.record_artifact_error(err);
@@ -540,11 +545,22 @@ impl OutputSink {
                 }
             }
         }
-        self.emit_to_artifact(chunk);
+        self.push_raw_to_artifact(chunk.as_bytes());
     }
 
-    fn emit_to_artifact(&mut self, chunk: &str) {
-        if self.artifact_error.is_some() || chunk.is_empty() {
+    fn push_raw_to_artifact(&mut self, raw: &[u8]) {
+        if self.artifact_error.is_some() || raw.is_empty() {
+            return;
+        }
+        let redacted = match self.artifact_redactor.as_mut() {
+            Some(redactor) => redactor.push_chunk(raw),
+            None => return,
+        };
+        self.write_redacted_to_artifact(&redacted);
+    }
+
+    fn write_redacted_to_artifact(&mut self, redacted: &[u8]) {
+        if self.artifact_error.is_some() || redacted.is_empty() {
             return;
         }
         let room = if self.artifact_head_closed {
@@ -553,23 +569,24 @@ impl OutputSink {
             self.artifact_head_budget
                 .saturating_sub(self.artifact_head_written)
         };
-        if room >= chunk.len() {
+        if room >= redacted.len() {
             if let Some(writer) = &mut self.spill_writer {
-                if let Err(err) = writer.write_str(chunk) {
+                if let Err(err) = writer.write_bytes(redacted) {
                     self.record_artifact_error(err);
                     return;
                 }
             }
-            self.artifact_head_written = self.artifact_head_written.saturating_add(chunk.len());
+            self.artifact_head_written = self.artifact_head_written.saturating_add(redacted.len());
             return;
         }
 
-        let mut overflow = chunk;
+        let mut overflow = redacted;
         if room > 0 {
-            let head_slice = truncate_head_utf8(chunk, room);
+            let head_end = utf8_floor_boundary(redacted, room);
+            let head_slice = redacted.get(..head_end).unwrap_or_default();
             if !head_slice.is_empty() {
                 if let Some(writer) = &mut self.spill_writer {
-                    if let Err(err) = writer.write_str(head_slice) {
+                    if let Err(err) = writer.write_bytes(head_slice) {
                         self.record_artifact_error(err);
                         return;
                     }
@@ -578,7 +595,7 @@ impl OutputSink {
                     self.artifact_head_written.saturating_add(head_slice.len());
             }
             self.artifact_head_closed = true;
-            overflow = chunk.get(head_slice.len()..).unwrap_or_default();
+            overflow = redacted.get(head_end..).unwrap_or_default();
         }
         if overflow.is_empty() {
             return;
@@ -590,24 +607,51 @@ impl OutputSink {
             return;
         }
         if overflow.len() >= self.artifact_tail_budget {
-            truncate_tail_utf8(overflow, self.artifact_tail_budget)
-                .clone_into(&mut self.artifact_tail_ring);
+            self.artifact_tail_ring.clear();
+            let start = utf8_ceil_boundary(
+                overflow,
+                overflow.len().saturating_sub(self.artifact_tail_budget),
+            );
+            if let Some(kept) = overflow.get(start..) {
+                self.artifact_tail_ring.extend(kept);
+            }
             return;
         }
-        self.artifact_tail_ring.push_str(overflow);
+        self.artifact_tail_ring.extend(overflow);
         if self.artifact_tail_ring.len() > self.artifact_tail_budget {
-            self.artifact_tail_ring =
-                truncate_tail_utf8(&self.artifact_tail_ring, self.artifact_tail_budget).to_owned();
+            let excess = self
+                .artifact_tail_ring
+                .len()
+                .saturating_sub(self.artifact_tail_budget);
+            self.artifact_tail_ring.drain(..excess);
+            while self
+                .artifact_tail_ring
+                .front()
+                .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+            {
+                let _ = self.artifact_tail_ring.pop_front();
+            }
         }
     }
 
     fn record_artifact_error(&mut self, error: OutputArtifactError) {
         self.artifact_error.get_or_insert(error);
         self.spill_writer = None;
+        self.artifact_redactor = None;
         self.artifact_tail_ring.clear();
     }
 
     fn finalize_spill_writer(&mut self) -> Option<(String, PathBuf, ContentDigest, u64)> {
+        if self.artifact_error.is_some() || self.spill_writer.is_none() {
+            self.artifact_redactor = None;
+            return None;
+        }
+        // Flush any held-back prefix from the streaming redactor BEFORE closing the head/tail
+        // split so trailing secrets or benign suffixes land in their exact stream position.
+        if let Some(redactor) = self.artifact_redactor.take() {
+            let trailing = redactor.finish();
+            self.write_redacted_to_artifact(&trailing);
+        }
         let mut writer = self.spill_writer.take()?;
         if self.artifact_error.is_some() {
             return None;
@@ -624,7 +668,7 @@ impl OutputSink {
                 ""
             };
             let tail_sep = if !self.artifact_tail_ring.is_empty()
-                && !self.artifact_tail_ring.starts_with('\n')
+                && self.artifact_tail_ring.front() != Some(&b'\n')
             {
                 "\n"
             } else {
@@ -634,13 +678,17 @@ impl OutputSink {
                 "{head_sep}[ARTIFACT TRUNCATED: kept first {} B + last {} B of {} B; {} B elided from the middle]{tail_sep}",
                 self.artifact_head_written, tail_len, total_capped, dropped
             );
-            if let Err(err) = writer.write_str(&notice) {
+            if let Err(err) = writer.write_bytes(notice.as_bytes()) {
                 self.record_artifact_error(err);
                 return None;
             }
         }
         if !self.artifact_tail_ring.is_empty() {
-            if let Err(err) = writer.write_str(&self.artifact_tail_ring) {
+            let (first, second) = self.artifact_tail_ring.as_slices();
+            if let Err(err) = writer
+                .write_bytes(first)
+                .and_then(|()| writer.write_bytes(second))
+            {
                 self.record_artifact_error(err);
                 return None;
             }
@@ -796,4 +844,31 @@ pub(crate) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> &str {
         start = start.saturating_add(1);
     }
     text.get(start..).unwrap_or_default()
+}
+
+fn utf8_floor_boundary(bytes: &[u8], max_bytes: usize) -> usize {
+    if bytes.len() <= max_bytes {
+        return bytes.len();
+    }
+    let mut end = max_bytes;
+    while end > 0
+        && bytes
+            .get(end)
+            .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+    {
+        end = end.saturating_sub(1);
+    }
+    end
+}
+
+fn utf8_ceil_boundary(bytes: &[u8], min_start: usize) -> usize {
+    let mut start = min_start.min(bytes.len());
+    while start < bytes.len()
+        && bytes
+            .get(start)
+            .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+    {
+        start = start.saturating_add(1);
+    }
+    start
 }

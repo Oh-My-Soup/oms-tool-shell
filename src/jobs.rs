@@ -9,7 +9,6 @@ mod types;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    process::ExitStatus,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -22,12 +21,14 @@ use oms_sdk::{CancelSignal, Clock, ProgressReporter, SdkError, SystemClock};
 use tokio::sync::{Notify, mpsc, watch};
 
 use self::runner::{
-    DrainProgress, StreamBuffers, StreamChunkMsg, StreamHandles, StreamOrigin, abort_readers,
-    drain_remaining_chunks_with_progress, emit_throttled_progress, spawn_named_service_task,
+    DrainProgress, LoopStop, StreamBuffers, StreamChunkMsg, StreamHandles, StreamOrigin,
+    abort_readers, drain_remaining_chunks_with_progress, emit_throttled_progress,
+    finish_foreground, service_artifact_id, spawn_named_service_task,
     spawn_promoted_background_task, spawn_stream_reader, wait_readers,
 };
 pub(crate) use self::types::{
     ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, StreamingProcessOutcome,
+    WaitJobState,
 };
 pub use self::{
     probes::{
@@ -41,7 +42,7 @@ pub use self::{
 };
 use crate::{
     output_sink::{OutputSinkConfig, OutputSummary},
-    pipe_streams::{PipeStreamKind, PipeStreams, PipeStreamsSnapshot},
+    pipe_streams::{PipeStreams, PipeStreamsSnapshot},
     session::{CapturedSessionState, SessionStateCapture},
 };
 
@@ -73,6 +74,8 @@ struct JobRecord {
     /// When `true`, `start_named_service` is synchronously awaiting initial readiness on behalf of
     /// the `shell` call, so reaching `Ready` does not create an unreported event for `wait`.
     initial_readiness_awaited_by_start: bool,
+    /// Highest `last_event_seq` of this job that has already been reported by [`crate::WaitTool`].
+    reported_event_seq: u64,
 }
 
 /// Controller for background shell jobs, named services, live streaming, and `proc://<id>/streams`.
@@ -194,6 +197,62 @@ impl ShellJobController {
             })
             .map(snapshot_with_live_preview)
             .collect()
+    }
+
+    /// Collect snapshots and per-job unreported flags for [`crate::WaitTool`].
+    pub(crate) fn collect_jobs_for_wait(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        job_ids: &[String],
+    ) -> Vec<WaitJobState> {
+        let guard = lock_jobs(&self.jobs);
+        let to_wait_state = |rec: &JobRecord| WaitJobState {
+            snapshot: snapshot_with_live_preview(rec),
+            instance_id: rec.instance_id,
+            unreported: rec.snapshot.last_event_seq > rec.reported_event_seq,
+        };
+        if job_ids.is_empty() {
+            return guard
+                .values()
+                .filter(|rec| {
+                    rec.snapshot.session_id == session_id && rec.snapshot.branch_id == branch_id
+                })
+                .map(to_wait_state)
+                .collect();
+        }
+        job_ids
+            .iter()
+            .filter_map(|id| {
+                let key = JobKey::new(session_id, branch_id, id);
+                guard.get(&key).map(to_wait_state)
+            })
+            .collect()
+    }
+
+    /// Record that the given `(job_id, instance_id, event_seq)` events have been reported to the
+    /// caller, leaving all other jobs in the same branch untouched.
+    pub(crate) fn mark_jobs_reported(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        reported: &[(String, u64, u64)],
+    ) {
+        if reported.is_empty() {
+            return;
+        }
+        let mut guard = lock_jobs(&self.jobs);
+        for (job_id, instance_id, event_seq) in reported {
+            if *event_seq == 0 {
+                continue;
+            }
+            let key = JobKey::new(session_id, branch_id, job_id);
+            if let Some(record) = guard.get_mut(&key) {
+                if record.instance_id == *instance_id && *event_seq > record.reported_event_seq {
+                    record.reported_event_seq = *event_seq;
+                }
+            }
+        }
     }
 
     /// Return all tracked jobs across all sessions.
@@ -375,13 +434,14 @@ impl ShellJobController {
         }
 
         let pid = process.id();
-        let handles = match self.create_stream_handles(&job_id, &spec.command) {
-            Ok(handles) => handles,
-            Err(err) => {
-                drop(process.kill_and_reap().await);
-                return Err(err);
-            }
-        };
+        let handles =
+            match StreamHandles::create(&job_id, &spec.command, self.config.stream_ring_bytes) {
+                Ok(handles) => handles,
+                Err(err) => {
+                    drop(process.kill_and_reap().await);
+                    return Err(err);
+                }
+            };
 
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunkMsg>(256);
         let stdout_reader = process
@@ -515,6 +575,7 @@ impl ShellJobController {
                         sink_preview: Arc::clone(&preview),
                         readiness_notify: Arc::new(Notify::new()),
                         initial_readiness_awaited_by_start: false,
+                        reported_event_seq: 0,
                     },
                 );
 
@@ -675,7 +736,7 @@ impl ShellJobController {
         }
 
         let pid = process.id();
-        let handles = match self.create_stream_handles(&name, &command) {
+        let handles = match StreamHandles::create(&name, &command, self.config.stream_ring_bytes) {
             Ok(handles) => handles,
             Err(err) => {
                 drop(process.kill_and_reap().await);
@@ -735,6 +796,7 @@ impl ShellJobController {
                 sink_preview: Arc::clone(&preview),
                 readiness_notify: Arc::clone(&readiness_notify),
                 initial_readiness_awaited_by_start: wait_for_readiness,
+                reported_event_seq: 0,
             },
         );
         // Pass `Weak<Self>` (NOT strong `Arc`) so dropping `ShellJobController` tears down
@@ -787,26 +849,6 @@ impl ShellJobController {
         Ok(self
             .get_job_for(session_id, branch_id, &name)
             .unwrap_or(initial_snapshot))
-    }
-
-    fn create_stream_handles(
-        &self,
-        job_id: &str,
-        command: &str,
-    ) -> Result<StreamHandles, SdkError> {
-        let streams = PipeStreams::new(job_id, self.config.stream_ring_bytes);
-        let stdout_id =
-            streams.register_stream(PipeStreamKind::Stdout, "stdout", command, "stdout")?;
-        let stderr_id =
-            streams.register_stream(PipeStreamKind::Stderr, "stderr", command, "stderr")?;
-        let combined_id =
-            streams.register_stream(PipeStreamKind::Combined, "combined", command, "output")?;
-        Ok(StreamHandles {
-            streams,
-            stdout_id,
-            stderr_id,
-            combined_id,
-        })
     }
 
     fn ensure_capacity(&self) -> Result<(), SdkError> {
@@ -925,56 +967,6 @@ impl Drop for ShellJobController {
                 let _prev = tx.send_replace(true);
             }
         }
-    }
-}
-
-enum LoopStop {
-    Exited(ExitStatus),
-    TimedOut,
-    Cancelled,
-    PromoteToBackground,
-}
-
-fn service_artifact_id(instance_id: u64, name: &str) -> String {
-    let prefix = format!("svc-{instance_id}-");
-    let max_name = 64usize.saturating_sub(prefix.len());
-    let truncated = name.get(..name.len().min(max_name)).unwrap_or("");
-    let cleaned = truncated.trim_end_matches('.');
-    if cleaned.is_empty() {
-        format!("svc-{instance_id}")
-    } else {
-        format!("{prefix}{cleaned}")
-    }
-}
-
-fn finish_foreground(
-    exit_code: Option<i32>,
-    timed_out: bool,
-    cancelled: bool,
-    output_incomplete: bool,
-    handles: &StreamHandles,
-    buffers: StreamBuffers,
-    captured_state: Option<CapturedSessionState>,
-) -> StreamingProcessOutcome {
-    handles.streams.close_all();
-    let streams_snapshot = handles.streams.snapshot();
-    let summary = buffers.combined.finish();
-    let artifact = summary.to_tool_artifact();
-    let stdout = buffers.stdout.finish().output;
-    let stderr = buffers.stderr.finish().output;
-    StreamingProcessOutcome {
-        exit_code,
-        timed_out,
-        cancelled,
-        stdout,
-        stderr,
-        stdout_bytes: buffers.stdout_bytes,
-        stderr_bytes: buffers.stderr_bytes,
-        output_incomplete,
-        summary,
-        artifact,
-        streams_snapshot,
-        captured_state,
     }
 }
 

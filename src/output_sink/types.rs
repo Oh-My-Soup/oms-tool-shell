@@ -7,8 +7,25 @@ use serde::{Deserialize, Serialize};
 
 use super::OutputArtifactError;
 
-/// Redaction hook applied to every line before spill-to-disk persistence (`CS-55`).
-pub type OutputRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+/// Streaming secret redactor applied to spill-to-disk bytes before head/tail splitting (`CS-55`).
+///
+/// Implementations hold back any trailing bytes that could be the prefix of a secret until
+/// either subsequent bytes resolve the prefix in [`Self::push_chunk`] or the stream ends in
+/// [`Self::finish`]. Hosts wrapping `oms_security_runtime::StreamingLiteralRedactor` can delegate
+/// [`Self::new_stream`] to `Clone::clone`, [`Self::push_chunk`] to
+/// `StreamingLiteralRedactor::push_chunk`, and [`Self::finish`] to
+/// `StreamingLiteralRedactor::finish`.
+pub trait OutputRedactor: Send + Sync {
+    /// Create a fresh, independent streaming redactor instance for a new output stream.
+    fn new_stream(&self) -> Box<dyn OutputRedactor>;
+
+    /// Push the next raw output chunk and return only bytes whose redaction cannot change under
+    /// any subsequent bytes.
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8>;
+
+    /// Signal end-of-stream and flush any remaining held-back bytes.
+    fn finish(self: Box<Self>) -> Vec<u8>;
+}
 
 /// Default inline body budget in UTF-8 bytes (50 KiB).
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 50 * 1024;
@@ -114,11 +131,11 @@ pub struct OutputSinkConfig {
     /// Base artifact identifier (must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`). A unique
     /// collision-resistant suffix is appended when creating the file.
     pub artifact_id: Option<String>,
-    /// Secret redaction callback required before any bytes are spilled to disk (`CS-55`).
+    /// Streaming secret redactor required before any bytes are spilled to disk (`CS-55`).
     ///
     /// When `None`, spill-to-disk is disabled fail-closed so raw unredacted output is never
     /// persisted to the scratch directory.
-    pub redactor: Option<OutputRedactor>,
+    pub redactor: Option<Arc<dyn OutputRedactor>>,
 }
 
 impl fmt::Debug for OutputSinkConfig {
@@ -168,8 +185,8 @@ impl OutputSinkConfig {
         self
     }
 
-    /// Attach the secret redactor required for spill-to-disk output (`CS-55`).
-    pub fn with_redactor(mut self, redactor: OutputRedactor) -> Self {
+    /// Attach the streaming secret redactor required for spill-to-disk output (`CS-55`).
+    pub fn with_redactor(mut self, redactor: Arc<dyn OutputRedactor>) -> Self {
         self.redactor = Some(redactor);
         self
     }

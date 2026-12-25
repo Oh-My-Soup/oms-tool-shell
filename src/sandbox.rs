@@ -10,6 +10,7 @@ use std::{env, io, path::Path};
 use oms_confinement::{ConfinementError, ConfinementPolicy, ResourceLimits};
 use oms_platform_user::home_dir;
 use oms_sdk::SdkError;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use self::toolchains::Toolchains;
@@ -29,7 +30,10 @@ pub(crate) const SANDBOX_LIMITS_DESCRIPTION: &str = if cfg!(target_os = "linux")
 };
 
 /// Whether [`ShellTool`](crate::ShellTool) runs commands in a sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ShellSandbox {
     /// Commands can read and write the workspace and a private temporary directory, and run system
     /// programs and installed toolchains. They have no network and see no other files of the user.
