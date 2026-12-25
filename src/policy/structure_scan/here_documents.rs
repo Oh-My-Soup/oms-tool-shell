@@ -44,7 +44,8 @@ impl<'a> Scanner<'a> {
                     let ansi = read_ansi_quote(rest, &mut delimiter);
                     let closed = ansi.consumed > 0
                         && rest.get(ansi.consumed.saturating_sub(1)) == Some(&'\'');
-                    self.scan.has_unclear_end |= !closed || ansi.has_ambiguous || ansi.ended_with_nul;
+                    self.scan.has_unclear_end |=
+                        !closed || ansi.has_ambiguous || ansi.ended_with_nul;
                     self.take(ansi.consumed);
                     continue;
                 }
