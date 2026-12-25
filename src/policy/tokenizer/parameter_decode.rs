@@ -291,6 +291,11 @@ fn decode_raw_word_at(
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
     let chars: Vec<char> = raw.chars().collect();
+    let ctx = DecodeContext {
+        mode,
+        depth,
+        decode_quotes: true,
+    };
     let mut decoded = String::with_capacity(raw.len());
     let mut state = DecodeState::new(initial_cursor);
     let mut quote = None;
@@ -300,94 +305,44 @@ fn decode_raw_word_at(
             break;
         }
         let next = chars.get(idx.saturating_add(1)).copied();
-        match quote {
+        let next_idx = match quote {
             Some(Quote::Single) => {
                 if ch == '\'' {
                     quote = None;
                 } else {
                     state.push_char(&mut decoded, ch, mode);
                 }
-                idx = idx.saturating_add(1);
+                Some(idx.saturating_add(1))
             }
             Some(Quote::Double) => match (ch, next) {
                 ('"', _) => {
                     quote = None;
-                    idx = idx.saturating_add(1);
+                    Some(idx.saturating_add(1))
                 }
-                ('\\', Some('\n')) => {
-                    idx = idx.saturating_add(2);
-                }
+                ('\\', Some('\n')) => Some(idx.saturating_add(2)),
                 ('\\', Some(escaped @ ('$' | '`' | '"' | '\\'))) => {
                     state.push_char(&mut decoded, escaped, mode);
-                    idx = idx.saturating_add(2);
+                    Some(idx.saturating_add(2))
                 }
-                ('$', Some('$')) => {
-                    state.push_pid_dollar(&mut decoded, mode);
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('(')) if chars.get(idx.saturating_add(2)) != Some(&'(') => {
-                    if let Some(next_idx) =
-                        step_command_subst(&chars, idx, mode, &mut decoded, &mut state, acc)
-                    {
-                        idx = next_idx;
-                        continue;
-                    }
-                    break;
-                }
-                ('$', Some('{')) if mode != ParameterDecodeMode::Literal => {
-                    let ctx = DecodeContext {
-                        mode,
-                        depth,
-                        decode_quotes: true,
-                    };
-                    if let Some(next_idx) = step_braced_parameter(
-                        &chars,
-                        idx,
-                        &[],
-                        &[],
-                        ctx,
-                        &mut decoded,
-                        &mut state,
-                        acc,
-                    ) {
-                        idx = next_idx;
-                        continue;
-                    }
-                    break;
-                }
-                ('$', _) if mode != ParameterDecodeMode::Literal => {
-                    if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
-                        state.after_param_boundary = decoded.ends_with('$');
-                        idx = var_end;
-                        continue;
-                    }
-                    state.push_char(&mut decoded, ch, mode);
-                    idx = idx.saturating_add(1);
-                }
+                ('$', _) => step_dollar(&chars, idx, ctx, &mut decoded, &mut state, acc),
                 _ => {
                     state.push_char(&mut decoded, ch, mode);
-                    idx = idx.saturating_add(1);
+                    Some(idx.saturating_add(1))
                 }
             },
             None => match (ch, next) {
-                ('\\', Some('\n')) => {
-                    idx = idx.saturating_add(2);
-                }
+                ('\\', Some('\n')) => Some(idx.saturating_add(2)),
                 ('\\', Some(escaped)) => {
                     state.push_char(&mut decoded, escaped, mode);
-                    idx = idx.saturating_add(2);
+                    Some(idx.saturating_add(2))
                 }
                 ('\'', _) => {
                     quote = Some(Quote::Single);
-                    idx = idx.saturating_add(1);
+                    Some(idx.saturating_add(1))
                 }
                 ('"', _) => {
                     quote = Some(Quote::Double);
-                    idx = idx.saturating_add(1);
-                }
-                ('$', Some('$')) => {
-                    state.push_pid_dollar(&mut decoded, mode);
-                    idx = idx.saturating_add(2);
+                    Some(idx.saturating_add(1))
                 }
                 ('$', Some('\'')) => {
                     let rest = chars.get(idx.saturating_add(2)..).unwrap_or_default();
@@ -400,59 +355,62 @@ fn decode_raw_word_at(
                     state.diagnostics.has_ambiguous_ansi |=
                         ansi.has_ambiguous || (ansi.ended_with_nul && has_more_in_word);
                     state.push_str(&mut decoded, &ansi_text, mode);
-                    idx = next_idx;
+                    Some(next_idx)
                 }
                 ('$', Some('"')) => {
                     quote = Some(Quote::Double);
-                    idx = idx.saturating_add(2);
+                    Some(idx.saturating_add(2))
                 }
-                ('$', Some('(')) if chars.get(idx.saturating_add(2)) != Some(&'(') => {
-                    if let Some(next_idx) =
-                        step_command_subst(&chars, idx, mode, &mut decoded, &mut state, acc)
-                    {
-                        idx = next_idx;
-                        continue;
-                    }
-                    break;
-                }
-                ('$', Some('{')) if mode != ParameterDecodeMode::Literal => {
-                    let ctx = DecodeContext {
-                        mode,
-                        depth,
-                        decode_quotes: true,
-                    };
-                    if let Some(next_idx) = step_braced_parameter(
-                        &chars,
-                        idx,
-                        &[],
-                        &[],
-                        ctx,
-                        &mut decoded,
-                        &mut state,
-                        acc,
-                    ) {
-                        idx = next_idx;
-                        continue;
-                    }
-                    break;
-                }
-                ('$', _) if mode != ParameterDecodeMode::Literal => {
-                    if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
-                        state.after_param_boundary = decoded.ends_with('$');
-                        idx = var_end;
-                        continue;
-                    }
-                    state.push_char(&mut decoded, ch, mode);
-                    idx = idx.saturating_add(1);
-                }
+                ('$', _) => step_dollar(&chars, idx, ctx, &mut decoded, &mut state, acc),
                 _ => {
                     state.push_char(&mut decoded, ch, mode);
-                    idx = idx.saturating_add(1);
+                    Some(idx.saturating_add(1))
                 }
             },
-        }
+        };
+
+        let Some(next_idx) = next_idx else {
+            break;
+        };
+        idx = next_idx;
     }
     state.finish_nested(decoded)
+}
+
+/// Process the `$` at `chars[idx]` that opens no quote: `$$`, `$(…)`, `${…}`, `$var`, or a `$` that
+/// stands for itself. Returns the next index, or `None` if decoding should terminate immediately
+/// (depth limit or analysis budget reached).
+fn step_dollar(
+    chars: &[char],
+    idx: usize,
+    ctx: DecodeContext,
+    out: &mut String,
+    state: &mut DecodeState,
+    acc: &mut AnalysisAccumulator,
+) -> Option<usize> {
+    let next = chars.get(idx.saturating_add(1)).copied();
+    if next == Some('$') {
+        state.push_pid_dollar(out, ctx.mode);
+        return Some(idx.saturating_add(2));
+    }
+
+    if next == Some('(') && chars.get(idx.saturating_add(2)) != Some(&'(') {
+        return step_command_subst(chars, idx, ctx.mode, out, state, acc);
+    }
+
+    if ctx.mode != ParameterDecodeMode::Literal {
+        if next == Some('{') {
+            return step_braced_parameter(chars, idx, &[], &[], ctx, out, state, acc);
+        }
+
+        if let Some(var_end) = simple_emptyable_var_end(chars, idx) {
+            state.after_param_boundary = out.ends_with('$');
+            return Some(var_end);
+        }
+    }
+
+    state.push_char(out, '$', ctx.mode);
+    Some(idx.saturating_add(1))
 }
 
 /// Copy a balanced `$(…)` command substitution starting at `chars[idx]` verbatim so quotes inside

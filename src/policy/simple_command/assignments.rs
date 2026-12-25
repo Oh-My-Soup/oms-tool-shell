@@ -2,15 +2,17 @@
 //! literals (`a=( […]=1 )`), and subscript-evaluating builtin arguments (`[[`, `declare`, `printf`,
 //! `read`, `let`, etc.), including collapsed `${…}` parameter expansions.
 
+use std::ops::Range;
+
 use crate::policy::{
     analysis::{analyze_expansions, analyze_quoted_commands, analyze_recursive},
-    launcher::{is_variable_name, split_assignment_with_eq},
+    launcher::{is_variable_name, split_assignment, split_assignment_with_eq},
     risk::{AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellRisk, TOO_LONG},
     structure_scan::{HiddenParameter, PayloadSource},
     tokenizer::{
-        BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, ShellToken,
-        decode_parameter_expansion, decode_parameter_with_mode, decode_raw_word,
-        expand_unquoted_parameter_words_with_pids,
+        BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
+        ParenOperator, ShellToken, decode_parameter_expansion, decode_parameter_with_mode,
+        decode_raw_word, expand_unquoted_parameter_words_with_pids,
     },
 };
 
@@ -89,6 +91,45 @@ fn collect_subrange_pids(
     }
 }
 
+/// Token text in which the collapsed `${…}` expansions are replaced by their decoded words. A space
+/// separates two `$` that meet at the boundary of an expansion, so that they do not read as `$$`.
+#[derive(Default)]
+struct SplicedSlice {
+    text: String,
+    pid_offsets: Vec<usize>,
+    after_param_dollar: bool,
+}
+
+impl SplicedSlice {
+    /// Append `range` of `slice` with the offsets of the `$$` in it.
+    fn push_slice(&mut self, slice: &str, range: Range<usize>, pid_offsets: &[usize]) {
+        let Some(chunk) = slice.get(range.clone()).filter(|chunk| !chunk.is_empty()) else {
+            return;
+        };
+
+        if self.after_param_dollar && self.text.ends_with('$') && chunk.starts_with('$') {
+            self.text.push(' ');
+        }
+        collect_subrange_pids(
+            pid_offsets,
+            range.start,
+            range.end,
+            self.text.len(),
+            &mut self.pid_offsets,
+        );
+        self.text.push_str(chunk);
+    }
+
+    /// Append the decoded word of an expansion.
+    fn push_parameter(&mut self, word: &str) {
+        if self.text.ends_with('$') && word.starts_with('$') {
+            self.text.push(' ');
+        }
+        self.text.push_str(word);
+        self.after_param_dollar = self.text.ends_with('$');
+    }
+}
+
 fn splice_slice_in_mode(
     slice: &str,
     in_range: &[&HiddenParameter],
@@ -103,73 +144,32 @@ fn splice_slice_in_mode(
     if mode == ParameterDecodeMode::BridgeEmptyable {
         return splice_slice_bridged(slice, in_range, pids_in_range, start, acc);
     }
-    let mut spliced = String::with_capacity(slice.len());
-    let mut shifted_pids = Vec::new();
+    let mut spliced = SplicedSlice {
+        text: String::with_capacity(slice.len()),
+        ..SplicedSlice::default()
+    };
     let mut diagnostics = DecodeDiagnostics::default();
     let mut cursor = 0usize;
-    let mut after_param_dollar = false;
     for hidden in in_range {
         let rel = hidden.offset.saturating_sub(start).min(slice.len());
         let decoded = decode_parameter_with_mode(&hidden.raw, mode, acc);
         diagnostics.merge(decoded.diagnostics);
         if rel >= cursor {
-            if let Some(prefix) = slice.get(cursor..rel) {
-                if !prefix.is_empty() {
-                    if after_param_dollar && spliced.ends_with('$') && prefix.starts_with('$') {
-                        spliced.push(' ');
-                    }
-                    collect_subrange_pids(
-                        pids_in_range,
-                        cursor,
-                        rel,
-                        spliced.len(),
-                        &mut shifted_pids,
-                    );
-                    spliced.push_str(prefix);
-                }
-            }
-            if !decoded.text.is_empty() {
-                if spliced.ends_with('$') && decoded.text.starts_with('$') {
-                    spliced.push(' ');
-                }
-                spliced.push_str(&decoded.text);
-            }
-            after_param_dollar = spliced.ends_with('$');
+            spliced.push_slice(slice, cursor..rel, pids_in_range);
             cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
                 rel.saturating_add(3)
             } else {
                 rel
             };
-        } else {
-            if !decoded.text.is_empty() {
-                if spliced.ends_with('$') && decoded.text.starts_with('$') {
-                    spliced.push(' ');
-                }
-                spliced.push_str(&decoded.text);
-            }
-            after_param_dollar = spliced.ends_with('$');
         }
+        spliced.push_parameter(&decoded.text);
     }
-    if let Some(tail) = slice.get(cursor..) {
-        if !tail.is_empty() {
-            if after_param_dollar && spliced.ends_with('$') && tail.starts_with('$') {
-                spliced.push(' ');
-            }
-            collect_subrange_pids(
-                pids_in_range,
-                cursor,
-                slice.len(),
-                spliced.len(),
-                &mut shifted_pids,
-            );
-            spliced.push_str(tail);
-        }
-    }
+    spliced.push_slice(slice, cursor..slice.len(), pids_in_range);
     if mode == ParameterDecodeMode::Literal {
-        return ParameterDecodeResult::literal(spliced, diagnostics);
+        return ParameterDecodeResult::literal(spliced.text, diagnostics);
     }
     let mut expanded =
-        expand_unquoted_parameter_words_with_pids(&spliced, &shifted_pids, mode, acc);
+        expand_unquoted_parameter_words_with_pids(&spliced.text, &spliced.pid_offsets, mode, acc);
     expanded.diagnostics.merge(diagnostics);
     expanded
 }
@@ -458,6 +458,42 @@ pub(super) fn inspect_assignment_token(
     }
 }
 
+/// Inspect the `name=value` words between `env` and the program that it runs.
+pub(super) fn inspect_env_assignments(
+    words: &[ShellToken],
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    for word in words {
+        if let Some((name, value)) = split_assignment(&word.text) {
+            inspect_assignment_token(word, name, value, depth, acc);
+        }
+    }
+}
+
+/// Inspect the assignments among the arguments of `declare` and similar builtins, including array
+/// literals.
+pub(super) fn inspect_declared_assignments(
+    args: &[ShellToken],
+    depth: usize,
+    acc: &mut AnalysisAccumulator,
+) {
+    for (idx, arg) in args.iter().enumerate() {
+        let Some((name, value)) = split_assignment(&arg.text) else {
+            continue;
+        };
+        inspect_assignment_token(arg, name, value, depth, acc);
+
+        let opens_array = args
+            .get(idx.saturating_add(1))
+            .is_some_and(|next| next.paren == ParenOperator::ArrayOpen);
+        if value.is_empty() && opens_array {
+            let elements = args.get(idx.saturating_add(2)..).unwrap_or_default();
+            inspect_array_elements(elements, depth, acc);
+        }
+    }
+}
+
 /// Whether byte `offset` lies inside any `[…]` bracket span in `text`.
 fn offset_in_brackets(text: &str, offset: usize) -> bool {
     let Some(before) = text.get(..offset) else {
@@ -513,6 +549,17 @@ pub(super) fn inspect_subscript_token(
     analyze_subscript_candidates(&shell_token.text, &candidates, true, depth, acc);
 }
 
+/// Byte offset of the value if `=` or `+=` stands at `operator_start`.
+fn assignment_value_start(text: &str, operator_start: usize) -> Option<usize> {
+    let rest = text.get(operator_start..).unwrap_or_default();
+    if rest.starts_with('=') {
+        return Some(operator_start.saturating_add(1));
+    }
+
+    rest.starts_with("+=")
+        .then(|| operator_start.saturating_add(2))
+}
+
 /// Split a `[subscript]=value` or `[subscript]+=value` prefix into
 /// `(subscript_end_exclusive, value_start)` byte offsets.
 fn split_bracket_assignment(text: &str) -> Option<(usize, usize)> {
@@ -527,20 +574,13 @@ fn split_bracket_assignment(text: &str) -> Option<(usize, usize)> {
             ']' => {
                 depth = depth.saturating_sub(1);
                 let end = offset.saturating_add(1);
-                let rest = text.get(end..).unwrap_or_default();
-                let value_start = if rest.starts_with('=') {
-                    Some(end.saturating_add(1))
-                } else if rest.starts_with("+=") {
-                    Some(end.saturating_add(2))
-                } else {
-                    None
+                let Some(value_start) = assignment_value_start(text, end) else {
+                    continue;
                 };
-                if let Some(value_start) = value_start {
-                    if depth == 0 {
-                        return Some((end, value_start));
-                    }
-                    fallback = Some((end, value_start));
+                if depth == 0 {
+                    return Some((end, value_start));
                 }
+                fallback = Some((end, value_start));
             }
             _ => {}
         }
@@ -556,6 +596,26 @@ struct MultiTokenSubscript {
     end_idx: usize,
     sub_end: usize,
     val_start: usize,
+}
+
+/// Find where a subscript with `depth` open brackets closes in `text` with a `=` or `+=` behind it,
+/// as `(subscript_end_exclusive, value_start)` byte offsets. Updates `depth` for the next token.
+fn close_subscript_assignment(text: &str, depth: &mut usize) -> Option<(usize, usize)> {
+    for (offset, ch) in text.char_indices() {
+        match ch {
+            '[' => *depth = depth.saturating_add(1),
+            ']' => {
+                *depth = depth.saturating_sub(1);
+                let sub_end = offset.saturating_add(1);
+                let value_start = assignment_value_start(text, sub_end);
+                if let (0, Some(val_start)) = (*depth, value_start) {
+                    return Some((sub_end, val_start));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Find the closing token of a multi-token bracket subscript (`a[0 + x]=1` or `[0 + x]=1`) whose
@@ -583,34 +643,13 @@ fn find_multi_token_subscript(
         .enumerate()
     {
         let end_idx = start_idx.saturating_add(1).saturating_add(offset_idx);
-        for (byte_offset, ch) in token.text.char_indices() {
-            match ch {
-                '[' => depth = depth.saturating_add(1),
-                ']' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        let sub_end = byte_offset.saturating_add(1);
-                        let rest = token.text.get(sub_end..).unwrap_or_default();
-                        if rest.starts_with('=') {
-                            return Some(MultiTokenSubscript {
-                                start_idx,
-                                end_idx,
-                                sub_end,
-                                val_start: sub_end.saturating_add(1),
-                            });
-                        }
-                        if rest.starts_with("+=") {
-                            return Some(MultiTokenSubscript {
-                                start_idx,
-                                end_idx,
-                                sub_end,
-                                val_start: sub_end.saturating_add(2),
-                            });
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if let Some((sub_end, val_start)) = close_subscript_assignment(&token.text, &mut depth) {
+            return Some(MultiTokenSubscript {
+                start_idx,
+                end_idx,
+                sub_end,
+                val_start,
+            });
         }
     }
     None

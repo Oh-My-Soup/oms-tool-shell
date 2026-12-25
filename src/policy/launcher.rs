@@ -78,26 +78,27 @@ pub(super) fn split_assignment_with_eq(token: &str) -> Option<(&str, usize, &str
     if !rest.starts_with('[') {
         return None;
     }
+    let after_bracket = subscript_end(rest)?;
+    let tail = rest.get(after_bracket..).unwrap_or_default();
+    let tail_offset = name_end.saturating_add(after_bracket);
+    if let Some(value) = tail.strip_prefix('=') {
+        return Some((name, tail_offset, value));
+    }
+
+    let value = tail.strip_prefix("+=")?;
+    Some((name, tail_offset.saturating_add(1), value))
+}
+
+/// Byte offset behind the `]` that closes the `[` at the start of `text`.
+fn subscript_end(text: &str) -> Option<usize> {
     let mut depth = 0usize;
-    for (rel_offset, ch) in rest.char_indices() {
+    for (offset, ch) in text.char_indices() {
         match ch {
             '[' => depth = depth.saturating_add(1),
             ']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    let after_bracket = rel_offset.saturating_add(1);
-                    let tail = rest.get(after_bracket..).unwrap_or_default();
-                    if let Some(value) = tail.strip_prefix('=') {
-                        return Some((name, name_end.saturating_add(after_bracket), value));
-                    }
-                    if let Some(value) = tail.strip_prefix("+=") {
-                        return Some((
-                            name,
-                            name_end.saturating_add(after_bracket).saturating_add(1),
-                            value,
-                        ));
-                    }
-                    return None;
+                    return Some(offset.saturating_add(1));
                 }
             }
             _ => {}

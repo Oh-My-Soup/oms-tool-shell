@@ -157,336 +157,347 @@ fn append_sanitized_word(word: &str, opts: SanitizeOptions, sink: &mut SanitizeS
         sink.diagnostics.hit_depth_limit = true;
         return;
     }
-    let chars: Vec<char> = word.chars().collect();
-    let mut quote = None;
-    let mut after_param_dollar = false;
-    let mut after_double_param_dollar = false;
-    let mut idx = 0usize;
 
-    while let Some(&ch) = chars.get(idx) {
-        if !sink.acc.charge(1) {
+    let mut sanitizer = WordSanitizer {
+        chars: word.chars().collect(),
+        opts,
+        quote: None,
+        after_param_dollar: false,
+        after_double_param_dollar: false,
+        sink,
+    };
+    let mut idx = 0usize;
+    while let Some(&ch) = sanitizer.chars.get(idx) {
+        if !sanitizer.sink.acc.charge(1) {
             break;
         }
-        let next = chars.get(idx.saturating_add(1)).copied();
-        match quote {
+        let Some(next_idx) = sanitizer.step(idx, ch) else {
+            break;
+        };
+        idx = next_idx;
+    }
+}
+
+/// Whether the text at `idx`, just behind an opening `"`, begins with a `$` or `\$`.
+pub(super) fn starts_with_quoted_dollar(chars: &[char], idx: usize) -> bool {
+    matches!(chars.get(idx..), Some(['$', ..] | ['\\', '$', ..]))
+}
+
+/// State of one [`append_sanitized_word`] pass. Each step returns the next character index, or
+/// `None` when the analysis budget is exhausted.
+struct WordSanitizer<'a, 'sink> {
+    chars: Vec<char>,
+    opts: SanitizeOptions,
+    quote: Option<Quote>,
+    /// Whether the last output is a `$` from an unquoted parameter expansion.
+    after_param_dollar: bool,
+    /// Whether the last output is a `$` from a parameter expansion in the open double quotes.
+    after_double_param_dollar: bool,
+    sink: &'a mut SanitizeSink<'sink>,
+}
+
+impl WordSanitizer<'_, '_> {
+    fn step(&mut self, idx: usize, ch: char) -> Option<usize> {
+        match self.quote {
             Some(Quote::Single) => {
-                sink.out.push(ch);
+                self.sink.out.push(ch);
                 if ch == '\'' {
-                    quote = None;
+                    self.quote = None;
                 }
-                idx = idx.saturating_add(1);
+                Some(idx.saturating_add(1))
             }
-            Some(Quote::Double) => match (ch, next) {
-                ('\\', Some('\n')) => idx = idx.saturating_add(2),
-                ('\\', Some(escaped)) => {
-                    if after_double_param_dollar && escaped == '$' {
-                        sink.out.push(' ');
-                    }
-                    after_double_param_dollar = false;
-                    sink.out.push('\\');
-                    sink.out.push(escaped);
-                    idx = idx.saturating_add(2);
+            Some(Quote::Double) => self.step_double_quoted(idx, ch),
+            None => self.step_unquoted(idx, ch),
+        }
+    }
+
+    /// Keep a `$` that comes next apart from the `$` of an expansion before it.
+    fn separate_dollar(&mut self, starts_with_dollar: bool) {
+        if self.after_param_dollar && starts_with_dollar {
+            self.sink.out.push_str("\\ ");
+        }
+        self.after_param_dollar = false;
+    }
+
+    /// The same as [`Self::separate_dollar`] in double quotes.
+    fn separate_double_quoted_dollar(&mut self, starts_with_dollar: bool) {
+        if self.after_double_param_dollar && starts_with_dollar {
+            self.sink.out.push(' ');
+        }
+        self.after_double_param_dollar = false;
+    }
+
+    /// Keep `${inner}` collapsed in the output.
+    fn preserve_parameter(&mut self, inner: &str) {
+        self.sink.hidden.push(HiddenParameter {
+            offset: self.sink.out.len(),
+            raw: format!("${{{inner}}}"),
+        });
+        self.sink.out.push_str("${}");
+    }
+
+    fn parameter_body(&self, start: usize, end: usize) -> String {
+        self.chars
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
+            .collect()
+    }
+
+    fn step_double_quoted(&mut self, idx: usize, ch: char) -> Option<usize> {
+        let next = self.chars.get(idx.saturating_add(1)).copied();
+        match (ch, next) {
+            ('\\', Some('\n')) => Some(idx.saturating_add(2)),
+            ('\\', Some(escaped)) => {
+                self.separate_double_quoted_dollar(escaped == '$');
+                self.sink.out.push('\\');
+                self.sink.out.push(escaped);
+                Some(idx.saturating_add(2))
+            }
+            ('"', _) => {
+                self.after_double_param_dollar = false;
+                self.sink.out.push('"');
+                self.quote = None;
+                Some(idx.saturating_add(1))
+            }
+            ('$', Some('$')) => {
+                self.separate_double_quoted_dollar(true);
+                self.sink.out.push_str("$$");
+                Some(idx.saturating_add(2))
+            }
+            ('$', Some('{')) => self.step_double_quoted_parameter(idx),
+            _ => {
+                self.separate_double_quoted_dollar(ch == '$');
+                self.sink.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    fn step_double_quoted_parameter(&mut self, idx: usize) -> Option<usize> {
+        let body_start = idx.saturating_add(2);
+        match find_matching_brace(&self.chars, body_start, self.sink.acc) {
+            BraceMatch::LimitReached => None,
+            BraceMatch::Found(close) => {
+                let inner = self.parameter_body(body_start, close);
+                self.splice_double_quoted_parameter(&inner);
+                Some(close.saturating_add(1))
+            }
+            BraceMatch::Unclosed => {
+                self.separate_double_quoted_dollar(true);
+                self.sink.out.push('$');
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    fn splice_double_quoted_parameter(&mut self, inner: &str) {
+        let action = classify_split_action(
+            inner,
+            self.opts.mode,
+            self.sink.has_unknown_parameter,
+            self.sink.acc,
+        );
+        match action {
+            SplitAction::Expand(word) => self.splice_double_quoted_word(word),
+            SplitAction::Elide => {}
+            SplitAction::Placeholder => {
+                self.after_double_param_dollar = false;
+                self.sink.out.push('0');
+            }
+            SplitAction::Keep => {
+                self.separate_double_quoted_dollar(true);
+                self.preserve_parameter(inner);
+            }
+        }
+    }
+
+    /// Append the decoded `word` of an expansion in double quotes, where it stays one word.
+    fn splice_double_quoted_word(&mut self, word: &str) {
+        let mode = match self.opts.mode {
+            ParameterSplitMode::AllWords | ParameterSplitMode::SetVariables => {
+                ParameterDecodeMode::RhsWords
+            }
+            ParameterSplitMode::UnsetVariables => ParameterDecodeMode::UnsetVariables,
+            ParameterSplitMode::EmptySetVariables => ParameterDecodeMode::ElideEmptyable,
+        };
+        let depth = self.opts.depth.saturating_add(1);
+        let decoded = decode_raw_word(word, mode, depth, self.sink.acc);
+        self.sink.diagnostics.merge(decoded.diagnostics);
+        if decoded.text.is_empty() {
+            return;
+        }
+
+        self.separate_double_quoted_dollar(decoded.text.starts_with('$'));
+        for ch in decoded.text.chars() {
+            if matches!(ch, '\\' | '"' | '$' | '`') {
+                self.sink.out.push('\\');
+            }
+            self.sink.out.push(ch);
+        }
+        self.after_double_param_dollar = decoded.text.ends_with('$');
+    }
+
+    fn step_unquoted(&mut self, idx: usize, ch: char) -> Option<usize> {
+        let next = self.chars.get(idx.saturating_add(1)).copied();
+        match (ch, next) {
+            ('\\', Some('\n')) => Some(idx.saturating_add(2)),
+            ('\\', Some(escaped)) => {
+                self.separate_dollar(escaped == '$');
+                self.sink.out.push('\\');
+                self.sink.out.push(escaped);
+                Some(idx.saturating_add(2))
+            }
+            ('\'', Some('\'')) => {
+                self.sink.out.push_str("''");
+                Some(idx.saturating_add(2))
+            }
+            ('\'', _) => {
+                self.separate_dollar(next == Some('$'));
+                self.sink.out.push('\'');
+                self.quote = Some(Quote::Single);
+                Some(idx.saturating_add(1))
+            }
+            ('"', Some('"')) => {
+                self.sink.out.push_str("\"\"");
+                Some(idx.saturating_add(2))
+            }
+            ('"', _) => {
+                let body_start = idx.saturating_add(1);
+                self.separate_dollar(starts_with_quoted_dollar(&self.chars, body_start));
+                self.after_double_param_dollar = false;
+                self.sink.out.push('"');
+                self.quote = Some(Quote::Double);
+                Some(body_start)
+            }
+            ('$', _) => self.step_unquoted_dollar(idx, next),
+            ('\n', _) => {
+                self.after_param_dollar = false;
+                let blank = if self.opts.escape_blanks { "'\n'" } else { " " };
+                self.sink.out.push_str(blank);
+                Some(idx.saturating_add(1))
+            }
+            (' ' | '\t', _) => {
+                self.after_param_dollar = false;
+                if self.opts.escape_blanks {
+                    self.sink.out.push('\\');
                 }
-                ('"', _) => {
-                    after_double_param_dollar = false;
-                    sink.out.push('"');
-                    quote = None;
-                    idx = idx.saturating_add(1);
+                self.sink.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            (';' | '|' | '&' | '<' | '>' | '(' | ')' | '#' | '`', _) => {
+                self.after_param_dollar = false;
+                self.sink.out.push('\\');
+                self.sink.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            _ => {
+                self.after_param_dollar = false;
+                self.sink.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    fn step_unquoted_dollar(&mut self, idx: usize, next: Option<char>) -> Option<usize> {
+        let body_start = idx.saturating_add(2);
+        let after_next = self.chars.get(body_start).copied();
+        match next {
+            Some('$') => {
+                self.separate_dollar(true);
+                self.sink.out.push_str("$$");
+                Some(body_start)
+            }
+            Some('\'') => self.step_ansi_quote(body_start),
+            Some('"') if after_next == Some('"') => {
+                self.sink.out.push_str("$\"\"");
+                Some(idx.saturating_add(3))
+            }
+            Some('"') => {
+                self.separate_dollar(starts_with_quoted_dollar(&self.chars, body_start));
+                self.after_double_param_dollar = false;
+                self.sink.out.push_str("$\"");
+                self.quote = Some(Quote::Double);
+                Some(body_start)
+            }
+            Some('(') if after_next == Some(')') => {
+                self.separate_dollar(true);
+                self.sink.out.push_str("$()");
+                Some(idx.saturating_add(3))
+            }
+            Some('{') => self.step_unquoted_parameter(idx),
+            _ => {
+                self.separate_dollar(true);
+                let dollar = if starts_simple_var(next) { "$" } else { "\\$" };
+                self.sink.out.push_str(dollar);
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    /// Copy the `$'…'` whose body begins at `body_start`.
+    fn step_ansi_quote(&mut self, body_start: usize) -> Option<usize> {
+        let after = self.chars.get(body_start..).unwrap_or_default();
+        let (_, consumed) = split_ansi_quote(after);
+        if !self.sink.acc.charge(consumed) {
+            return None;
+        }
+
+        let mut raw = String::with_capacity(consumed.saturating_add(2));
+        raw.push_str("$'");
+        raw.extend(after.get(..consumed).unwrap_or_default());
+        let needs_separator =
+            self.after_param_dollar && decoded_dollar_edges(&raw, self.sink.acc).0;
+        self.separate_dollar(needs_separator);
+        self.sink.out.push_str(&raw);
+        Some(body_start.saturating_add(consumed))
+    }
+
+    fn step_unquoted_parameter(&mut self, idx: usize) -> Option<usize> {
+        let body_start = idx.saturating_add(2);
+        match find_matching_brace(&self.chars, body_start, self.sink.acc) {
+            BraceMatch::LimitReached => None,
+            BraceMatch::Found(close) => {
+                let inner = self.parameter_body(body_start, close);
+                self.splice_unquoted_parameter(&inner);
+                Some(close.saturating_add(1))
+            }
+            BraceMatch::Unclosed => {
+                self.separate_dollar(true);
+                self.sink.out.push_str("\\$");
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    fn splice_unquoted_parameter(&mut self, inner: &str) {
+        let action = classify_split_action(
+            inner,
+            self.opts.mode,
+            self.sink.has_unknown_parameter,
+            self.sink.acc,
+        );
+        match action {
+            SplitAction::Expand(word) => {
+                let opts = SanitizeOptions {
+                    depth: self.opts.depth.saturating_add(1),
+                    ..self.opts
+                };
+                splice_expanded_word(word, opts, &mut self.after_param_dollar, self.sink);
+            }
+            SplitAction::Elide => {}
+            SplitAction::Placeholder => {
+                self.after_param_dollar = false;
+                self.sink.out.push('0');
+            }
+            SplitAction::Keep => {
+                self.separate_dollar(true);
+                if is_ifs_inner(inner) {
+                    self.sink.out.push_str("${IFS}");
+                } else {
+                    self.preserve_parameter(inner);
                 }
-                ('$', Some('$')) => {
-                    if after_double_param_dollar {
-                        sink.out.push(' ');
-                    }
-                    after_double_param_dollar = false;
-                    sink.out.push_str("$$");
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('{')) => {
-                    match find_matching_brace(&chars, idx.saturating_add(2), sink.acc) {
-                        BraceMatch::LimitReached => break,
-                        BraceMatch::Found(close) => {
-                            let inner: String = chars
-                                .get(idx.saturating_add(2)..close)
-                                .unwrap_or_default()
-                                .iter()
-                                .collect();
-                            match classify_split_action(
-                                &inner,
-                                opts.mode,
-                                sink.has_unknown_parameter,
-                                sink.acc,
-                            ) {
-                                SplitAction::Expand(nested_word) => {
-                                    let decode_mode = match opts.mode {
-                                        ParameterSplitMode::AllWords
-                                        | ParameterSplitMode::SetVariables => {
-                                            ParameterDecodeMode::RhsWords
-                                        }
-                                        ParameterSplitMode::UnsetVariables => {
-                                            ParameterDecodeMode::UnsetVariables
-                                        }
-                                        ParameterSplitMode::EmptySetVariables => {
-                                            ParameterDecodeMode::ElideEmptyable
-                                        }
-                                    };
-                                    let decoded = decode_raw_word(
-                                        nested_word,
-                                        decode_mode,
-                                        opts.depth.saturating_add(1),
-                                        sink.acc,
-                                    );
-                                    sink.diagnostics.merge(decoded.diagnostics);
-                                    if !decoded.text.is_empty() {
-                                        if after_double_param_dollar
-                                            && decoded.text.starts_with('$')
-                                        {
-                                            sink.out.push(' ');
-                                        }
-                                        for decoded_ch in decoded.text.chars() {
-                                            if matches!(decoded_ch, '\\' | '"' | '$' | '`') {
-                                                sink.out.push('\\');
-                                            }
-                                            sink.out.push(decoded_ch);
-                                        }
-                                        after_double_param_dollar = decoded.text.ends_with('$');
-                                    }
-                                }
-                                SplitAction::Elide => {}
-                                SplitAction::Placeholder => {
-                                    after_double_param_dollar = false;
-                                    sink.out.push('0');
-                                }
-                                SplitAction::Keep => {
-                                    if after_double_param_dollar {
-                                        sink.out.push(' ');
-                                        after_double_param_dollar = false;
-                                    }
-                                    sink.hidden.push(HiddenParameter {
-                                        offset: sink.out.len(),
-                                        raw: format!("${{{inner}}}"),
-                                    });
-                                    sink.out.push_str("${}");
-                                }
-                            }
-                            idx = close.saturating_add(1);
-                        }
-                        BraceMatch::Unclosed => {
-                            if after_double_param_dollar {
-                                sink.out.push(' ');
-                                after_double_param_dollar = false;
-                            }
-                            sink.out.push('$');
-                            idx = idx.saturating_add(1);
-                        }
-                    }
-                }
-                _ => {
-                    if ch == '$' && after_double_param_dollar {
-                        sink.out.push(' ');
-                    }
-                    after_double_param_dollar = false;
-                    sink.out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-            },
-            None => match (ch, next) {
-                ('\\', Some('\n')) => idx = idx.saturating_add(2),
-                ('\\', Some(escaped)) => {
-                    if after_param_dollar && escaped == '$' {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push('\\');
-                    sink.out.push(escaped);
-                    idx = idx.saturating_add(2);
-                }
-                ('\'', Some('\'')) => {
-                    sink.out.push_str("''");
-                    idx = idx.saturating_add(2);
-                }
-                ('\'', _) => {
-                    if after_param_dollar && next == Some('$') {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push('\'');
-                    quote = Some(Quote::Single);
-                    idx = idx.saturating_add(1);
-                }
-                ('"', Some('"')) => {
-                    sink.out.push_str("\"\"");
-                    idx = idx.saturating_add(2);
-                }
-                ('"', _) => {
-                    let starts_dollar = next == Some('$')
-                        || (next == Some('\\') && chars.get(idx.saturating_add(2)) == Some(&'$'));
-                    if after_param_dollar && starts_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    after_double_param_dollar = false;
-                    sink.out.push('"');
-                    quote = Some(Quote::Double);
-                    idx = idx.saturating_add(1);
-                }
-                ('$', Some('$')) => {
-                    if after_param_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push_str("$$");
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('\'')) => {
-                    let after = chars.get(idx.saturating_add(2)..).unwrap_or_default();
-                    let (_, consumed) = split_ansi_quote(after);
-                    if !sink.acc.charge(consumed) {
-                        break;
-                    }
-                    let mut ansi_raw = String::with_capacity(consumed.saturating_add(2));
-                    ansi_raw.push_str("$'");
-                    for &ansi_ch in after.get(..consumed).unwrap_or_default() {
-                        ansi_raw.push(ansi_ch);
-                    }
-                    if after_param_dollar && decoded_dollar_edges(&ansi_raw, sink.acc).0 {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push_str(&ansi_raw);
-                    idx = idx.saturating_add(2).saturating_add(consumed);
-                }
-                ('$', Some('"')) => {
-                    let after_open = chars.get(idx.saturating_add(2)).copied();
-                    if after_open == Some('"') {
-                        sink.out.push_str("$\"\"");
-                        idx = idx.saturating_add(3);
-                        continue;
-                    }
-                    let starts_dollar = after_open == Some('$')
-                        || (after_open == Some('\\')
-                            && chars.get(idx.saturating_add(3)) == Some(&'$'));
-                    if after_param_dollar && starts_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    after_double_param_dollar = false;
-                    sink.out.push_str("$\"");
-                    quote = Some(Quote::Double);
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('(')) if chars.get(idx.saturating_add(2)) == Some(&')') => {
-                    if after_param_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push_str("$()");
-                    idx = idx.saturating_add(3);
-                }
-                ('$', Some('{')) => {
-                    match find_matching_brace(&chars, idx.saturating_add(2), sink.acc) {
-                        BraceMatch::LimitReached => break,
-                        BraceMatch::Found(close) => {
-                            let inner: String = chars
-                                .get(idx.saturating_add(2)..close)
-                                .unwrap_or_default()
-                                .iter()
-                                .collect();
-                            match classify_split_action(
-                                &inner,
-                                opts.mode,
-                                sink.has_unknown_parameter,
-                                sink.acc,
-                            ) {
-                                SplitAction::Expand(nested_word) => {
-                                    splice_expanded_word(
-                                        nested_word,
-                                        SanitizeOptions {
-                                            escape_blanks: opts.escape_blanks,
-                                            mode: opts.mode,
-                                            depth: opts.depth.saturating_add(1),
-                                        },
-                                        &mut after_param_dollar,
-                                        sink,
-                                    );
-                                }
-                                SplitAction::Elide => {}
-                                SplitAction::Placeholder => {
-                                    after_param_dollar = false;
-                                    sink.out.push('0');
-                                }
-                                SplitAction::Keep => {
-                                    if after_param_dollar {
-                                        sink.out.push_str("\\ ");
-                                        after_param_dollar = false;
-                                    }
-                                    if is_ifs_inner(&inner) {
-                                        sink.out.push_str("${IFS}");
-                                    } else {
-                                        sink.hidden.push(HiddenParameter {
-                                            offset: sink.out.len(),
-                                            raw: format!("${{{inner}}}"),
-                                        });
-                                        sink.out.push_str("${}");
-                                    }
-                                }
-                            }
-                            idx = close.saturating_add(1);
-                        }
-                        BraceMatch::Unclosed => {
-                            if after_param_dollar {
-                                sink.out.push_str("\\ ");
-                                after_param_dollar = false;
-                            }
-                            sink.out.push_str("\\$");
-                            idx = idx.saturating_add(1);
-                        }
-                    }
-                }
-                ('$', _) if starts_simple_var(next) => {
-                    if after_param_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push('$');
-                    idx = idx.saturating_add(1);
-                }
-                ('$', _) => {
-                    if after_param_dollar {
-                        sink.out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    sink.out.push_str("\\$");
-                    idx = idx.saturating_add(1);
-                }
-                ('\n', _) => {
-                    after_param_dollar = false;
-                    if opts.escape_blanks {
-                        sink.out.push_str("'\n'");
-                    } else {
-                        sink.out.push(' ');
-                    }
-                    idx = idx.saturating_add(1);
-                }
-                (' ' | '\t', _) => {
-                    after_param_dollar = false;
-                    if opts.escape_blanks {
-                        sink.out.push('\\');
-                    }
-                    sink.out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                (';' | '|' | '&' | '<' | '>' | '(' | ')' | '#' | '`', _) => {
-                    after_param_dollar = false;
-                    sink.out.push('\\');
-                    sink.out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                _ => {
-                    after_param_dollar = false;
-                    sink.out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-            },
+            }
         }
     }
 }

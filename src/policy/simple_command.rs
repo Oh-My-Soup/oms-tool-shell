@@ -4,8 +4,9 @@ mod assignments;
 
 pub(super) use self::assignments::inspect_raw_array_subscript;
 use self::assignments::{
-    inspect_array_elements, inspect_assignment_token, inspect_subscript_slice,
-    inspect_subscript_token, inspect_value_slice, try_inspect_complex_array_assignment,
+    inspect_array_elements, inspect_assignment_token, inspect_declared_assignments,
+    inspect_env_assignments, inspect_subscript_slice, inspect_subscript_token, inspect_value_slice,
+    try_inspect_complex_array_assignment,
 };
 use super::{
     analysis::analyze_recursive,
@@ -214,11 +215,7 @@ fn analyze_words(
                 "detected `env` launcher wrapper",
             );
             let variables = shell_tokens.get(idx + 1..next_idx).unwrap_or_default();
-            for var_token in variables {
-                if let Some((name, value)) = split_assignment(&var_token.text) {
-                    inspect_assignment_token(var_token, name, value, depth, acc);
-                }
-            }
+            inspect_env_assignments(variables, depth, acc);
             idx = next_idx;
             continue;
         }
@@ -433,21 +430,7 @@ fn inspect_command_text(
                 inspect_subscript_token(arg, depth, acc);
             }
             if matches!(bin, "declare" | "export" | "local" | "readonly" | "typeset") {
-                for (arg_idx, arg) in shell_args.iter().enumerate() {
-                    if let Some((name, value)) = split_assignment(&arg.text) {
-                        inspect_assignment_token(arg, name, value, depth, acc);
-                        if value.is_empty()
-                            && shell_args
-                                .get(arg_idx.saturating_add(1))
-                                .is_some_and(|next| next.paren == ParenOperator::ArrayOpen)
-                        {
-                            let elements = shell_args
-                                .get(arg_idx.saturating_add(2)..)
-                                .unwrap_or_default();
-                            inspect_array_elements(elements, depth, acc);
-                        }
-                    }
-                }
+                inspect_declared_assignments(shell_args, depth, acc);
             }
             return false;
         }
