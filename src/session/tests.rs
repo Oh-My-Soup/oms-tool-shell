@@ -231,3 +231,27 @@ fn a_captured_directory_keeps_the_spaces_in_its_name() {
     session.apply_captured_state_str(&raw, NONCE, &[], "cd 'build '");
     assert!(session.cwd().ends_with("build "), "{:?}", session.cwd());
 }
+
+/// Such definitions can come from a file that a command sources. The guards would refuse every later
+/// command because of them.
+#[test]
+fn definitions_that_shells_read_differently_are_not_kept() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let mut session = ShellSessionState::new(workspace.path()).expect("session");
+    let empty_functions = format!("===OMS_STATE_FUNCS_{NONCE}===\n");
+    let raw = capture_without_functions(&session).replace(
+        &empty_functions,
+        &format!(
+            "alias good='echo \"it'\\''s\"'\nalias open='echo '\\''x'\n{empty_functions}\
+             __oms_capture_state ()\n{{\n  true\n}}\n\
+             clear ()\n{{\n  echo \"it's\"\n}}\n\
+             unclear ()\n{{\n  ssh host \"it's\"\n}}\n"
+        ),
+    );
+    let report = session.apply_captured_state_str(&raw, NONCE, &[], ". ./rc");
+
+    assert_eq!(session.functions().keys().collect::<Vec<_>>(), ["clear"]);
+    assert_eq!(session.aliases()["good"], "echo \"it's\"");
+    assert_eq!(report.omitted_aliases, ["open"]);
+    assert_eq!(report.omitted_functions, ["unclear"]);
+}

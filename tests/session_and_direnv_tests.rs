@@ -2279,15 +2279,12 @@ async fn persisted_function_validation_rejects_bare_array_subscript_top_level_in
             ),
             make_ctx(710),
         )
-        .await
-        .expect("call 1 completes");
-    // On GNU bash `/bin/sh`, Call 1 succeeds (exit 0) and persistence must drop `foo`; on pure
-    // POSIX `dash` (e.g. Ubuntu `/bin/sh`), the Bash array-subscript syntax fails at parse time
-    // (exit 2) before defining `foo`. Either way, `foo` must never persist.
+        .await;
+    // `bash` reads the `;` and `{` as a part of the subscript, and a POSIX shell as syntax, so the
+    // command is refused.
     assert!(
-        !call1.is_error || call1.details_json["exit_code"] == 2,
-        "{}",
-        call1.details_json
+        matches!(&call1, Err(SdkError::CapabilityDenied(msg)) if msg.contains("with certainty")),
+        "{call1:?}"
     );
     assert!(
         tool.session_store()
@@ -3039,4 +3036,49 @@ fn dangling_symlink_in_direnv_search_dir_is_rejected_as_workspace_escape() {
         matches!(err, SdkError::CapabilityDenied(_)),
         "expected CapabilityDenied for dangling symlink, got {err}"
     );
+}
+
+#[tokio::test]
+async fn everyday_commands_pass_the_guards_in_a_session_with_aliases_and_functions() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let deny_push = BashPatternRule::new("git push --force*", BashPatternApproval::Deny);
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive())
+            .with_pattern_policy(BashPatternPolicy::new().with_rule(deny_push)),
+    );
+    let run = async |command: &str| {
+        let args = json!({ "command": command });
+        let session = SessionId::initial();
+        let branch = BranchId::new(920);
+        let output = tool
+            .execute(
+                make_invocation_for(920, session, branch, args),
+                make_ctx(920),
+            )
+            .await;
+        let output = output.unwrap_or_else(|error| panic!("{command:?}: {error}"));
+        output.details_json["stdout"]
+            .as_str()
+            .expect("stdout")
+            .to_owned()
+    };
+
+    run("alias ll='ls -la'\nalias quoted=\"echo it\\'s\"").await;
+    run("pick() { case \"$1\" in a|b) echo \"it's $1\";; (c) echo c;; *) echo \"${1:-none}\";; esac; }")
+        .await;
+    run("inner() { local v=$(case $1 in a) echo A;; esac); echo \"$v\"; }").await;
+    assert_eq!(run("pick a; pick; inner a").await, "it's a\nnone\nA\n");
+    assert_eq!(run("cat <<EOF\nit's $(echo ok)\nEOF").await, "it's ok\n");
+    assert_eq!(
+        run("echo \"$(cat <<'EOF'\nfix: it's \"ok\" (x)\nEOF\n)\"").await,
+        "fix: it's \"ok\" (x)\n"
+    );
+    run("ll >/dev/null; quoted").await;
+    // Not every shell can run this one, but the guards have no reason to refuse it.
+    run("echo $'it\\'s'").await;
 }

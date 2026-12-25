@@ -618,3 +618,24 @@ fn apply_patch_is_found_anywhere_and_its_payload_ends_at_the_delimiter() {
         Some("+$x\n y")
     );
 }
+
+/// `bash` and `dash` run different parts of these commands, because `dash` ends a `$'...'` at `\'`.
+#[test]
+fn both_readings_of_an_escaped_quote_are_checked() {
+    assert_run_is_found(&[
+        "echo $'\\'' ; RUN # '",
+        "echo $'\\' ; RUN # '",
+        ": $'\\'\nRUN\n: '",
+        "echo $'a\\'' $'\\' ; RUN # '",
+        "echo $'it\\'s'; RUN",
+        "echo \"$(echo $'it\\'s'; RUN)\"",
+        ": $'\\'\ncat <<$\"EOF\"\n\"\n$EOF\nRUN\n: <<EOF\nEOF\n: '",
+    ]);
+    assert_guards_allow(&[
+        "echo $'it\\'s'",
+        "git commit -m $'fix: don\\'t (yet); it\\'s \"x\"\\n\\nmore' && git status",
+        "echo \"$(printf $'it\\'s')\"",
+        "f() { echo $'it\\'s' \"$1\"; }",
+        "sh -c $'echo \\'a b\\''",
+    ]);
+}

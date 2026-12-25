@@ -46,6 +46,13 @@ pub(super) struct ShellScan {
     /// Whether a quote, a substitution or a here-document does not end, or shells disagree on where
     /// it ends. What follows may then have been taken for text.
     pub(super) has_unclear_end: bool,
+    /// Whether the end is only unclear because a quote or an expansion is still open there. A shell
+    /// that reads the text like this reports an error instead of running that part.
+    pub(super) is_only_open: bool,
+    /// Positions of each `\'` in a `$'...'`, where a shell without that kind of quote ends it.
+    pub(super) escaped_quotes: Vec<usize>,
+    /// Positions of each `$'` that was read as a `$` in front of a plain quote.
+    plain_ansi_quotes: Vec<usize>,
 }
 
 pub(super) struct NestedPayload {
@@ -70,7 +77,7 @@ pub(super) enum PayloadSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanFrame {
     SingleQuote,
-    /// `$'…'`, where a backslash escapes the next character.
+    /// `$'...'`, where a backslash escapes the next character.
     AnsiQuote,
     DoubleQuote,
     /// The body of a here-document whose delimiter has no quotes. It never ends in a scan.
@@ -96,6 +103,14 @@ enum ScanFrame {
         stage_length: usize,
         bracket_depth: usize,
     },
+}
+
+/// Whether the shell knows the quote `$'...'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiQuotes {
+    Known,
+    /// It reads a `$` in front of a plain quote.
+    Unknown,
 }
 
 /// Whether the next word can be a keyword of the shell.
@@ -194,8 +209,40 @@ pub(super) fn scan_expansions(text: &str, acc: &mut AnalysisAccumulator) -> Shel
     Scanner::new(&chars, acc).run(Some(ScanFrame::HereDocument))
 }
 
+/// The two readings of a command with [`ShellScan::escaped_quotes`], written so that all shells agree
+/// on them: the one of shells that know `$'...'`, and the one of shells for which `$` is text there.
+pub(super) fn ansi_quote_readings(
+    cmd: &str,
+    escaped_quotes: &[usize],
+    acc: &mut AnalysisAccumulator,
+) -> [String; 2] {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut scanner = Scanner::new(&chars, acc);
+    scanner.ansi_quotes = AnsiQuotes::Unknown;
+    let plain_quotes = scanner.run(None).plain_ansi_quotes;
+
+    let mut known = String::with_capacity(cmd.len());
+    let mut unknown = String::with_capacity(cmd.len());
+    let mut is_escaped_quote = false;
+    for (position, &ch) in chars.iter().enumerate() {
+        if plain_quotes.binary_search(&position).is_ok() {
+            unknown.push('\\');
+        }
+        unknown.push(ch);
+
+        if mem::take(&mut is_escaped_quote) {
+            known.push_str("047");
+        } else {
+            known.push(ch);
+            is_escaped_quote = escaped_quotes.binary_search(&position).is_ok();
+        }
+    }
+    [known, unknown]
+}
+
 struct Scanner<'a> {
     chars: &'a [char],
+    ansi_quotes: AnsiQuotes,
     acc: &'a mut AnalysisAccumulator,
     pos: usize,
     stack: Vec<ScanFrame>,
@@ -233,6 +280,7 @@ impl<'a> Scanner<'a> {
     fn new(chars: &'a [char], acc: &'a mut AnalysisAccumulator) -> Self {
         Self {
             chars,
+            ansi_quotes: AnsiQuotes::Known,
             acc,
             pos: 0,
             stack: Vec::new(),
@@ -365,11 +413,15 @@ impl<'a> Scanner<'a> {
         if ch == '\\' {
             // A shell without this kind of quote sees the end of a quote at `\'`, and ksh/zsh
             // control/meta escapes (`\c'`, `\c-'`, `\C'`, `\C-'`, `\M'`, `\M-'`) can consume `'`
-            // instead of ending `$'…'`.
+            // instead of ending `$'...'`.
             let consumes_quote = matches!(self.peek(1), Some('c' | 'C' | 'M'))
                 && (self.peek(2) == Some('\'')
                     || (self.peek(2) == Some('-') && self.peek(3) == Some('\'')));
-            self.scan.has_unclear_end |= self.peek(1) == Some('\'') || consumes_quote;
+            if self.peek(1) == Some('\'') {
+                self.scan.escaped_quotes.push(self.pos);
+                self.scan.has_unclear_end = true;
+            }
+            self.scan.has_unclear_end |= consumes_quote;
             self.take(2);
             return;
         }
@@ -798,6 +850,12 @@ impl<'a> Scanner<'a> {
     }
 
     fn open_ansi_quote(&mut self) {
+        if self.ansi_quotes == AnsiQuotes::Unknown {
+            self.scan.plain_ansi_quotes.push(self.pos);
+            self.take(1);
+            return;
+        }
+
         self.stack.push(ScanFrame::AnsiQuote);
         self.take_continued_pair();
     }
@@ -958,6 +1016,8 @@ impl<'a> Scanner<'a> {
         // If a `case` is still open, a `)` was taken for the end of a pattern that could have ended
         // the substitution around it.
         self.scan.has_unclear_end |= self.is_in_array || !self.open_cases.is_empty();
+        let is_in_subscript = |frame: &ScanFrame| matches!(frame, ScanFrame::ArraySubscript { .. });
+        let is_clear_so_far = !self.scan.has_unclear_end && !self.stack.iter().any(is_in_subscript);
         for paren in mem::take(&mut self.unclear_parens) {
             self.push_arithmetic_expression(paren.start, self.chars.len());
         }
@@ -988,6 +1048,7 @@ impl<'a> Scanner<'a> {
                 | ScanFrame::ArraySubscript { .. } => self.scan.has_unclear_end = true,
             }
         }
+        self.scan.is_only_open = is_clear_so_far && self.scan.has_unclear_end;
         self.end_pipeline();
         self.scan
     }

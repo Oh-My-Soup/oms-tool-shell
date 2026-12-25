@@ -65,6 +65,12 @@ pub(crate) fn expand_session_aliases(
                 .to_owned(),
         ));
     }
+    // The expansion refuses syntax that it cannot follow, which would be in the way of commands that
+    // have nothing to do with an alias.
+    if !names_an_alias(command, aliases) {
+        return Ok(command.to_owned());
+    }
+
     let mut total_expansions = 0usize;
     let mut total_steps = 0usize;
     let mut expander = AliasExpander::new(
@@ -76,6 +82,13 @@ pub(crate) fn expand_session_aliases(
         0,
     );
     expander.run()
+}
+
+/// Whether the name of an alias is a word somewhere in `text`. The shell only replaces a name that
+/// stands there as it is, without quotes or expansions in it.
+fn names_an_alias(text: &str, aliases: &BTreeMap<String, String>) -> bool {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '.'))
+        .any(|word| aliases.contains_key(word))
 }
 
 struct InputFrame<'a> {

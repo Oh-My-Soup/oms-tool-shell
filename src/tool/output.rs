@@ -265,7 +265,7 @@ fn append_advisory_lines(rendered: &mut String, extra: &ExtraOutputContext) {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str("[session replay limit omitted aliases: ");
+            rendered.push_str("[session replay omitted aliases: ");
             rendered.push_str(&report.omitted_aliases.join(", "));
             rendered.push(']');
         }
@@ -273,7 +273,7 @@ fn append_advisory_lines(rendered: &mut String, extra: &ExtraOutputContext) {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str("[session replay limit omitted functions: ");
+            rendered.push_str("[session replay omitted functions: ");
             rendered.push_str(&report.omitted_functions.join(", "));
             rendered.push(']');
         }

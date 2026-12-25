@@ -41,7 +41,7 @@ use self::{
     workspace_path::map_workspace_path_error,
 };
 use crate::{
-    policy::{detect_blocked_control_chars, unset_function_names},
+    policy::{detect_blocked_control_chars, is_read_with_certainty, unset_function_names},
     sandbox::ShellSandbox,
 };
 
@@ -120,11 +120,13 @@ pub struct StateUpdateReport {
     pub alias_count: usize,
     /// Number of functions currently persisted.
     pub function_count: usize,
-    /// Alias names omitted because storing them exceeded `max_aliases` or `max_replay_bytes`.
+    /// Alias names omitted because storing them exceeded `max_aliases` or `max_replay_bytes`, or
+    /// because shells could read them differently.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_aliases: Vec<String>,
     /// Function names omitted because storing them exceeded `max_functions`,
-    /// `max_function_body_bytes`, or `max_replay_bytes`.
+    /// `max_function_body_bytes`, or `max_replay_bytes`, or because shells could read them
+    /// differently.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_functions: Vec<String>,
 }
@@ -847,6 +849,12 @@ impl ShellSessionState {
             {
                 continue;
             }
+            // The guards refuse what they cannot read, and so would refuse every later command.
+            if !is_read_with_certainty(&body) {
+                report.omitted_aliases.push(name);
+                continue;
+            }
+
             let entry_bytes = rendered_alias_bytes(&name, &body);
             if self.aliases.len() >= self.limits.max_aliases
                 || used_replay_bytes.saturating_add(entry_bytes) > self.limits.max_replay_bytes
@@ -868,6 +876,7 @@ impl ShellSessionState {
                 }
                 if definition.len() > self.limits.max_function_body_bytes
                     || self.functions.len() >= self.limits.max_functions
+                    || !is_read_with_certainty(&definition)
                 {
                     report.omitted_functions.push(name);
                     continue;

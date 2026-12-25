@@ -26,6 +26,7 @@ use crate::{
         ShellCommandAnalysis, ShellRisk, ToolRedirectDecision, WORKSPACE_ROOT_HANDLE,
         analyze_shell_command, detect_apply_patch, detect_blocked_control_chars,
         detect_persistent_session_hijack, evaluated_texts, extract_inline_aliases,
+        is_read_with_certainty,
     },
     sandbox::{SANDBOX_AVAILABLE, ShellSandbox, no_sandbox_on_this_system},
     session::{
@@ -522,7 +523,8 @@ fn check_inline_expansion(
         check_expanded_apply_patch(config.apply_patch_policy)?;
     }
 
-    apply_tool_redirect(config, extra, is_service, expanded)
+    apply_tool_redirect(config, extra, is_service, expanded)?;
+    check_certainty(expanded)
 }
 
 fn check_expanded_apply_patch(policy: ApplyPatchPolicy) -> Result<(), SdkError> {
@@ -539,6 +541,18 @@ fn check_expanded_apply_patch(policy: ApplyPatchPolicy) -> Result<(), SdkError> 
     }
 }
 
+/// Refuse a command in a persistent session that cannot be read with certainty. Comes after the
+/// other guards, which can name what is wrong with a command.
+fn check_certainty(command: &str) -> Result<(), SdkError> {
+    if is_read_with_certainty(command) {
+        return Ok(());
+    }
+    Err(SdkError::CapabilityDenied(
+        "refused persistent-session command before spawn: it cannot be read with certainty, because it is too long, nested too deeply, or has a quote, substitution or here-document that not every shell ends at the same place; write it in a simpler way"
+            .to_owned(),
+    ))
+}
+
 /// Re-evaluate all security & policy guards against persisted session aliases and functions that
 /// will replay before `checked.effective_command` (fail closed!).
 pub(super) fn check_session_replay(
@@ -548,7 +562,7 @@ pub(super) fn check_session_replay(
     working_dir: Option<&Path>,
 ) -> Result<(), SdkError> {
     if session.aliases().is_empty() && session.functions().is_empty() {
-        return Ok(());
+        return check_certainty(&checked.effective_command);
     }
 
     // 1. Validate every persisted alias and function structurally.
@@ -683,7 +697,11 @@ pub(super) fn check_session_replay(
         redirect(expanded_body)?;
     }
 
-    Ok(())
+    check_certainty(&checked.effective_command)?;
+    check_certainty(&expanded_command)?;
+    other_expansions
+        .iter()
+        .try_for_each(|expanded| check_certainty(expanded))
 }
 
 fn apply_tool_redirect(

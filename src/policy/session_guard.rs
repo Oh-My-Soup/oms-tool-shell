@@ -33,7 +33,8 @@ const DISALLOWED_ALIAS_RHS_BUILTINS: &[&str] = &[
 
 /// Inspect `command` for persistent-session EXIT-trap or builtin-shadowing tampering (`CS-34`).
 ///
-/// Returns `Some(reason)` when the command must be refused fail-closed before process spawn.
+/// Returns `Some(reason)` when the command must be refused fail-closed before process spawn. That
+/// alone does not make it safe, see [`is_read_with_certainty`].
 pub(crate) fn detect_persistent_session_hijack(command: &str) -> Option<String> {
     let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
     if let Some(reason) = inspect_command_with_budget(command, MAX_GUARD_DEPTH, &mut acc) {
@@ -58,6 +59,21 @@ pub(crate) fn detect_persistent_session_hijack(command: &str) -> Option<String> 
         }
     }
     None
+}
+
+/// Whether the guards see all of `command`. If not, a part of it that some shell runs, for example
+/// behind a quote that another shell ends later, could switch off the capture of the session.
+pub(crate) fn is_read_with_certainty(command: &str) -> bool {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: true,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+    let outcome = walk_simple_commands(command, options, &mut acc, |_| ControlFlow::Continue(()));
+    !outcome.is_incomplete
 }
 
 /// Extract statically-defined `alias name=body` pairs from `command` so Call-1 persistent-session
@@ -497,7 +513,9 @@ fn inspect_decl_builtin_args(shell_args: &[ShellToken]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DISALLOWED_ALIAS_RHS_BUILTINS, detect_persistent_session_hijack};
+    use super::{
+        DISALLOWED_ALIAS_RHS_BUILTINS, detect_persistent_session_hijack, is_read_with_certainty,
+    };
 
     #[test]
     fn disallowed_alias_rhs_builtins_table_is_strictly_sorted() {
@@ -591,6 +609,27 @@ mod tests {
                 detect_persistent_session_hijack(allowed),
                 None,
                 "must allow: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn knows_what_a_shell_could_read_differently() {
+        // For `dash` the here-document ends at `$EOF`, and it runs the next line.
+        for unclear in [
+            "cat <<$'EOF'\n'\n$EOF\ntrap - EXIT\n: <<EOF\n'\nEOF",
+            "echo 'no end",
+        ] {
+            assert!(!is_read_with_certainty(unclear), "{unclear:?}");
+        }
+        for clear in ["echo $'it\\'s'", "cat <<'EOF'\nit's\nEOF"] {
+            assert!(is_read_with_certainty(clear), "{clear:?}");
+        }
+        // Both readings are inspected.
+        for blocked in [": $'\\'\ntrap - EXIT\n: '", "echo $'\\''; trap - EXIT # '"] {
+            assert!(
+                detect_persistent_session_hijack(blocked).is_some(),
+                "must reject: {blocked:?}"
             );
         }
     }

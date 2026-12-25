@@ -22,7 +22,8 @@ use super::{
         evaluates_subscripts, raw_subscript_texts, subscript_slice_texts, subscript_token_texts,
     },
     structure_scan::{
-        PayloadSource, PipelineStage, ShellScan, scan_expansions, scan_shell_structure,
+        PayloadSource, PipelineStage, ShellScan, ansi_quote_readings, scan_expansions,
+        scan_shell_structure,
     },
     tokenizer::{
         ParameterSplitMode, ParenOperator, ShellToken, TokenizedStage, expand_unquoted_ifs,
@@ -167,6 +168,7 @@ where
         options,
         acc,
         depth_exceeded: false,
+        may_end_open: false,
         visit,
     };
     match walker.walk_command(command, PayloadSource::Commands, 0) {
@@ -291,6 +293,9 @@ struct CommandWalker<'a, F> {
     options: WalkOptions,
     acc: &'a mut AnalysisAccumulator,
     depth_exceeded: bool,
+    /// Whether the text is one of several readings, which may also be the one of a shell that only
+    /// reports an error for it.
+    may_end_open: bool,
     visit: F,
 }
 
@@ -325,7 +330,12 @@ where
         if self.acc.is_budget_exhausted() {
             return self.stop_at_limit();
         }
-        if scan.has_unclear_end && source == PayloadSource::Commands {
+        if !scan.escaped_quotes.is_empty() {
+            return self.walk_ansi_quote_readings(command, &scan.escaped_quotes, source, depth);
+        }
+
+        let is_unclear = scan.has_unclear_end && !(self.may_end_open && scan.is_only_open);
+        if is_unclear && source == PayloadSource::Commands {
             self.acc.reach_limit(UNCLEAR_END);
         }
 
@@ -344,6 +354,25 @@ where
         self.walk_here_strings(&here_strings, &scan, &roles, depth)?;
         self.walk_payloads(&scan, &roles, depth)?;
         self.walk_array_subscripts(&scan, depth)
+    }
+
+    /// Walk a command that contains quotes such as `$'it\'s'`. For a shell that does not know them,
+    /// the quote ends at the `\'`, and other parts of the command are quoted.
+    fn walk_ansi_quote_readings(
+        &mut self,
+        command: &str,
+        escaped_quotes: &[usize],
+        source: PayloadSource,
+        depth: usize,
+    ) -> ControlFlow<()> {
+        let next_depth = depth.saturating_add(1);
+        let [known, unknown] = ansi_quote_readings(command, escaped_quotes, self.acc);
+        self.walk_command(&known, source, next_depth)?;
+
+        let could_end_open = std::mem::replace(&mut self.may_end_open, true);
+        let flow = self.walk_command(&unknown, source, next_depth);
+        self.may_end_open = could_end_open;
+        flow
     }
 
     /// Walk a stage, and each form that it can take once the shell splits its unquoted `${...}`.

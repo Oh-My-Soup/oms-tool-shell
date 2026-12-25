@@ -1047,3 +1047,28 @@ fn fails_closed_on_quoted_named_fd_alias_array_and_dparen_param_bypasses() {
         );
     }
 }
+
+#[test]
+fn syntax_that_the_expansion_cannot_follow_only_matters_next_to_an_alias() {
+    let aliases = BTreeMap::from([("gp".to_owned(), "git push".to_owned())]);
+    for harmless in [
+        "echo \"$(cat <<'EOF'\ntext\nEOF\n)\"",
+        "echo $[1 + 2]",
+        "grep gps log; ls gp.txt \"$(cat <<X\nX\n)\"",
+    ] {
+        assert_eq!(
+            expand_session_aliases(harmless, &aliases).expect("no alias in it"),
+            harmless
+        );
+    }
+    for unclear in [
+        "echo \"$(cat <<'EOF'\ntext\nEOF\ngp)\"",
+        "echo $[$(gp)]",
+        "echo `gp`; echo $[1]",
+    ] {
+        assert!(
+            expand_session_aliases(unclear, &aliases).is_err(),
+            "{unclear:?}"
+        );
+    }
+}
