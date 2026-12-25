@@ -1,12 +1,16 @@
 //! Splits one pipeline stage into words, without its redirections, and expands `$IFS`.
 
 mod parameter_decode;
+mod parameter_split;
 
 use std::{iter::Peekable, mem, slice};
 
-pub(super) use self::parameter_decode::{
-    BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
-    decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words,
+pub(super) use self::{
+    parameter_decode::{
+        BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
+        decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words_with_pids,
+    },
+    parameter_split::{ParameterSplitMode, expand_unquoted_parameter_defaults},
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},
@@ -42,6 +46,9 @@ pub(super) struct ShellToken {
     /// Quoted `${…}` parameter expansions that were collapsed to `${}` inside `text`, with offsets
     /// relative to `text`.
     pub(super) hidden_parameters: Vec<HiddenParameter>,
+    /// Byte offsets inside `text` where a genuine `$$` PID expansion (not a quoted `$` adjacent to
+    /// `$var` or `${…}`) was scanned.
+    pub(super) pid_dollar_offsets: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -57,8 +64,8 @@ pub(super) struct TokenizedStage {
     /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
     /// reads `a &>file b` as `a & >file b`, so another command begins there.
     pub(super) ampersand_positions: Vec<usize>,
-    /// Whether an ANSI-C quote (`$'…'`) decoded a NUL byte, an out-of-range octal escape, or
-    /// another sequence that shells handle differently.
+    /// Whether an ANSI-C quote (`$'…'`) decoded a NUL byte followed by more text in the same word,
+    /// an out-of-range octal escape, or another sequence that shells handle differently.
     pub(super) has_ambiguous_ansi_escape: bool,
 }
 
@@ -164,6 +171,11 @@ pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
             in_double = true;
             out.push(ch);
             i += 1;
+            continue;
+        }
+        if let ('$', Some(&'$')) = (ch, chars.get(i + 1)) {
+            out.push_str("$$");
+            i += 2;
             continue;
         }
         if chars.get(i..i.saturating_add(3)) == Some(&['$', '{', '}'])
@@ -284,6 +296,15 @@ enum BraceFdState {
     Invalid,
 }
 
+/// Whether the current word ended an ANSI-C quote (`$'…'`) with a decoded NUL byte, so any
+/// further text in the same word is ambiguous across shells.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AnsiNulTail {
+    #[default]
+    None,
+    Pending,
+}
+
 #[derive(Default)]
 struct Tokenizer<'a> {
     stage: TokenizedStage,
@@ -297,6 +318,7 @@ struct Tokenizer<'a> {
     /// Whether an unquoted `{` is open in the word.
     in_braces: bool,
     brace_fd: BraceFdState,
+    ansi_nul_tail: AnsiNulTail,
     quote: Option<Quote>,
     substitution_depth: usize,
     redirect: Option<RedirectTarget>,
@@ -356,6 +378,11 @@ impl Tokenizer<'_> {
                         self.word.text.push(escaped);
                         2
                     }
+                    ('$', Some('$')) => {
+                        self.word.pid_dollar_offsets.push(self.word.text.len());
+                        self.word.text.push_str("$$");
+                        2
+                    }
                     _ => {
                         self.word.has_var_expansion |= ch == '`' || starts_var_expansion(chars, i);
                         self.word.text.push(ch);
@@ -373,6 +400,14 @@ impl Tokenizer<'_> {
             if matches!(ch, '>' | '<') && next != Some('(') || (ch == '&' && next == Some('>')) {
                 return self.read_redirect(rest);
             }
+            if matches!(ch, '(' | ')') {
+                self.read_paren(ch);
+                return 1;
+            }
+        }
+        if self.ansi_nul_tail == AnsiNulTail::Pending {
+            self.stage.has_ambiguous_ansi_escape = true;
+            self.ansi_nul_tail = AnsiNulTail::None;
         }
         match (ch, next) {
             ('\\', Some(escaped)) => {
@@ -381,12 +416,20 @@ impl Tokenizer<'_> {
             }
             ('\'', _) => self.open_quote(Quote::Single),
             ('"', _) => self.open_quote(Quote::Double),
+            ('$', Some('$')) => {
+                self.word.pid_dollar_offsets.push(self.word.text.len());
+                self.push('$');
+                self.push('$');
+                return 2;
+            }
             ('$', Some('\'')) => {
                 self.push_quoted_text();
-                let (consumed, has_ambiguous) =
-                    read_ansi_quote(after.get(1..).unwrap_or_default(), &mut self.word.text);
-                self.stage.has_ambiguous_ansi_escape |= has_ambiguous;
-                return consumed.saturating_add(2);
+                let ansi = read_ansi_quote(after.get(1..).unwrap_or_default(), &mut self.word.text);
+                self.stage.has_ambiguous_ansi_escape |= ansi.has_ambiguous;
+                if ansi.ended_with_nul {
+                    self.ansi_nul_tail = AnsiNulTail::Pending;
+                }
+                return ansi.consumed.saturating_add(2);
             }
             // Bash translates the text in `$"…"`, which changes nothing without a catalog.
             ('$', Some('"')) => {}
@@ -583,6 +626,7 @@ impl Tokenizer<'_> {
         self.is_quoted = false;
         self.in_braces = false;
         self.brace_fd = BraceFdState::Start;
+        self.ansi_nul_tail = AnsiNulTail::None;
     }
 
     fn end_word(&mut self) {
@@ -676,12 +720,20 @@ fn split_ansi_quote(rest: &[char]) -> (&[char], usize) {
     (rest, rest.len())
 }
 
-/// Decode the text of `$'…'` up to the closing quote (or first decoded NUL byte). Returns how many
-/// characters were consumed and whether an ambiguous escape was seen.
-pub(crate) fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool) {
+/// Result of decoding one `$'…'` ANSI-C quote body.
+pub(crate) struct AnsiQuoteResult {
+    pub(crate) consumed: usize,
+    pub(crate) has_ambiguous: bool,
+    /// Whether decoding stopped at a NUL byte with no further characters inside `$'…'`.
+    pub(crate) ended_with_nul: bool,
+}
+
+/// Decode the text of `$'…'` up to the closing quote (or first decoded NUL byte).
+pub(crate) fn read_ansi_quote(rest: &[char], text: &mut String) -> AnsiQuoteResult {
     let (body, consumed) = split_ansi_quote(rest);
     let mut chars = body.iter().peekable();
     let mut has_ambiguous = false;
+    let mut ended_with_nul = false;
     while let Some(&ch) = chars.next() {
         if ch != '\\' {
             text.push(ch);
@@ -694,11 +746,22 @@ pub(crate) fn read_ansi_quote(rest: &[char], text: &mut String) -> (usize, bool)
                 text.push(escaped);
             }
             Some(AnsiEscape::Empty) => {}
-            Some(AnsiEscape::Nul) => break,
+            Some(AnsiEscape::Nul) => {
+                if chars.peek().is_some() {
+                    has_ambiguous = true;
+                } else {
+                    ended_with_nul = true;
+                }
+                break;
+            }
             None => text.push('\\'),
         }
     }
-    (consumed, has_ambiguous)
+    AnsiQuoteResult {
+        consumed,
+        has_ambiguous,
+        ended_with_nul,
+    }
 }
 
 /// Decode the escape after a backslash inside `$'…'`.
@@ -719,6 +782,7 @@ fn read_ansi_escape(
         '\\' | '\'' | '"' | '?' => escape,
         'c' => {
             let Some(&next) = chars.next() else {
+                *has_ambiguous = true;
                 return Some(AnsiEscape::Literal('c'));
             };
             // In bash, `\c\\` consumes both backslashes for control-backslash (0x1C). A single
@@ -750,7 +814,6 @@ fn read_ansi_escape(
                 first_byte & 0x1F
             };
             if control == 0 {
-                *has_ambiguous = true;
                 return Some(AnsiEscape::Nul);
             }
             char::from(control)
@@ -775,7 +838,6 @@ fn read_ansi_escape(
             }
             let byte = u8::try_from(value & 0xFF).ok()?;
             if byte == 0 {
-                *has_ambiguous = true;
                 return Some(AnsiEscape::Nul);
             }
             char::from(byte)
@@ -816,10 +878,12 @@ fn read_ansi_escape(
                 digits = digits.saturating_add(1);
             }
             if digits == 0 {
+                // Zsh treats `\x` without hex digits as NUL (truncating C strings), while bash
+                // preserves `\x`, `\u`, and `\U` literally.
+                *has_ambiguous = true;
                 return Some(AnsiEscape::Literal(escape));
             }
             if value == 0 {
-                *has_ambiguous = true;
                 return Some(AnsiEscape::Nul);
             }
             if let Some(decoded) = char::from_u32(value) {
@@ -834,7 +898,12 @@ fn read_ansi_escape(
                 '\u{FFFD}'
             }
         }
-        other => return Some(AnsiEscape::Literal(other)),
+        other => {
+            // Zsh drops the backslash on unknown ANSI-C escapes (so `$'r\m'` becomes `rm`), while
+            // bash keeps the backslash.
+            *has_ambiguous = true;
+            return Some(AnsiEscape::Literal(other));
+        }
     };
     Some(AnsiEscape::Char(decoded))
 }
@@ -859,7 +928,12 @@ mod tests {
             (r"$'rm\C@safe'", r"rm\C@safe", true),
             (r"$'rm\M-a'", r"rm\M-a", true),
             (r"$'\c2\c-'", "\x12\r", true),
-            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", false),
+            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", true),
+            (r"$'r\m'", r"r\m", true),
+            (r"$'rm\xzafe'", r"rm\xzafe", true),
+            (r"$'rm\uzafe'", r"rm\uzafe", true),
+            (r"$'rm\Uzafe'", r"rm\Uzafe", true),
+            (r"$'rm\c'", r"rm\c", true),
             (r"$'\562\555'", "rm", true),
             (r"$'rm\x00safe'", "rm", true),
             (r"$'rm\0safe'", "rm", true),
@@ -867,6 +941,16 @@ mod tests {
             (r"$'rm\c@safe'", "rm", true),
             (r"$'rm\c safe'", "rm", true),
             (r"$'r\x00junk'm", "rm", true),
+            (r"$'\0'", "", false),
+            (r"$'\000'", "", false),
+            (r"$'\x00'", "", false),
+            (r"$'\u0000'", "", false),
+            (r"$'\U00000000'", "", false),
+            (r"$'\c@'", "", false),
+            (r"$'\400'", "", true),
+            (r"$'\0'rm", "rm", true),
+            (r"$'rm\0'safe", "rmsafe", true),
+            (r"rm$'\0'safe", "rmsafe", true),
         ] {
             let stage = tokenize_command(input);
             assert_eq!(stage.tokens.len(), 1, "{input}");

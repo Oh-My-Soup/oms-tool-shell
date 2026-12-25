@@ -2,25 +2,21 @@
 //! output-target inspection.
 
 mod bridge;
+mod state;
 mod syntax;
 
-use std::mem;
-
+pub(in crate::policy) use self::state::{DecodeDiagnostics, ParameterDecodeResult};
+pub(super) use self::syntax::{BraceMatch, ParameterOp, extract_parameter_op, find_matching_brace};
 use self::{
-    bridge::{
-        BridgeCloser, BridgeCursor, EmptyableInSubst, MAX_BRIDGE_CLOSERS,
-        classify_emptyable_in_open_subst, finalize_closers, should_keep_emptyable_outside_subst,
-    },
-    syntax::{
-        BraceMatch, ParameterOp, extract_parameter_op, find_matching_brace,
-        find_matching_subst_paren, simple_emptyable_var_end,
-    },
+    bridge::BridgeCursor,
+    state::{DecodeState, push_with_dollar_sep},
+    syntax::{find_matching_subst_paren, simple_emptyable_var_end},
 };
 use super::{Quote, read_ansi_quote};
-use crate::policy::risk::AnalysisAccumulator;
+use crate::policy::{risk::AnalysisAccumulator, structure_scan::is_blank};
 
 /// Maximum nesting depth when recursively unwrapping `${name<op>word}` parameter expansions.
-const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
+pub(super) const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
 
 /// How parameter expansions (`${…}` and `$var`) are resolved during word decoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,272 +45,12 @@ pub(in crate::policy) enum ParameterDecodeMode {
     BridgeEmptyable,
 }
 
-/// Safety diagnostics collected while decoding a parameter word.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::policy) struct DecodeDiagnostics {
-    pub(in crate::policy) has_ambiguous_ansi: bool,
-    pub(in crate::policy) hit_depth_limit: bool,
-}
-
-impl DecodeDiagnostics {
-    pub(in crate::policy) const fn merge(&mut self, other: Self) {
-        self.has_ambiguous_ansi |= other.has_ambiguous_ansi;
-        self.hit_depth_limit |= other.hit_depth_limit;
-    }
-}
-
-/// Decoded string together with optional extra bridged closer candidates and safety diagnostics.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::policy) struct ParameterDecodeResult {
-    pub(in crate::policy) text: String,
-    pub(in crate::policy) extra_candidates: Vec<String>,
-    pub(in crate::policy) diagnostics: DecodeDiagnostics,
-    all_emptyable: bool,
-    bridged_leading_dollar: bool,
-    end_cursor: BridgeCursor,
-    closers: Vec<BridgeCloser>,
-}
-
-impl ParameterDecodeResult {
-    pub(in crate::policy) fn literal(text: String, diagnostics: DecodeDiagnostics) -> Self {
-        Self {
-            text,
-            diagnostics,
-            ..Self::default()
-        }
-    }
-}
-
 /// Recursion context shared across raw and tokenized parameter-decoding loops.
 #[derive(Clone, Copy)]
 struct DecodeContext {
     mode: ParameterDecodeMode,
     depth: usize,
     decode_quotes: bool,
-}
-
-struct DecodeState {
-    diagnostics: DecodeDiagnostics,
-    all_emptyable: bool,
-    cursor: BridgeCursor,
-    bridged_leading_dollar: bool,
-    closers: Vec<BridgeCloser>,
-    pending_payload: String,
-}
-
-impl DecodeState {
-    const fn new(initial_cursor: BridgeCursor) -> Self {
-        Self {
-            diagnostics: DecodeDiagnostics {
-                has_ambiguous_ansi: false,
-                hit_depth_limit: false,
-            },
-            all_emptyable: true,
-            cursor: initial_cursor,
-            bridged_leading_dollar: false,
-            closers: Vec::new(),
-            pending_payload: String::new(),
-        }
-    }
-
-    const fn merge_child(&mut self, child: &ParameterDecodeResult) {
-        self.diagnostics.merge(child.diagnostics);
-    }
-
-    fn push_char(&mut self, out: &mut String, ch: char, mode: ParameterDecodeMode) {
-        if mode == ParameterDecodeMode::BridgeEmptyable
-            && self.cursor.pending_dollar
-            && ch == '('
-            && !out.ends_with('$')
-        {
-            if let Some(kind) = self.cursor.open_subst.kind() {
-                if self.cursor.open_subst.has_content() && self.closers.len() < MAX_BRIDGE_CLOSERS {
-                    self.closers.push(BridgeCloser {
-                        offset: out.len(),
-                        text: String::new(),
-                        kind,
-                        is_reopener: true,
-                    });
-                }
-            }
-            if out.is_empty() {
-                self.bridged_leading_dollar = true;
-            }
-            out.push('$');
-        }
-        let prev_dollar = out.ends_with('$');
-        out.push(ch);
-        if mode == ParameterDecodeMode::BridgeEmptyable {
-            self.cursor.open_subst.step(prev_dollar, ch);
-            if !self.cursor.open_subst.is_open() {
-                self.cursor.saw_empty_closer = false;
-                self.pending_payload.clear();
-            }
-        }
-        self.cursor.pending_dollar = ch == '$';
-        self.all_emptyable = false;
-    }
-
-    fn push_str(&mut self, out: &mut String, text: &str, mode: ParameterDecodeMode) {
-        if text.is_empty() {
-            return;
-        }
-        if mode == ParameterDecodeMode::BridgeEmptyable {
-            for ch in text.chars() {
-                self.push_char(out, ch, mode);
-            }
-        } else {
-            out.push_str(text);
-            self.cursor.pending_dollar = text.ends_with('$');
-            self.all_emptyable = false;
-        }
-    }
-
-    fn apply_bridged_child(
-        &mut self,
-        out: &mut String,
-        child: ParameterDecodeResult,
-        op_can_be_empty: bool,
-    ) {
-        self.merge_child(&child);
-        self.all_emptyable &= op_can_be_empty;
-        let was_pending = self.cursor.pending_dollar;
-
-        if !op_can_be_empty {
-            let text = if was_pending && out.ends_with('$') && child.bridged_leading_dollar {
-                child.text.strip_prefix('$').unwrap_or(&child.text)
-            } else {
-                child.text.as_str()
-            };
-            let insert_offset = out.len();
-            let stripped = child.text.len().saturating_sub(text.len());
-            out.push_str(text);
-            for mut closer in child.closers {
-                if self.closers.len() >= MAX_BRIDGE_CLOSERS {
-                    break;
-                }
-                closer.offset =
-                    insert_offset.saturating_add(closer.offset.saturating_sub(stripped));
-                self.closers.push(closer);
-            }
-            self.cursor = child.end_cursor;
-            if !self.cursor.open_subst.is_open() {
-                self.pending_payload.clear();
-            }
-            return;
-        }
-
-        if let Some(kind) = self.cursor.open_subst.kind() {
-            match classify_emptyable_in_open_subst(self.cursor.open_subst, &child.text) {
-                EmptyableInSubst::ElideEmptyCloser => {
-                    if !self.pending_payload.is_empty() && self.closers.len() < MAX_BRIDGE_CLOSERS {
-                        let mut combined = mem::take(&mut self.pending_payload);
-                        combined.push_str(&child.text);
-                        self.closers.push(BridgeCloser {
-                            offset: out.len(),
-                            text: combined,
-                            kind,
-                            is_reopener: false,
-                        });
-                    } else {
-                        self.cursor.saw_empty_closer = true;
-                    }
-                }
-                EmptyableInSubst::CloserWithContent => {
-                    if self.closers.len() < MAX_BRIDGE_CLOSERS {
-                        self.closers.push(BridgeCloser {
-                            offset: out.len(),
-                            text: child.text,
-                            kind,
-                            is_reopener: false,
-                        });
-                    }
-                    self.pending_payload.clear();
-                }
-                EmptyableInSubst::Reopener => {
-                    if self.closers.len() < MAX_BRIDGE_CLOSERS {
-                        self.closers.push(BridgeCloser {
-                            offset: out.len(),
-                            text: child.text,
-                            kind,
-                            is_reopener: true,
-                        });
-                    }
-                }
-                EmptyableInSubst::Elide => {
-                    if self.cursor.saw_empty_closer
-                        && !self.cursor.open_subst.has_content()
-                        && !child.text.is_empty()
-                    {
-                        self.pending_payload.push_str(&child.text);
-                    }
-                }
-            }
-            self.cursor.pending_dollar |= child.end_cursor.pending_dollar;
-            return;
-        }
-
-        if should_keep_emptyable_outside_subst(&child.text, was_pending) {
-            let text = if was_pending && out.ends_with('$') && child.bridged_leading_dollar {
-                child.text.strip_prefix('$').unwrap_or(&child.text)
-            } else {
-                child.text.as_str()
-            };
-            let insert_offset = out.len();
-            let stripped = child.text.len().saturating_sub(text.len());
-            if was_pending && text.starts_with('(') && !out.ends_with('$') {
-                if out.is_empty() {
-                    self.bridged_leading_dollar = true;
-                }
-                out.push('$');
-            }
-            for ch in text.chars() {
-                let prev_dollar = out.ends_with('$');
-                out.push(ch);
-                self.cursor.open_subst.step(prev_dollar, ch);
-            }
-            for mut closer in child.closers {
-                if self.closers.len() >= MAX_BRIDGE_CLOSERS {
-                    break;
-                }
-                closer.offset =
-                    insert_offset.saturating_add(closer.offset.saturating_sub(stripped));
-                self.closers.push(closer);
-            }
-            self.cursor.pending_dollar = out.ends_with('$');
-        }
-        self.cursor.pending_dollar |= child.end_cursor.pending_dollar || was_pending;
-    }
-
-    fn finish_nested(self, text: String) -> ParameterDecodeResult {
-        ParameterDecodeResult {
-            text,
-            extra_candidates: Vec::new(),
-            diagnostics: self.diagnostics,
-            all_emptyable: self.all_emptyable,
-            bridged_leading_dollar: self.bridged_leading_dollar,
-            end_cursor: self.cursor,
-            closers: self.closers,
-        }
-    }
-
-    fn finish_top_level(
-        self,
-        text: String,
-        acc: &mut AnalysisAccumulator,
-    ) -> ParameterDecodeResult {
-        let (primary, extra_candidates) =
-            finalize_closers(text, self.cursor.open_subst, &self.closers, acc);
-        ParameterDecodeResult {
-            text: primary,
-            extra_candidates,
-            diagnostics: self.diagnostics,
-            all_emptyable: self.all_emptyable,
-            bridged_leading_dollar: self.bridged_leading_dollar,
-            end_cursor: self.cursor,
-            closers: Vec::new(),
-        }
-    }
 }
 
 /// Incremental builder for [`ParameterDecodeMode::BridgeEmptyable`] across interleaved uncollapsed
@@ -335,6 +71,7 @@ impl BridgedBuilder {
     pub(in crate::policy) fn push_unquoted_chunk(
         &mut self,
         chunk: &str,
+        pid_offsets: &[usize],
         acc: &mut AnalysisAccumulator,
     ) {
         if chunk.is_empty() {
@@ -345,7 +82,7 @@ impl BridgedBuilder {
             depth: 0,
             decode_quotes: false,
         };
-        expand_unquoted_into(chunk, ctx, &mut self.out, &mut self.state, acc);
+        expand_unquoted_into(chunk, pid_offsets, ctx, &mut self.out, &mut self.state, acc);
     }
 
     pub(in crate::policy) fn push_hidden_parameter(
@@ -362,7 +99,7 @@ impl BridgedBuilder {
             depth: 0,
             decode_quotes: true,
         };
-        if !apply_parameter_op(inner, ctx, &mut self.out, &mut self.state, acc) {
+        if !apply_parameter_op(inner, &[], ctx, &mut self.out, &mut self.state, acc) {
             let fallback = decode_raw_word_at(
                 inner,
                 ParameterDecodeMode::Literal,
@@ -371,11 +108,13 @@ impl BridgedBuilder {
                 acc,
             );
             self.state.merge_child(&fallback);
+            self.state.after_param_boundary = self.out.ends_with('$');
             self.state.push_str(
                 &mut self.out,
                 &fallback.text,
                 ParameterDecodeMode::BridgeEmptyable,
             );
+            self.state.after_param_boundary = self.out.ends_with('$');
         }
     }
 
@@ -389,86 +128,125 @@ impl BridgedBuilder {
 /// remain literal.
 fn apply_parameter_op(
     inner: &str,
+    inner_pid_offsets: &[usize],
     ctx: DecodeContext,
     out: &mut String,
     state: &mut DecodeState,
     acc: &mut AnalysisAccumulator,
 ) -> bool {
     let op = extract_parameter_op(inner, acc);
+    let shift_pids = |word: &str| -> Vec<usize> {
+        if inner_pid_offsets.is_empty() || ctx.decode_quotes {
+            return Vec::new();
+        }
+        let base = inner.len().saturating_sub(word.len());
+        inner_pid_offsets
+            .iter()
+            .copied()
+            .filter(|offset| *offset >= base)
+            .map(|offset| offset.saturating_sub(base))
+            .collect()
+    };
     match ctx.mode {
         ParameterDecodeMode::Literal => false,
-        ParameterDecodeMode::ElideAll => true,
-        ParameterDecodeMode::RhsWords => match op.rhs_word() {
-            Some(word) => {
-                let child = decode_nested(word, ctx, BridgeCursor::default(), acc);
+        ParameterDecodeMode::ElideAll => {
+            state.after_param_boundary = out.ends_with('$');
+            true
+        }
+        ParameterDecodeMode::RhsWords => match op {
+            ParameterOp::ColonDefault(word)
+            | ParameterOp::UnsetDefault(word)
+            | ParameterOp::Alternate(word)
+            | ParameterOp::Replace(word) => {
+                let word_pids = shift_pids(word);
+                let child = decode_nested(word, &word_pids, ctx, BridgeCursor::default(), acc);
                 state.merge_child(&child);
-                out.push_str(&child.text);
+                push_with_dollar_sep(out, &child.text);
+                state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::Emptyable) => true,
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::Emptyable => {
+                state.after_param_boundary = out.ends_with('$');
+                true
+            }
+            ParameterOp::NonEmptySpecial => {
                 out.push('0');
+                state.after_param_boundary = false;
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
-        ParameterDecodeMode::UnsetVariables => match op.unset_word() {
-            Some(word) => {
-                let child = decode_nested(word, ctx, BridgeCursor::default(), acc);
+        ParameterDecodeMode::UnsetVariables => match op {
+            ParameterOp::ColonDefault(word) | ParameterOp::UnsetDefault(word) => {
+                let word_pids = shift_pids(word);
+                let child = decode_nested(word, &word_pids, ctx, BridgeCursor::default(), acc);
                 state.merge_child(&child);
-                out.push_str(&child.text);
+                push_with_dollar_sep(out, &child.text);
+                state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(
-                op,
-                ParameterOp::Alternate(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable
-            ) =>
-            {
+            ParameterOp::Alternate(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable => {
+                state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::NonEmptySpecial => {
                 out.push('0');
+                state.after_param_boundary = false;
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
         ParameterDecodeMode::ElideEmptyable => match op {
             ParameterOp::ColonDefault(word) => {
-                let child = decode_nested(word, ctx, BridgeCursor::default(), acc);
+                let word_pids = shift_pids(word);
+                let child = decode_nested(word, &word_pids, ctx, BridgeCursor::default(), acc);
                 state.merge_child(&child);
-                out.push_str(&child.text);
+                push_with_dollar_sep(out, &child.text);
+                state.after_param_boundary = out.ends_with('$');
                 true
             }
             ParameterOp::UnsetDefault(_)
             | ParameterOp::Alternate(_)
             | ParameterOp::Replace(_)
-            | ParameterOp::Emptyable => true,
+            | ParameterOp::Emptyable => {
+                state.after_param_boundary = out.ends_with('$');
+                true
+            }
             ParameterOp::NonEmptySpecial => {
                 out.push('0');
+                state.after_param_boundary = false;
                 true
             }
             ParameterOp::Unknown => false,
         },
-        ParameterDecodeMode::BridgeEmptyable => match op.rhs_word() {
-            Some(word) => {
-                let child = decode_nested(word, ctx, state.cursor, acc);
+        ParameterDecodeMode::BridgeEmptyable => match op {
+            ParameterOp::ColonDefault(word)
+            | ParameterOp::UnsetDefault(word)
+            | ParameterOp::Alternate(word)
+            | ParameterOp::Replace(word) => {
+                let word_pids = shift_pids(word);
+                let child = decode_nested(word, &word_pids, ctx, state.cursor, acc);
                 let op_can_be_empty =
                     !matches!(op, ParameterOp::ColonDefault(_)) || child.all_emptyable;
                 state.apply_bridged_child(out, child, op_can_be_empty);
                 true
             }
-            None if matches!(op, ParameterOp::Emptyable) => true,
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::Emptyable => {
+                state.after_param_boundary = out.ends_with('$');
+                true
+            }
+            ParameterOp::NonEmptySpecial => {
                 state.push_char(out, '0', ctx.mode);
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
     }
 }
 
 fn decode_nested(
     word: &str,
+    pid_offsets: &[usize],
     ctx: DecodeContext,
     initial_cursor: BridgeCursor,
     acc: &mut AnalysisAccumulator,
@@ -477,7 +255,14 @@ fn decode_nested(
     if ctx.decode_quotes {
         decode_raw_word_at(word, ctx.mode, next_depth, initial_cursor, acc)
     } else {
-        expand_unquoted_parameter_words_at(word, ctx.mode, next_depth, initial_cursor, acc)
+        expand_unquoted_parameter_words_at(
+            word,
+            pid_offsets,
+            ctx.mode,
+            next_depth,
+            initial_cursor,
+            acc,
+        )
     }
 }
 
@@ -492,15 +277,7 @@ pub(in crate::policy) fn decode_raw_word(
 ) -> ParameterDecodeResult {
     let result = decode_raw_word_at(raw, mode, depth, BridgeCursor::default(), acc);
     if mode == ParameterDecodeMode::BridgeEmptyable && depth == 0 {
-        let state = DecodeState {
-            diagnostics: result.diagnostics,
-            all_emptyable: result.all_emptyable,
-            cursor: result.end_cursor,
-            bridged_leading_dollar: result.bridged_leading_dollar,
-            closers: result.closers,
-            pending_payload: String::new(),
-        };
-        state.finish_top_level(result.text, acc)
+        result.finalize_bridged(acc)
     } else {
         result
     }
@@ -544,6 +321,10 @@ fn decode_raw_word_at(
                     state.push_char(&mut decoded, escaped, mode);
                     idx = idx.saturating_add(2);
                 }
+                ('$', Some('$')) => {
+                    state.push_pid_dollar(&mut decoded, mode);
+                    idx = idx.saturating_add(2);
+                }
                 ('$', Some('(')) if chars.get(idx.saturating_add(2)) != Some(&'(') => {
                     if let Some(next_idx) =
                         step_command_subst(&chars, idx, mode, &mut decoded, &mut state, acc)
@@ -559,9 +340,16 @@ fn decode_raw_word_at(
                         depth,
                         decode_quotes: true,
                     };
-                    if let Some(next_idx) =
-                        step_braced_parameter(&chars, idx, ctx, &mut decoded, &mut state, acc)
-                    {
+                    if let Some(next_idx) = step_braced_parameter(
+                        &chars,
+                        idx,
+                        &[],
+                        &[],
+                        ctx,
+                        &mut decoded,
+                        &mut state,
+                        acc,
+                    ) {
                         idx = next_idx;
                         continue;
                     }
@@ -569,6 +357,7 @@ fn decode_raw_word_at(
                 }
                 ('$', _) if mode != ParameterDecodeMode::Literal => {
                     if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                        state.after_param_boundary = decoded.ends_with('$');
                         idx = var_end;
                         continue;
                     }
@@ -596,13 +385,22 @@ fn decode_raw_word_at(
                     quote = Some(Quote::Double);
                     idx = idx.saturating_add(1);
                 }
+                ('$', Some('$')) => {
+                    state.push_pid_dollar(&mut decoded, mode);
+                    idx = idx.saturating_add(2);
+                }
                 ('$', Some('\'')) => {
                     let rest = chars.get(idx.saturating_add(2)..).unwrap_or_default();
                     let mut ansi_text = String::new();
-                    let (consumed, ambiguous) = read_ansi_quote(rest, &mut ansi_text);
-                    state.diagnostics.has_ambiguous_ansi |= ambiguous;
+                    let ansi = read_ansi_quote(rest, &mut ansi_text);
+                    let next_idx = idx.saturating_add(2).saturating_add(ansi.consumed);
+                    let has_more_in_word = chars
+                        .get(next_idx)
+                        .is_some_and(|next_ch| !is_blank(*next_ch));
+                    state.diagnostics.has_ambiguous_ansi |=
+                        ansi.has_ambiguous || (ansi.ended_with_nul && has_more_in_word);
                     state.push_str(&mut decoded, &ansi_text, mode);
-                    idx = idx.saturating_add(2).saturating_add(consumed);
+                    idx = next_idx;
                 }
                 ('$', Some('"')) => {
                     quote = Some(Quote::Double);
@@ -623,9 +421,16 @@ fn decode_raw_word_at(
                         depth,
                         decode_quotes: true,
                     };
-                    if let Some(next_idx) =
-                        step_braced_parameter(&chars, idx, ctx, &mut decoded, &mut state, acc)
-                    {
+                    if let Some(next_idx) = step_braced_parameter(
+                        &chars,
+                        idx,
+                        &[],
+                        &[],
+                        ctx,
+                        &mut decoded,
+                        &mut state,
+                        acc,
+                    ) {
                         idx = next_idx;
                         continue;
                     }
@@ -633,6 +438,7 @@ fn decode_raw_word_at(
                 }
                 ('$', _) if mode != ParameterDecodeMode::Literal => {
                     if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                        state.after_param_boundary = decoded.ends_with('$');
                         idx = var_end;
                         continue;
                     }
@@ -677,9 +483,15 @@ fn step_command_subst(
 
 /// Process `${…}` starting at `chars[idx]`, returning the next index or `None` if decoding should
 /// terminate immediately (depth limit or analysis budget reached).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwarding decode state and PID offsets"
+)]
 fn step_braced_parameter(
     chars: &[char],
     idx: usize,
+    byte_offsets: &[usize],
+    pid_offsets: &[usize],
     ctx: DecodeContext,
     out: &mut String,
     state: &mut DecodeState,
@@ -697,7 +509,22 @@ fn step_braced_parameter(
                 .unwrap_or_default()
                 .iter()
                 .collect();
-            if apply_parameter_op(&inner, ctx, out, state, acc) {
+            let inner_pids: Vec<usize> = if pid_offsets.is_empty() {
+                Vec::new()
+            } else {
+                let inner_start = byte_offsets
+                    .get(idx.saturating_add(2))
+                    .copied()
+                    .unwrap_or(0);
+                let inner_end = byte_offsets.get(close).copied().unwrap_or(inner_start);
+                pid_offsets
+                    .iter()
+                    .copied()
+                    .filter(|offset| *offset >= inner_start && offset.saturating_add(1) < inner_end)
+                    .map(|offset| offset.saturating_sub(inner_start))
+                    .collect()
+            };
+            if apply_parameter_op(&inner, &inner_pids, ctx, out, state, acc) {
                 Some(close.saturating_add(1))
             } else {
                 state.push_char(out, '$', ctx.mode);
@@ -741,7 +568,7 @@ pub(in crate::policy) fn decode_parameter_with_mode(
                 depth: 0,
                 decode_quotes: true,
             };
-            if apply_parameter_op(inner, ctx, &mut out, &mut state, acc) {
+            if apply_parameter_op(inner, &[], ctx, &mut out, &mut state, acc) {
                 state.finish_top_level(out, acc)
             } else {
                 decode_raw_word_at(
@@ -756,25 +583,24 @@ pub(in crate::policy) fn decode_parameter_with_mode(
     }
 }
 
-/// Resolve uncollapsed `${…}` and `$var` expansions inside an already-tokenized string without
-/// re-stripping literal quotes, charging brace scans against `acc` and failing closed at
-/// `MAX_PARAMETER_DECODE_DEPTH`.
-pub(in crate::policy) fn expand_unquoted_parameter_words(
+/// Resolve uncollapsed `${…}` and `$var` expansions inside an already-tokenized string while
+/// honoring genuine `$$` PID offsets recorded prior to quote removal.
+pub(in crate::policy) fn expand_unquoted_parameter_words_with_pids(
     text: &str,
+    pid_offsets: &[usize],
     mode: ParameterDecodeMode,
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
-    let result = expand_unquoted_parameter_words_at(text, mode, 0, BridgeCursor::default(), acc);
+    let result = expand_unquoted_parameter_words_at(
+        text,
+        pid_offsets,
+        mode,
+        0,
+        BridgeCursor::default(),
+        acc,
+    );
     if mode == ParameterDecodeMode::BridgeEmptyable {
-        let state = DecodeState {
-            diagnostics: result.diagnostics,
-            all_emptyable: result.all_emptyable,
-            cursor: result.end_cursor,
-            bridged_leading_dollar: result.bridged_leading_dollar,
-            closers: result.closers,
-            pending_payload: String::new(),
-        };
-        state.finish_top_level(result.text, acc)
+        result.finalize_bridged(acc)
     } else {
         result
     }
@@ -782,6 +608,7 @@ pub(in crate::policy) fn expand_unquoted_parameter_words(
 
 fn expand_unquoted_parameter_words_at(
     text: &str,
+    pid_offsets: &[usize],
     mode: ParameterDecodeMode,
     depth: usize,
     initial_cursor: BridgeCursor,
@@ -794,12 +621,13 @@ fn expand_unquoted_parameter_words_at(
         depth,
         decode_quotes: false,
     };
-    expand_unquoted_into(text, ctx, &mut out, &mut state, acc);
+    expand_unquoted_into(text, pid_offsets, ctx, &mut out, &mut state, acc);
     state.finish_nested(out)
 }
 
 fn expand_unquoted_into(
     text: &str,
+    pid_offsets: &[usize],
     ctx: DecodeContext,
     out: &mut String,
     state: &mut DecodeState,
@@ -822,13 +650,45 @@ fn expand_unquoted_into(
         return;
     }
     let chars: Vec<char> = text.chars().collect();
+    let byte_offsets: Vec<usize> = if pid_offsets.is_empty() {
+        Vec::new()
+    } else {
+        let mut offsets = Vec::with_capacity(chars.len().saturating_add(1));
+        let mut byte_pos = 0usize;
+        for &ch in &chars {
+            offsets.push(byte_pos);
+            byte_pos = byte_pos.saturating_add(ch.len_utf8());
+        }
+        offsets.push(byte_pos);
+        offsets
+    };
     let mut idx = 0usize;
     while let Some(&ch) = chars.get(idx) {
         if !acc.charge(1) {
             break;
         }
+        if !pid_offsets.is_empty()
+            && ch == '$'
+            && chars.get(idx.saturating_add(1)) == Some(&'$')
+            && byte_offsets
+                .get(idx)
+                .is_some_and(|offset| pid_offsets.binary_search(offset).is_ok())
+        {
+            state.push_pid_dollar(out, ctx.mode);
+            idx = idx.saturating_add(2);
+            continue;
+        }
         if ch == '$' && chars.get(idx.saturating_add(1)) == Some(&'{') {
-            if let Some(next_idx) = step_braced_parameter(&chars, idx, ctx, out, state, acc) {
+            if let Some(next_idx) = step_braced_parameter(
+                &chars,
+                idx,
+                &byte_offsets,
+                pid_offsets,
+                ctx,
+                out,
+                state,
+                acc,
+            ) {
                 idx = next_idx;
                 continue;
             }
@@ -836,6 +696,7 @@ fn expand_unquoted_into(
         }
         if ch == '$' {
             if let Some(var_end) = simple_emptyable_var_end(&chars, idx) {
+                state.after_param_boundary = out.ends_with('$');
                 idx = var_end;
                 continue;
             }
@@ -849,6 +710,14 @@ fn expand_unquoted_into(
 mod tests {
     use super::*;
     use crate::policy::risk::ShellRisk;
+
+    fn expand_unquoted_parameter_words(
+        text: &str,
+        mode: ParameterDecodeMode,
+        acc: &mut AnalysisAccumulator,
+    ) -> ParameterDecodeResult {
+        expand_unquoted_parameter_words_with_pids(text, &[], mode, acc)
+    }
 
     #[test]
     fn parameter_operator_classification_handles_operators_and_subscripts() {
@@ -924,7 +793,7 @@ mod tests {
             0,
             &mut acc,
         );
-        assert_eq!(bridged.text, "[$$(true)$(rm -rf /)]");
+        assert_eq!(bridged.text, "[$ $(true)$(rm -rf /)]");
 
         let bridged_filler = decode_raw_word(
             "[${x:+'`'}${y:+'foo'}'rm -rf /'${x:+'`'}]",

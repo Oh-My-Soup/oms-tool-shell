@@ -10,7 +10,7 @@ use crate::policy::{
     tokenizer::{
         BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult, ShellToken,
         decode_parameter_expansion, decode_parameter_with_mode, decode_raw_word,
-        expand_unquoted_parameter_words,
+        expand_unquoted_parameter_words_with_pids,
     },
 };
 
@@ -75,47 +75,101 @@ impl ReconstructedCandidates {
     }
 }
 
+fn collect_subrange_pids(
+    pid_offsets: &[usize],
+    range_start: usize,
+    range_end: usize,
+    dest_base: usize,
+    dest: &mut Vec<usize>,
+) {
+    for &offset in pid_offsets {
+        if offset >= range_start && offset.saturating_add(1) < range_end {
+            dest.push(dest_base.saturating_add(offset.saturating_sub(range_start)));
+        }
+    }
+}
+
 fn splice_slice_in_mode(
     slice: &str,
     in_range: &[&HiddenParameter],
+    pids_in_range: &[usize],
     start: usize,
     mode: ParameterDecodeMode,
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
     if in_range.is_empty() {
-        return expand_unquoted_parameter_words(slice, mode, acc);
+        return expand_unquoted_parameter_words_with_pids(slice, pids_in_range, mode, acc);
     }
     if mode == ParameterDecodeMode::BridgeEmptyable {
-        return splice_slice_bridged(slice, in_range, start, acc);
+        return splice_slice_bridged(slice, in_range, pids_in_range, start, acc);
     }
     let mut spliced = String::with_capacity(slice.len());
+    let mut shifted_pids = Vec::new();
     let mut diagnostics = DecodeDiagnostics::default();
     let mut cursor = 0usize;
+    let mut after_param_dollar = false;
     for hidden in in_range {
         let rel = hidden.offset.saturating_sub(start).min(slice.len());
         let decoded = decode_parameter_with_mode(&hidden.raw, mode, acc);
         diagnostics.merge(decoded.diagnostics);
         if rel >= cursor {
             if let Some(prefix) = slice.get(cursor..rel) {
-                spliced.push_str(prefix);
+                if !prefix.is_empty() {
+                    if after_param_dollar && spliced.ends_with('$') && prefix.starts_with('$') {
+                        spliced.push(' ');
+                    }
+                    collect_subrange_pids(
+                        pids_in_range,
+                        cursor,
+                        rel,
+                        spliced.len(),
+                        &mut shifted_pids,
+                    );
+                    spliced.push_str(prefix);
+                }
             }
-            spliced.push_str(&decoded.text);
+            if !decoded.text.is_empty() {
+                if spliced.ends_with('$') && decoded.text.starts_with('$') {
+                    spliced.push(' ');
+                }
+                spliced.push_str(&decoded.text);
+            }
+            after_param_dollar = spliced.ends_with('$');
             cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
                 rel.saturating_add(3)
             } else {
                 rel
             };
         } else {
-            spliced.push_str(&decoded.text);
+            if !decoded.text.is_empty() {
+                if spliced.ends_with('$') && decoded.text.starts_with('$') {
+                    spliced.push(' ');
+                }
+                spliced.push_str(&decoded.text);
+            }
+            after_param_dollar = spliced.ends_with('$');
         }
     }
     if let Some(tail) = slice.get(cursor..) {
-        spliced.push_str(tail);
+        if !tail.is_empty() {
+            if after_param_dollar && spliced.ends_with('$') && tail.starts_with('$') {
+                spliced.push(' ');
+            }
+            collect_subrange_pids(
+                pids_in_range,
+                cursor,
+                slice.len(),
+                spliced.len(),
+                &mut shifted_pids,
+            );
+            spliced.push_str(tail);
+        }
     }
     if mode == ParameterDecodeMode::Literal {
         return ParameterDecodeResult::literal(spliced, diagnostics);
     }
-    let mut expanded = expand_unquoted_parameter_words(&spliced, mode, acc);
+    let mut expanded =
+        expand_unquoted_parameter_words_with_pids(&spliced, &shifted_pids, mode, acc);
     expanded.diagnostics.merge(diagnostics);
     expanded
 }
@@ -125,16 +179,20 @@ fn splice_slice_in_mode(
 fn splice_slice_bridged(
     slice: &str,
     in_range: &[&HiddenParameter],
+    pids_in_range: &[usize],
     start: usize,
     acc: &mut AnalysisAccumulator,
 ) -> ParameterDecodeResult {
     let mut builder = BridgedBuilder::with_capacity(slice.len());
     let mut cursor = 0usize;
+    let mut chunk_pids = Vec::new();
     for hidden in in_range {
         let rel = hidden.offset.saturating_sub(start).min(slice.len());
         if rel >= cursor {
             if let Some(prefix) = slice.get(cursor..rel) {
-                builder.push_unquoted_chunk(prefix, acc);
+                chunk_pids.clear();
+                collect_subrange_pids(pids_in_range, cursor, rel, 0, &mut chunk_pids);
+                builder.push_unquoted_chunk(prefix, &chunk_pids, acc);
             }
             cursor = if slice.get(rel..rel.saturating_add(3)) == Some("${}") {
                 rel.saturating_add(3)
@@ -145,7 +203,9 @@ fn splice_slice_bridged(
         builder.push_hidden_parameter(&hidden.raw, acc);
     }
     if let Some(tail) = slice.get(cursor..) {
-        builder.push_unquoted_chunk(tail, acc);
+        chunk_pids.clear();
+        collect_subrange_pids(pids_in_range, cursor, slice.len(), 0, &mut chunk_pids);
+        builder.push_unquoted_chunk(tail, &chunk_pids, acc);
     }
     builder.finish(acc)
 }
@@ -164,11 +224,34 @@ fn reconstruct_token_slice(
         .iter()
         .filter(|hidden| hidden.offset >= start && hidden.offset < end)
         .collect();
-    let full = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::Literal, acc);
-    let rhs = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::RhsWords, acc);
+    let mut pids_in_range = Vec::new();
+    collect_subrange_pids(
+        &shell_token.pid_dollar_offsets,
+        start,
+        end,
+        0,
+        &mut pids_in_range,
+    );
+    let full = splice_slice_in_mode(
+        slice,
+        &in_range,
+        &pids_in_range,
+        start,
+        ParameterDecodeMode::Literal,
+        acc,
+    );
+    let rhs = splice_slice_in_mode(
+        slice,
+        &in_range,
+        &pids_in_range,
+        start,
+        ParameterDecodeMode::RhsWords,
+        acc,
+    );
     let unset = splice_slice_in_mode(
         slice,
         &in_range,
+        &pids_in_range,
         start,
         ParameterDecodeMode::UnsetVariables,
         acc,
@@ -176,14 +259,23 @@ fn reconstruct_token_slice(
     let elide_emptyable = splice_slice_in_mode(
         slice,
         &in_range,
+        &pids_in_range,
         start,
         ParameterDecodeMode::ElideEmptyable,
         acc,
     );
-    let elided = splice_slice_in_mode(slice, &in_range, start, ParameterDecodeMode::ElideAll, acc);
+    let elided = splice_slice_in_mode(
+        slice,
+        &in_range,
+        &pids_in_range,
+        start,
+        ParameterDecodeMode::ElideAll,
+        acc,
+    );
     let bridged = splice_slice_in_mode(
         slice,
         &in_range,
+        &pids_in_range,
         start,
         ParameterDecodeMode::BridgeEmptyable,
         acc,

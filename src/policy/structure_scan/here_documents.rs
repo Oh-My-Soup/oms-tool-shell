@@ -41,11 +41,15 @@ impl<'a> Scanner<'a> {
                     has_quotes = true;
                     self.take_continued_pair();
                     let rest = self.chars.get(self.pos..).unwrap_or_default();
-                    let (consumed, has_ambiguous) = read_ansi_quote(rest, &mut delimiter);
-                    let closed =
-                        consumed > 0 && rest.get(consumed.saturating_sub(1)) == Some(&'\'');
-                    self.scan.has_unclear_end |= !closed || has_ambiguous;
-                    self.take(consumed);
+                    let ansi = read_ansi_quote(rest, &mut delimiter);
+                    let closed = ansi.consumed > 0
+                        && rest.get(ansi.consumed.saturating_sub(1)) == Some(&'\'');
+                    let has_more_delimiter = rest
+                        .get(ansi.consumed)
+                        .is_some_and(|next| !ends_word(*next));
+                    self.scan.has_unclear_end |=
+                        !closed || ansi.has_ambiguous || (ansi.ended_with_nul && has_more_delimiter);
+                    self.take(ansi.consumed);
                     continue;
                 }
                 (None, '$') if self.peek_after_continuations(1) == Some('"') => {

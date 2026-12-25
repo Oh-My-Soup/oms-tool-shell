@@ -20,6 +20,7 @@ use super::{
 
 /// One stage of a scanned pipeline together with any quoted `${…}` parameter expansions that were
 /// collapsed to `${}` in `text` so tokenization does not split on quotes inside them.
+#[derive(PartialEq, Eq)]
 pub(super) struct PipelineStage {
     pub(super) text: String,
     pub(super) hidden_parameters: Vec<HiddenParameter>,
@@ -156,6 +157,7 @@ fn arithmetic_length(chars: &[char]) -> Option<usize> {
             continue;
         }
         match pair {
+            ['$', '$'] => skip_next = true,
             ['$', '{'] => {
                 param_depth = param_depth.saturating_add(1);
                 skip_next = true;
@@ -271,7 +273,7 @@ impl<'a> Scanner<'a> {
             // One operator on two lines, which the scan does not put together.
             self.scan.has_unclear_end |= matches!(
                 (self.previous, ch),
-                (Some('$'), '(' | '{' | '[' | '\'')
+                (Some('$'), '$' | '(' | '{' | '[' | '\'')
                     | (Some('<'), '<' | '(' | '&')
                     | (Some('>'), '(' | '&' | '|')
             );
@@ -803,6 +805,12 @@ impl<'a> Scanner<'a> {
         }
         let first_off = self.skip_continuations_from(1);
         match self.peek(first_off) {
+            Some('$') => {
+                // `$$` is the process-ID special parameter, so `$${x` is `$$` followed by `{x`,
+                // not a `${…}` parameter expansion.
+                self.previous = None;
+                self.take_continued_pair();
+            }
             Some('(')
                 if self.peek_after_continuations(first_off.saturating_add(1)) == Some('(') =>
             {
