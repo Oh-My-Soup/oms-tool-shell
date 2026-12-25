@@ -738,6 +738,7 @@ fn read_ansi_escape(
         '\\' | '\'' | '"' | '?' => escape,
         'c' => {
             let Some(&next) = chars.next() else {
+                *has_ambiguous = true;
                 return Some(AnsiEscape::Literal('c'));
             };
             // In bash, `\c\\` consumes both backslashes for control-backslash (0x1C). A single
@@ -835,6 +836,9 @@ fn read_ansi_escape(
                 digits = digits.saturating_add(1);
             }
             if digits == 0 {
+                // Zsh treats `\x` without hex digits as NUL (truncating C strings), while bash
+                // preserves `\x`, `\u`, and `\U` literally.
+                *has_ambiguous = true;
                 return Some(AnsiEscape::Literal(escape));
             }
             if value == 0 {
@@ -853,7 +857,12 @@ fn read_ansi_escape(
                 '\u{FFFD}'
             }
         }
-        other => return Some(AnsiEscape::Literal(other)),
+        other => {
+            // Zsh drops the backslash on unknown ANSI-C escapes (so `$'r\m'` becomes `rm`), while
+            // bash keeps the backslash.
+            *has_ambiguous = true;
+            return Some(AnsiEscape::Literal(other));
+        }
     };
     Some(AnsiEscape::Char(decoded))
 }
@@ -878,7 +887,12 @@ mod tests {
             (r"$'rm\C@safe'", r"rm\C@safe", true),
             (r"$'rm\M-a'", r"rm\M-a", true),
             (r"$'\c2\c-'", "\x12\r", true),
-            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", false),
+            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", true),
+            (r"$'r\m'", r"r\m", true),
+            (r"$'rm\xzafe'", r"rm\xzafe", true),
+            (r"$'rm\uzafe'", r"rm\uzafe", true),
+            (r"$'rm\Uzafe'", r"rm\Uzafe", true),
+            (r"$'rm\c'", r"rm\c", true),
             (r"$'\562\555'", "rm", true),
             (r"$'rm\x00safe'", "rm", true),
             (r"$'rm\0safe'", "rm", true),
