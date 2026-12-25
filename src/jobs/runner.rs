@@ -176,6 +176,13 @@ pub(super) async fn wait_readers(
     complete
 }
 
+pub(super) struct DrainProgress<'a> {
+    pub(super) reporter: &'a ProgressReporter,
+    pub(super) max_chunk_bytes: usize,
+    pub(super) throttle: Duration,
+    pub(super) last_emit: &'a mut Instant,
+}
+
 pub(super) async fn drain_remaining_chunks(
     chunk_rx: &mut mpsc::Receiver<StreamChunkMsg>,
     handles: &StreamHandles,
@@ -187,6 +194,35 @@ pub(super) async fn drain_remaining_chunks(
             Ok(Some(msg)) => buffers.ingest(&msg, handles),
             Ok(None) => return true,
             Err(_) => return false,
+        }
+    }
+}
+
+pub(super) async fn drain_remaining_chunks_with_progress(
+    chunk_rx: &mut mpsc::Receiver<StreamChunkMsg>,
+    handles: &StreamHandles,
+    buffers: &mut StreamBuffers,
+    mut progress: Option<DrainProgress<'_>>,
+) -> Result<bool, SdkError> {
+    let deadline = tokio::time::Instant::now() + STREAM_DRAIN_WINDOW;
+    loop {
+        match tokio::time::timeout_at(deadline, chunk_rx.recv()).await {
+            Ok(Some(msg)) => {
+                buffers.ingest(&msg, handles);
+                if let Some(emit) = progress.as_mut() {
+                    emit_throttled_progress(
+                        emit.reporter,
+                        &msg.bytes,
+                        buffers.combined.total_bytes(),
+                        emit.max_chunk_bytes,
+                        emit.throttle,
+                        emit.last_emit,
+                    )
+                    .await?;
+                }
+            }
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
         }
     }
 }
@@ -205,11 +241,8 @@ pub(super) async fn emit_throttled_progress(
     *last_emit = Instant::now();
     let lossy = String::from_utf8_lossy(bytes);
     let sanitized = sanitize_terminal_text(&lossy);
-    let slice = sanitized
-        .as_bytes()
-        .get(..sanitized.len().min(max_chunk_bytes))
-        .unwrap_or_default()
-        .to_vec();
+    let end = sanitized.floor_char_boundary(sanitized.len().min(max_chunk_bytes));
+    let slice = sanitized.as_bytes().get(..end).unwrap_or_default().to_vec();
     reporter
         .emit_with_chunk("shell output chunk", Some(total_bytes), None, slice)
         .await

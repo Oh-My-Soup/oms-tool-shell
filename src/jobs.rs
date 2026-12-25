@@ -22,8 +22,8 @@ use oms_sdk::{CancelSignal, ProgressReporter, SdkError};
 use tokio::sync::{Notify, mpsc, watch};
 
 use self::runner::{
-    StreamBuffers, StreamChunkMsg, StreamHandles, StreamOrigin, abort_readers,
-    drain_remaining_chunks, emit_throttled_progress, spawn_named_service_task,
+    DrainProgress, StreamBuffers, StreamChunkMsg, StreamHandles, StreamOrigin, abort_readers,
+    drain_remaining_chunks_with_progress, emit_throttled_progress, spawn_named_service_task,
     spawn_promoted_background_task, spawn_stream_reader, wait_readers,
 };
 pub(crate) use self::types::{
@@ -500,8 +500,32 @@ impl ShellJobController {
             LoopStop::Exited(status) => {
                 let mut output_incomplete = false;
                 if !pipes_closed {
-                    let drained =
-                        drain_remaining_chunks(&mut chunk_rx, &handles, &mut buffers).await;
+                    let drain_progress = if spec.stream_progress {
+                        progress.as_ref().map(|reporter| DrainProgress {
+                            reporter,
+                            max_chunk_bytes: self.config.progress_chunk_max_bytes,
+                            throttle,
+                            last_emit: &mut last_progress_emit,
+                        })
+                    } else {
+                        None
+                    };
+                    let drained = match drain_remaining_chunks_with_progress(
+                        &mut chunk_rx,
+                        &handles,
+                        &mut buffers,
+                        drain_progress,
+                    )
+                    .await
+                    {
+                        Ok(drained) => drained,
+                        Err(err) => {
+                            abort_readers(stdout_reader, stderr_reader);
+                            drop(process);
+                            drop(state_capture);
+                            return Err(err);
+                        }
+                    };
                     let readers_done = wait_readers(stdout_reader, stderr_reader).await;
                     output_incomplete = !(drained && readers_done);
                 }
