@@ -743,6 +743,17 @@ mod tests {
             ("#x", ParameterOp::NonEmptySpecial),
             ("#a[0]", ParameterOp::NonEmptySpecial),
             ("#", ParameterOp::NonEmptySpecial),
+            ("#0", ParameterOp::NonEmptySpecial),
+            ("#1", ParameterOp::NonEmptySpecial),
+            ("#10", ParameterOp::NonEmptySpecial),
+            ("#@", ParameterOp::NonEmptySpecial),
+            ("#*", ParameterOp::NonEmptySpecial),
+            ("#$", ParameterOp::NonEmptySpecial),
+            ("#?", ParameterOp::NonEmptySpecial),
+            ("#!", ParameterOp::NonEmptySpecial),
+            ("#-", ParameterOp::NonEmptySpecial),
+            ("#-word", ParameterOp::UnsetDefault("word")),
+            ("#:-word", ParameterOp::ColonDefault("word")),
         ] {
             assert_eq!(extract_parameter_op(inner, &mut acc), expected, "{inner}");
         }

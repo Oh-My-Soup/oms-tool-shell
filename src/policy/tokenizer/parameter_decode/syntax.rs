@@ -404,8 +404,9 @@ pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
     let chars: Vec<char> = indexed.iter().map(|(_, ch)| *ch).collect();
     let mut pos = 0usize;
 
-    // `${#}` and `${#name}` / `${#a[...]}` / `${#@}` / `${#*}` yield non-empty decimal lengths,
-    // whereas `${#:-word}` or `${##pat}` apply an operator to `$#`.
+    // `${#}` and `${#name}` / `${#a[...]}` / `${#1}` / `${#10}` / `${#@}` / `${#*}` / `${#$}` /
+    // `${#?}` / `${#!}` / `${#-}` yield non-empty decimal lengths, whereas `${#:-word}` or
+    // `${##pat}` apply an operator to `$#`.
     if chars.first() == Some(&'#') {
         if chars.len() == 1 {
             return ParameterOp::NonEmptySpecial;
@@ -418,7 +419,12 @@ pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
                 if end == chars.len() {
                     return ParameterOp::NonEmptySpecial;
                 }
-            } else if matches!(after_hash, '@' | '*') && chars.len() == 2 {
+            } else if (after_hash.is_ascii_digit()
+                && chars
+                    .get(1..)
+                    .is_some_and(|rest| rest.iter().all(char::is_ascii_digit)))
+                || (matches!(after_hash, '@' | '*' | '$' | '?' | '!' | '-') && chars.len() == 2)
+            {
                 return ParameterOp::NonEmptySpecial;
             }
         }

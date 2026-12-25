@@ -3675,6 +3675,9 @@ fn unquoted_parameter_default_words_are_analyzed_after_word_splitting() {
         r"echo ${y:+$}'\z'",
         r"echo ${y:-$}'\x'",
         r"echo ${y:-$$}'\z'",
+        "f() { [ ${#1} -gt 3 ] && echo long; }; f hello",
+        "for (( i = 1; i < ${#1}; i++ )); do echo $i; done",
+        "echo ${#10} ${#$}",
     ] {
         let analysis = analyze_shell_command(benign);
         assert_eq!(analysis.severity, ApprovalSeverity::Low, "{benign}");
