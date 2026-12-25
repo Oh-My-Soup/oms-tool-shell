@@ -51,15 +51,61 @@ pub(super) fn is_variable_name(text: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// Split `name=value`, `name+=value`, `name[index]=value`, or `name[index]+=value` into
+/// `(name, eq_byte_offset, value)`, balancing `[` / `]` brackets so `=` inside nested subscripts
+/// such as `a[a[0]=0]=1` does not split early.
+pub(super) fn split_assignment_with_eq(token: &str) -> Option<(&str, usize, &str)> {
+    let name_end = token
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = token.get(..name_end)?;
+    if !is_variable_name(name) {
+        return None;
+    }
+    let rest = token.get(name_end..)?;
+    if let Some(value) = rest.strip_prefix('=') {
+        return Some((name, name_end, value));
+    }
+    if let Some(value) = rest.strip_prefix("+=") {
+        return Some((name, name_end.saturating_add(1), value));
+    }
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let after_bracket = subscript_end(rest)?;
+    let tail = rest.get(after_bracket..).unwrap_or_default();
+    let tail_offset = name_end.saturating_add(after_bracket);
+    if let Some(value) = tail.strip_prefix('=') {
+        return Some((name, tail_offset, value));
+    }
+
+    let value = tail.strip_prefix("+=")?;
+    Some((name, tail_offset.saturating_add(1), value))
+}
+
+/// Byte offset behind the `]` that closes the `[` at the start of `text`.
+fn subscript_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, ch) in text.char_indices() {
+        match ch {
+            '[' => depth = depth.saturating_add(1),
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(offset.saturating_add(1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The name and the value of `name=value`, `name+=value` or `name[index]=value`.
 pub(super) fn split_assignment(token: &str) -> Option<(&str, &str)> {
-    let (target, value) = token.split_once('=')?;
-    let target = target.strip_suffix('+').unwrap_or(target);
-    let name = match target.split_once('[') {
-        Some((name, index)) if index.ends_with(']') => name,
-        _ => target,
-    };
-    is_variable_name(name).then_some((name, value))
+    let (name, _, value) = split_assignment_with_eq(token)?;
+    Some((name, value))
 }
 
 pub(super) fn is_env_assignment(token: &str) -> bool {
