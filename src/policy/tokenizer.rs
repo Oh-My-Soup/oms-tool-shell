@@ -1,12 +1,16 @@
 //! Splits one pipeline stage into words, without its redirections, and expands `$IFS`.
 
 mod parameter_decode;
+mod parameter_split;
 
 use std::{iter::Peekable, mem, slice};
 
-pub(super) use self::parameter_decode::{
-    BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
-    decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words_with_pids,
+pub(super) use self::{
+    parameter_decode::{
+        BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
+        decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words_with_pids,
+    },
+    parameter_split::{ParameterSplitMode, expand_unquoted_parameter_defaults},
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},

@@ -39,7 +39,7 @@ impl ParameterFrame {
 
 /// A parameter expansion (`${…}`) whose content was collapsed to `${}` in the stage text so
 /// tokenization does not split on quotes or separators inside it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::policy) struct HiddenParameter {
     /// Byte offset of the collapsed `${}` within the enclosing stage or token text.
     pub(in crate::policy) offset: usize,

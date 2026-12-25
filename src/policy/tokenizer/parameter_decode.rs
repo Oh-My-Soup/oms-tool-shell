@@ -6,19 +6,17 @@ mod state;
 mod syntax;
 
 pub(in crate::policy) use self::state::{DecodeDiagnostics, ParameterDecodeResult};
+pub(super) use self::syntax::{BraceMatch, ParameterOp, extract_parameter_op, find_matching_brace};
 use self::{
     bridge::BridgeCursor,
     state::{DecodeState, push_with_dollar_sep},
-    syntax::{
-        BraceMatch, ParameterOp, extract_parameter_op, find_matching_brace,
-        find_matching_subst_paren, simple_emptyable_var_end,
-    },
+    syntax::{find_matching_subst_paren, simple_emptyable_var_end},
 };
 use super::{Quote, read_ansi_quote};
 use crate::policy::{risk::AnalysisAccumulator, structure_scan::is_blank};
 
 /// Maximum nesting depth when recursively unwrapping `${name<op>word}` parameter expansions.
-const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
+pub(super) const MAX_PARAMETER_DECODE_DEPTH: usize = 8;
 
 /// How parameter expansions (`${…}` and `$var`) are resolved during word decoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
