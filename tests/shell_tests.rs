@@ -3435,6 +3435,67 @@ fn unknown_and_empty_hex_ansi_c_escapes_rate_critical() {
     }
 }
 
+#[test]
+fn standalone_ansi_c_nul_is_benign_while_trailing_text_in_same_word_rates_critical() {
+    for benign in [
+        r"find . -print0 | while IFS= read -r -d $'\0' f; do echo $f; done",
+        r"tr $'\000' $'\n' < file",
+        r"read -r -d $'\x00' f",
+        r"read -r -d $'\u0000' f",
+        r"read -r -d $'\U00000000' f",
+        r"read -r -d $'\c@' f",
+        r"read -r -d $'\0'<file",
+        r"(read -r -d $'\0')",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.severity, ApprovalSeverity::Low, "{benign}");
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+        assert!(
+            !analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "benign NUL delimiter command must not require FsWrite: {benign}"
+        );
+    }
+
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'rm\0safe' -rf /",
+        r"$'rm\x00safe' -rf /",
+        r"$'\0'rm",
+        r"$'rm\0'safe",
+        r"rm$'\0'safe",
+        r"$'\0'safe",
+        r"$'rm\0' -rf /",
+        r"rm$'\0' -rf /",
+        r"echo $'\400'",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "NUL-smuggled command must claim write footprint: {command}"
+        );
+    }
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {
