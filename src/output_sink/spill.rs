@@ -15,11 +15,6 @@ use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::types::OutputRedactor;
-
-/// Maximum buffered incomplete line bytes held before flushing through the redactor (`CS-37`).
-const MAX_LINE_BUFFER_BYTES: usize = 64 * 1024;
-
 /// Maximum attempts to allocate a non-colliding private spill file via `create_new_file`.
 const MAX_UNIQUE_OPEN_ATTEMPTS: usize = 8;
 
@@ -139,15 +134,12 @@ pub(super) struct SpillWriter {
     writer: BufWriter<File>,
     hasher: Sha256,
     bytes_written: u64,
-    redactor: OutputRedactor,
-    pending_line: String,
 }
 
 impl SpillWriter {
     pub(super) fn open(
         scratch_dir: &Path,
         base_artifact_id: &str,
-        redactor: OutputRedactor,
     ) -> Result<Self, OutputArtifactError> {
         validate_artifact_id(base_artifact_id).map_err(|_| OutputArtifactError::Open)?;
         private::create_dir_all(scratch_dir).map_err(|_| OutputArtifactError::Open)?;
@@ -164,8 +156,6 @@ impl SpillWriter {
                         writer: BufWriter::new(file),
                         hasher: Sha256::new(),
                         bytes_written: 0,
-                        redactor,
-                        pending_line: String::new(),
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -175,41 +165,11 @@ impl SpillWriter {
         Err(OutputArtifactError::Open)
     }
 
-    /// Buffer input up to newline boundaries so secrets split across read chunks are redacted
-    /// completely before writing to disk (`CS-55`).
-    pub(super) fn write_str(&mut self, text: &str) -> Result<(), OutputArtifactError> {
-        if text.is_empty() {
+    /// Write already-redacted bytes to disk and update the incremental SHA-256 digest (`CS-55`).
+    pub(super) fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), OutputArtifactError> {
+        if bytes.is_empty() {
             return Ok(());
         }
-        let mut remaining = text;
-        while let Some(nl) = remaining.find('\n') {
-            let end = nl.saturating_add(1);
-            let segment = remaining.get(..end).unwrap_or_default();
-            if self.pending_line.is_empty() {
-                self.write_redacted(segment)?;
-            } else {
-                self.pending_line.push_str(segment);
-                let line = std::mem::take(&mut self.pending_line);
-                self.write_redacted(&line)?;
-            }
-            remaining = remaining.get(end..).unwrap_or_default();
-        }
-        if !remaining.is_empty() {
-            self.pending_line.push_str(remaining);
-            if self.pending_line.len() >= MAX_LINE_BUFFER_BYTES {
-                let flushed = std::mem::take(&mut self.pending_line);
-                self.write_redacted(&flushed)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn write_redacted(&mut self, raw: &str) -> Result<(), OutputArtifactError> {
-        if raw.is_empty() {
-            return Ok(());
-        }
-        let redacted = (self.redactor)(raw);
-        let bytes = redacted.as_bytes();
         self.writer
             .write_all(bytes)
             .map_err(|_| OutputArtifactError::Write)?;
@@ -221,10 +181,6 @@ impl SpillWriter {
     pub(super) fn finish(
         mut self,
     ) -> Result<(String, PathBuf, ContentDigest, u64), OutputArtifactError> {
-        if !self.pending_line.is_empty() {
-            let trailing = std::mem::take(&mut self.pending_line);
-            self.write_redacted(&trailing)?;
-        }
         self.writer
             .flush()
             .map_err(|_| OutputArtifactError::Flush)?;

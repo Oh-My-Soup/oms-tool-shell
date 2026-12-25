@@ -8,7 +8,7 @@
 use std::{collections::BTreeMap, ops::ControlFlow};
 
 use super::{
-    command_walk::{WalkOptions, WalkedCommand, walk_simple_commands},
+    command_walk::{StageFilter, WalkOptions, WalkedCommand, walk_simple_commands},
     host_system::HostSystem,
     inline_code::short_flag_cluster,
     launcher::split_assignment,
@@ -67,12 +67,10 @@ pub(crate) fn extract_inline_aliases(command: &str) -> BTreeMap<String, String> 
     let mut aliases = BTreeMap::new();
     let options = WalkOptions {
         max_depth: MAX_GUARD_DEPTH,
-        non_piped_only: false,
-        include_here_strings: false,
+        stage_filter: StageFilter::All,
         descend_wrappers: false,
         descend_alias_bodies: false,
         unwrap_launchers: true,
-        include_input_payloads: false,
     };
 
     let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
@@ -115,12 +113,10 @@ fn inspect_command_with_budget(
     let mut rejected: Option<String> = None;
     let options = WalkOptions {
         max_depth,
-        non_piped_only: false,
-        include_here_strings: true,
+        stage_filter: StageFilter::All,
         descend_wrappers: true,
         descend_alias_bodies: false,
         unwrap_launchers: true,
-        include_input_payloads: false,
     };
 
     let outcome = walk_simple_commands(command, options, acc, |cmd| {
@@ -308,12 +304,10 @@ fn inspect_alias_rhs(
     let mut rejected: Option<String> = None;
     let options = WalkOptions {
         max_depth: remaining_depth,
-        non_piped_only: false,
-        include_here_strings: true,
+        stage_filter: StageFilter::All,
         descend_wrappers: false,
         descend_alias_bodies: false,
         unwrap_launchers: false,
-        include_input_payloads: false,
     };
 
     let outcome = walk_simple_commands(body, options, acc, |cmd| {

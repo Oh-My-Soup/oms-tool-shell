@@ -16,7 +16,8 @@ use std::{
 
 use oms_confinement::probe_confinement_support;
 use oms_contracts::{
-    BranchId, ContentDigest, LogicalCallId, SessionId, ToolInvocation, ToolProgressUpdate, TurnId,
+    BranchId, ContentBlock, ContentDigest, LogicalCallId, SessionId, ToolInvocation,
+    ToolProgressUpdate, TurnId,
 };
 use oms_platform_user::canonicalize;
 use oms_sdk::{
@@ -93,8 +94,68 @@ fn shell_config(workspace: &Path) -> ShellToolConfig {
     }
 }
 
-fn test_redactor() -> OutputRedactor {
-    Arc::new(|text: &str| text.replace("SECRET_KEY_999", "[REDACTED]"))
+#[derive(Clone)]
+struct StreamingTestRedactor {
+    secret: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl StreamingTestRedactor {
+    fn shared(secret: &[u8]) -> Arc<dyn OutputRedactor> {
+        Arc::new(Self {
+            secret: secret.to_vec(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn drain_buffer(&mut self, final_flush: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < self.pending.len() {
+            let rest = &self.pending[pos..];
+            if rest.starts_with(&self.secret) {
+                out.extend_from_slice(b"[REDACTED]");
+                pos = pos.saturating_add(self.secret.len());
+                continue;
+            }
+            if !final_flush && self.secret.len() > rest.len() && self.secret.starts_with(rest) {
+                break;
+            }
+            out.push(self.pending[pos]);
+            pos = pos.saturating_add(1);
+        }
+        self.pending.drain(..pos);
+        out
+    }
+}
+
+impl OutputRedactor for StreamingTestRedactor {
+    fn new_stream(&self) -> Box<dyn OutputRedactor> {
+        Box::new(Self {
+            secret: self.secret.clone(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        self.drain_buffer(false)
+    }
+
+    fn finish(mut self: Box<Self>) -> Vec<u8> {
+        self.drain_buffer(true)
+    }
+}
+
+fn sample_redactor() -> Arc<dyn OutputRedactor> {
+    StreamingTestRedactor::shared(b"SECRET_KEY_999")
+}
+
+fn output_text(output: &oms_contracts::ToolOutput) -> &str {
+    match output.content_blocks.first() {
+        Some(ContentBlock::Text { text }) => text.as_str(),
+        other => panic!("expected text content block, got {other:?}"),
+    }
 }
 
 fn no_shell() -> bool {
@@ -113,7 +174,7 @@ async fn streaming_output_middle_elision_spills_to_disk_artifact_and_emits_progr
     let tool = ShellTool::new(
         shell_config(workspace.path())
             .with_scratch_dir(scratch.path())
-            .with_output_redactor(test_redactor())
+            .with_output_redactor(sample_redactor())
             .with_output_shaping(128, 0)
             .with_stream_progress_chunks(true),
     );
@@ -269,9 +330,12 @@ async fn auto_background_promotes_long_command_and_wait_tool_awaits_completion()
     assert_eq!(settled[0]["job_id"], job_id);
     assert_eq!(settled[0]["status"]["state"], "exited");
     assert_eq!(settled[0]["status"]["code"], 0);
-    let preview = settled[0]["output_preview"].as_str().expect("preview");
-    assert!(preview.contains("started"), "preview={preview}");
-    assert!(preview.contains("finished"), "preview={preview}");
+    assert_eq!(settled[0]["output_omitted"], false);
+    assert!(settled[0].get("output_preview").is_none());
+    assert!(settled[0].get("output_summary").is_none());
+    let text = output_text(&waited);
+    assert!(text.contains("started"), "text={text}");
+    assert!(text.contains("finished"), "text={text}");
 
     // `PipeStreams` (`proc://<id>/streams`) retains stdout lines for inspection.
     let streams = shell_tool
@@ -756,9 +820,10 @@ async fn named_services_isolate_same_name_across_sessions_and_branches() {
         )
         .await
         .expect("wait A1");
-    assert_eq!(
-        first_session_wait.details_json["ready"][0]["output_preview"],
-        "READY-A1\n"
+    assert!(
+        output_text(&first_session_wait).contains("READY-A1"),
+        "text={}",
+        output_text(&first_session_wait)
     );
 
     let second_session_wait = wait_tool
@@ -774,9 +839,10 @@ async fn named_services_isolate_same_name_across_sessions_and_branches() {
         )
         .await
         .expect("wait B1");
-    assert_eq!(
-        second_session_wait.details_json["ready"][0]["output_preview"],
-        "READY-B1\n"
+    assert!(
+        output_text(&second_session_wait).contains("READY-B1"),
+        "text={}",
+        output_text(&second_session_wait)
     );
 
     // Cancelling Session A / Branch 1's `"api"` leaves Session B's `"api"` running and intact;
@@ -845,7 +911,7 @@ async fn sandboxed_persistent_session_preserves_state_in_streaming_mode() {
             .with_persistent_session(true)
             .with_background_jobs(true)
             .with_scratch_dir(scratch.path())
-            .with_output_redactor(test_redactor())
+            .with_output_redactor(sample_redactor())
             .with_output_shaping(256, 0)
             .with_stream_progress_chunks(true),
     );
@@ -1140,13 +1206,13 @@ async fn spill_files_require_redactor_redact_secrets_and_never_overwrite_existin
     let tool_a = ShellTool::new(
         shell_config(workspace.path())
             .with_scratch_dir(scratch.path())
-            .with_output_redactor(test_redactor())
+            .with_output_redactor(sample_redactor())
             .with_output_shaping(64, 0),
     );
     let tool_b = ShellTool::new(
         shell_config(workspace.path())
             .with_scratch_dir(scratch.path())
-            .with_output_redactor(test_redactor())
+            .with_output_redactor(sample_redactor())
             .with_output_shaping(64, 0),
     );
 
@@ -1271,4 +1337,295 @@ async fn job_controller_uses_injected_fixed_clock_for_job_timestamps() {
     let snap = controller.get_job(&job_id).expect("snapshot");
     assert_eq!(snap.started_at_ms, fixed_ms);
     drop(controller.cancel_job(&job_id));
+}
+
+#[tokio::test]
+async fn wait_with_explicit_job_id_does_not_hide_earlier_finished_sibling_job() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_background_jobs(true)
+            .with_auto_background_after(Duration::from_millis(60)),
+    );
+    let wait_tool = WaitTool::with_config(
+        Arc::clone(shell_tool.job_controller()),
+        WaitToolConfig {
+            settle_window: Duration::from_millis(50),
+            ..WaitToolConfig::default()
+        },
+    );
+    let session = SessionId::new(901);
+    let branch = BranchId::new(1);
+    let make_inv = |tool_id: &str, call_id: u64, args| ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: session,
+        branch_id: branch,
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+
+    // 1. Start a lint job that fails quickly (~250ms) and a build job that finishes later (~900ms).
+    let lint = shell_tool
+        .execute(
+            make_inv(
+                SHELL_TOOL_ID,
+                201,
+                json!({
+                    "command": "sleep 0.25; echo LINT_FAILED; exit 7",
+                    "timeout_ms": 15_000
+                }),
+            ),
+            make_ctx(201),
+        )
+        .await
+        .expect("lint promoted");
+    let lint_id = lint.details_json["job_id"]
+        .as_str()
+        .expect("lint job_id")
+        .to_owned();
+
+    let build = shell_tool
+        .execute(
+            make_inv(
+                SHELL_TOOL_ID,
+                202,
+                json!({
+                    "command": "sleep 0.9; echo BUILD_PASSED",
+                    "timeout_ms": 15_000
+                }),
+            ),
+            make_ctx(202),
+        )
+        .await
+        .expect("build promoted");
+    let build_id = build.details_json["job_id"]
+        .as_str()
+        .expect("build job_id")
+        .to_owned();
+
+    // Ensure lint finishes before waiting on build so lint's event sequence strictly precedes
+    // build's event sequence on every platform/scheduler.
+    let lint_deadline = Instant::now() + Duration::from_secs(10);
+    while !shell_tool
+        .job_controller()
+        .get_job_for(session, branch, &lint_id)
+        .is_some_and(|snap| snap.status.is_terminal())
+    {
+        assert!(Instant::now() < lint_deadline, "lint job did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Wait explicitly for the slower build job first (after lint has already exited).
+    let build_wait = wait_tool
+        .execute(
+            make_inv(
+                WAIT_TOOL_ID,
+                203,
+                json!({
+                    "job_ids": [build_id.clone()],
+                    "wait_for": "completion",
+                    "timeout_ms": 5_000
+                }),
+            ),
+            make_ctx(203),
+        )
+        .await
+        .expect("wait build succeeds");
+    assert_eq!(
+        build_wait.details_json["settled"]
+            .as_array()
+            .expect("s")
+            .len(),
+        1
+    );
+    assert_eq!(build_wait.details_json["settled"][0]["job_id"], build_id);
+    assert!(output_text(&build_wait).contains("BUILD_PASSED"));
+
+    // 3. Calling `wait` WITHOUT `job_ids` MUST still return the earlier-failed lint job!
+    let lint_wait = wait_tool
+        .execute(
+            make_inv(WAIT_TOOL_ID, 204, json!({ "timeout_ms": 5_000 })),
+            make_ctx(204),
+        )
+        .await
+        .expect("wait without job_ids returns unreported lint failure");
+    let lint_settled = lint_wait.details_json["settled"]
+        .as_array()
+        .expect("settled");
+    assert_eq!(lint_settled.len(), 1, "settled={lint_settled:?}");
+    assert_eq!(lint_settled[0]["job_id"], lint_id);
+    assert_eq!(lint_settled[0]["status"]["state"], "exited");
+    assert_eq!(lint_settled[0]["status"]["code"], 7);
+    assert!(output_text(&lint_wait).contains("LINT_FAILED"));
+    assert_eq!(lint_wait.details_json["already_reported_count"], 1);
+
+    // 4. Only AFTER both jobs have been returned does `wait` report all 2 already reported.
+    let done_wait = wait_tool
+        .execute(
+            make_inv(WAIT_TOOL_ID, 205, json!({ "timeout_ms": 500 })),
+            make_ctx(205),
+        )
+        .await
+        .expect("third wait succeeds");
+    assert_eq!(
+        done_wait.details_json["settled"]
+            .as_array()
+            .expect("s")
+            .len(),
+        0
+    );
+    assert_eq!(done_wait.details_json["already_reported_count"], 2);
+    assert!(
+        output_text(&done_wait)
+            .contains("All 2 tracked background job(s)/service(s) have already been reported."),
+        "text={}",
+        output_text(&done_wait)
+    );
+}
+
+#[tokio::test]
+async fn wait_response_bounds_combined_output_below_rpc_frame_limit_and_omits_overflow_for_read_output()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_background_jobs(true)
+            .with_auto_background_after(Duration::from_millis(50)),
+    );
+    let wait_tool = WaitTool::with_config(
+        Arc::clone(shell_tool.job_controller()),
+        WaitToolConfig {
+            settle_window: Duration::from_millis(50),
+            ..WaitToolConfig::default()
+        },
+    );
+    let session = SessionId::new(902);
+    let branch = BranchId::new(1);
+    let make_inv = |tool_id: &str, call_id: u64, args| ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: session,
+        branch_id: branch,
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+
+    // Spawn 6 background jobs, each emitting ~64 KiB of output after promotion.
+    let mut job_ids = Vec::new();
+    for idx in 0..6u64 {
+        let cmd = format!(
+            "sleep 0.15; j=1; while [ $j -le 1024 ]; do printf 'job{idx}-line-%04d: 0123456789abcdef0123456789abcdef0123456789\\n' $j; j=$((j+1)); done"
+        );
+        let promoted = shell_tool
+            .execute(
+                make_inv(
+                    SHELL_TOOL_ID,
+                    300 + idx,
+                    json!({ "command": cmd, "timeout_ms": 15_000, "max_output_bytes": 65_536 }),
+                ),
+                make_ctx(300 + idx),
+            )
+            .await
+            .expect("promoted");
+        let job_id = promoted.details_json["job_id"]
+            .as_str()
+            .expect("job_id")
+            .to_owned();
+        job_ids.push(job_id);
+    }
+
+    // Wait until all 6 jobs have finished before calling a single `wait` for all of them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let all_done = job_ids.iter().all(|id| {
+            shell_tool
+                .job_controller()
+                .get_job_for(session, branch, id)
+                .is_some_and(|snap| snap.status.is_terminal())
+        });
+        if all_done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for 6 jobs to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let waited = wait_tool
+        .execute(
+            make_inv(WAIT_TOOL_ID, 320, json!({ "timeout_ms": 5_000 })),
+            make_ctx(320),
+        )
+        .await
+        .expect("wait for 6 noisy jobs succeeds");
+
+    let settled = waited.details_json["settled"].as_array().expect("settled");
+    assert_eq!(settled.len(), 6, "all 6 jobs must be listed");
+    for entry in settled {
+        assert!(
+            entry.get("output_preview").is_none(),
+            "details_json must not duplicate output_preview"
+        );
+        assert!(
+            entry.get("output_summary").is_none(),
+            "details_json must not duplicate output_summary"
+        );
+    }
+
+    // Serialized payload must stay well below `oms_wire`'s 1 MiB default frame cap.
+    let max_frame_bytes = oms_wire::WireLimits::default().max_frame_bytes as usize;
+    let serialized_bytes = serde_json::to_vec(&waited)
+        .expect("serialize wait output")
+        .len();
+    assert!(
+        serialized_bytes < max_frame_bytes / 2,
+        "wait response ({serialized_bytes} B) must stay well below RPC max_frame_bytes ({max_frame_bytes} B)"
+    );
+
+    // At least one job had its output omitted with instructions to use `read_output`, and
+    // calling `read_output` on that omitted job retrieves its lines cleanly.
+    let omitted_id = settled
+        .iter()
+        .find(|entry| entry["output_omitted"] == true)
+        .and_then(|entry| entry["job_id"].as_str())
+        .expect("expected at least one job with output_omitted == true")
+        .to_owned();
+    assert!(
+        output_text(&waited).contains("read_output"),
+        "wait text must point caller to read_output"
+    );
+
+    let read_out = wait_tool
+        .execute(
+            make_inv(
+                WAIT_TOOL_ID,
+                321,
+                json!({
+                    "action": "read_output",
+                    "job_ids": [omitted_id],
+                    "stream": "stdout",
+                    "max_lines": 5
+                }),
+            ),
+            make_ctx(321),
+        )
+        .await
+        .expect("read_output succeeds for omitted job");
+    let lines = read_out.details_json["page"]["lines"]
+        .as_array()
+        .expect("lines");
+    assert!(!lines.is_empty(), "read_output must return captured lines");
 }

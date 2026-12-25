@@ -5,12 +5,12 @@
 //! operations before process spawn, including when wrapped in shell subshells, `bash -c`,
 //! `eval`, `find -exec`, `git -c alias.*`, `git submodule foreach`, or `git rebase -x`.
 
-use std::ops::ControlFlow;
+use std::{ops::ControlFlow, path::Path};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    command_walk::{WalkOptions, walk_simple_commands},
+    command_walk::{StageFilter, WalkOptions, walk_simple_commands},
     git_command::{deletes_untracked_files, split_options},
     host_system::HostSystem,
     inline_code::{has_short_flag, is_long_option, short_flag_cluster},
@@ -79,9 +79,10 @@ impl GitGuardPolicy {
         self
     }
 
-    /// Inspect `command` and return [`GitGuardDecision::Blocked`] if any destructive Git command
-    /// is detected (or if nesting exceeds `MAX_GIT_GUARD_DEPTH`).
-    pub fn evaluate(&self, command: &str) -> GitGuardDecision {
+    /// Inspect `command` (optionally using `working_dir` to detect single-argument
+    /// `git checkout <existing-path>` discards) and return [`GitGuardDecision::Blocked`] if any
+    /// destructive Git command is detected or if nesting/launcher limits are exceeded.
+    pub fn evaluate(&self, command: &str, working_dir: Option<&Path>) -> GitGuardDecision {
         if self.mode == GitGuardMode::Off {
             return GitGuardDecision::Allow;
         }
@@ -89,17 +90,16 @@ impl GitGuardPolicy {
         let mut violation: Option<GitGuardViolation> = None;
         let options = WalkOptions {
             max_depth: MAX_GIT_GUARD_DEPTH,
-            non_piped_only: false,
-            include_here_strings: true,
+            stage_filter: StageFilter::All,
             descend_wrappers: true,
             descend_alias_bodies: true,
             unwrap_launchers: true,
-            include_input_payloads: true,
         };
 
         let outcome = walk_simple_commands(command, options, &mut acc, |cmd| {
             if cmd.program_name().as_deref() == Some("git") {
-                if let Some(found) = self.inspect_git_args(cmd.args(), cmd.stage_text) {
+                if let Some(found) = self.inspect_git_args(cmd.args(), cmd.stage_text, working_dir)
+                {
                     violation = Some(found);
                     return ControlFlow::Break(());
                 }
@@ -123,9 +123,28 @@ impl GitGuardPolicy {
         GitGuardDecision::Allow
     }
 
-    fn inspect_git_args(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-        let (_, subcmd_slice) = split_options(args);
+    fn inspect_git_args(
+        &self,
+        args: &[String],
+        raw_segment: &str,
+        working_dir: Option<&Path>,
+    ) -> Option<GitGuardViolation> {
+        let (options, subcmd_slice) = split_options(args);
         let (subcmd, rest) = subcmd_slice.split_first()?;
+        let effective_dir = working_dir.map(|base| {
+            let mut dir = base.to_path_buf();
+            for &(opt, val) in &options {
+                if opt == "-C" && !val.is_empty() {
+                    dir = dir.join(val);
+                } else if let Some(attached) = opt
+                    .strip_prefix("-C")
+                    .filter(|attached_dir| !attached_dir.is_empty())
+                {
+                    dir = dir.join(attached);
+                }
+            }
+            dir
+        });
         match subcmd.as_str() {
             "push" => self.check_push(rest, raw_segment),
             "reset" => self.check_reset(rest, raw_segment),
@@ -138,7 +157,7 @@ impl GitGuardPolicy {
             }),
             "branch" => check_branch(rest, raw_segment),
             "stash" => self.check_stash(rest, raw_segment),
-            "checkout" => self.check_checkout(rest, raw_segment),
+            "checkout" => self.check_checkout(rest, raw_segment, effective_dir.as_deref()),
             "restore" => check_restore(rest, raw_segment),
             "switch" => self.check_switch(rest, raw_segment),
             "commit" if self.mode == GitGuardMode::StrictSharedCheckout => {
@@ -211,7 +230,10 @@ impl GitGuardPolicy {
                     has_force_with_lease = true;
                 } else if is_long_option(arg, "--force") {
                     has_hard_force = true;
-                } else if is_long_option(arg, "--mirror") || is_long_option(arg, "--delete") {
+                } else if is_long_option(arg, "--mirror")
+                    || is_long_option(arg, "--delete")
+                    || (opt_name.starts_with("--pru") && is_long_option(arg, "--prune"))
+                {
                     has_destructive_push_flag = true;
                 } else if let Some(cluster) = short_flag_cluster(arg) {
                     let flags = cluster.split('o').next().unwrap_or_default();
@@ -244,7 +266,7 @@ impl GitGuardPolicy {
             return Some(GitGuardViolation {
                 kind: GitGuardViolationKind::ForcePush,
                 command_segment: raw_segment.to_owned(),
-                reason: "refused destructive push (`git push --force`/`-f`/`--mirror`/`--delete`/`+refspec`/`:refspec`)"
+                reason: "refused destructive push (`git push --force`/`-f`/`--mirror`/`--prune`/`--delete`/`+refspec`/`:refspec`)"
                     .to_owned(),
                 suggestion: "push without force or remote deletion, or use a dedicated feature branch"
                     .to_owned(),
@@ -321,7 +343,12 @@ impl GitGuardPolicy {
         None
     }
 
-    fn check_checkout(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
+    fn check_checkout(
+        &self,
+        args: &[String],
+        raw_segment: &str,
+        working_dir: Option<&Path>,
+    ) -> Option<GitGuardViolation> {
         let has_force = has_short_flag(args, 'f', &['b', 'B', 't'])
             || args.iter().any(|arg| is_long_option(arg, "--force"));
         let has_force_branch = has_short_flag(args, 'B', &['b', 't']);
@@ -343,6 +370,7 @@ impl GitGuardPolicy {
             .any(|arg| arg == "--" || arg == "." || is_long_option(arg, "--pathspec-from-file"));
         if !discards_paths && !creates_branch {
             let mut positional_count = 0usize;
+            let mut first_positional: Option<&str> = None;
             let mut skip_next = false;
             for arg in args {
                 if skip_next {
@@ -369,11 +397,23 @@ impl GitGuardPolicy {
                     continue;
                 }
                 positional_count = positional_count.saturating_add(1);
+                if first_positional.is_none() {
+                    first_positional = Some(arg.as_str());
+                }
                 // `git checkout <tree-ish> <pathspec>...` overwrites working-tree files even
                 // without `--`.
                 if positional_count >= 2 {
                     discards_paths = true;
                     break;
+                }
+            }
+            if !discards_paths && positional_count == 1 {
+                if let (Some(dir), Some(target)) = (working_dir, first_positional) {
+                    // Single-argument `git checkout <existing-path>` discards local edits in that
+                    // path without `--`.
+                    if dir.join(target).symlink_metadata().is_ok() {
+                        discards_paths = true;
+                    }
                 }
             }
         }
@@ -594,7 +634,7 @@ mod tests {
                 GitGuardViolationKind::DiscardWorktree,
             ),
         ] {
-            let decision = guard.evaluate(cmd);
+            let decision = guard.evaluate(cmd, None);
             assert!(
                 matches!(&decision, GitGuardDecision::Blocked(violation) if violation.kind == expected_kind),
                 "expected {expected_kind:?} for `{cmd}`, got {decision:?}"
@@ -622,7 +662,11 @@ mod tests {
             "git restore --staged src/lib.rs",
             "git stash list",
         ] {
-            assert_eq!(guard.evaluate(cmd), GitGuardDecision::Allow, "cmd={cmd}");
+            assert_eq!(
+                guard.evaluate(cmd, None),
+                GitGuardDecision::Allow,
+                "cmd={cmd}"
+            );
         }
     }
 }

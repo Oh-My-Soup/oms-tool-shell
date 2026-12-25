@@ -25,6 +25,8 @@ const BACKGROUND_JOBS_GUIDE: &str = " Use `name` (with optional `ready`) for lon
 
 const PTY_GUIDE: &str = " Set `pty: true` (unsandboxed only) for interactive terminal programs that need a pseudoterminal.";
 
+const PERSISTENT_SESSION_GUIDE: &str = " Persistent session state is enabled: working directory changes (`cd`), exported environment variables, aliases, and functions carry over between calls in the same session and branch. Sandboxed and unsandboxed calls keep separate session states, so changes in one do not affect the other.";
+
 pub(super) const COMMAND_ARGUMENT: &str = if cfg!(windows) {
     "POSIX shell command line to execute via bash -c, in the bash of Git for Windows. Write paths with `/`, such as C:/Users, or in single quotes."
 } else {
@@ -55,6 +57,9 @@ pub(super) fn tool_description(config: &ShellToolConfig) -> String {
         (ShellSandbox::Workspace, false) => NO_SANDBOX_HERE.to_owned(),
     };
 
+    if config.persistent_session {
+        description.push_str(PERSISTENT_SESSION_GUIDE);
+    }
     if config.enable_background_jobs {
         description.push_str(BACKGROUND_JOBS_GUIDE);
     }

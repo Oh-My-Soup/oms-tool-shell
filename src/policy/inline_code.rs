@@ -48,6 +48,95 @@ pub(super) fn find_shell_c_payload(args: &[String]) -> Option<ShellCodeArg<'_>> 
     })
 }
 
+/// Whether a POSIX shell invocation passes `-s` before `--` or the first operand (reading commands
+/// from standard input even when positional arguments follow, e.g. `bash -s arg1`).
+pub(super) fn has_shell_stdin_flag(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args
+        .get(idx)
+        .filter(|arg| arg.starts_with(['-', '+']) && arg.len() > 1)
+    {
+        idx = idx.saturating_add(1);
+        if arg == "--" {
+            break;
+        }
+        let takes_next = if arg.starts_with("--") {
+            matches!(arg.as_str(), "--rcfile" | "--init-file")
+        } else {
+            if short_flag_cluster(arg).is_some_and(|flags| flags.contains('s')) {
+                return true;
+            }
+            arg.ends_with(['o', 'O'])
+        };
+        idx = idx.saturating_add(usize::from(takes_next));
+    }
+    false
+}
+
+/// Find the command payload passed to `su` or `runuser` via `-c`, combined short options such as
+/// `-lc`, `--command`, or `--session-command`, even when a target username precedes the option
+/// (for example `su -lc 'git push'` or `su me --command='git push'`).
+pub(super) fn find_su_command_payload(args: &[String]) -> Option<&str> {
+    const SHORT_VALUE_FLAGS: &[char] = &['s', 'g', 'G', 'w', 'u', 'C', 't'];
+    const LONG_VALUE_FLAGS: &[&str] = &[
+        "--shell",
+        "--group",
+        "--supp-group",
+        "--whitelist-environment",
+        "--user",
+    ];
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        idx = idx.saturating_add(1);
+        if arg == "--" {
+            break;
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            // Positional username or standalone login `-`; GNU su/runuser still parse options
+            // appearing after the username until `--`.
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (opt_name, attached) = match arg.split_once('=') {
+                Some((name, val)) => (name, Some(val)),
+                None => (arg.as_str(), None),
+            };
+            if is_long_option(opt_name, "--command")
+                || (opt_name.len() >= 4 && is_long_option(opt_name, "--session-command"))
+            {
+                return attached.or_else(|| args.get(idx).map(String::as_str));
+            }
+            if attached.is_none()
+                && LONG_VALUE_FLAGS
+                    .iter()
+                    .any(|name| is_long_option(opt_name, name))
+            {
+                idx = idx.saturating_add(1);
+            }
+            continue;
+        }
+        let cluster = arg.get(1..).unwrap_or_default();
+        for (byte_pos, flag) in cluster.char_indices() {
+            if flag == 'c' {
+                let after_c = byte_pos.saturating_add(flag.len_utf8());
+                let attached = cluster.get(after_c..).unwrap_or_default();
+                if !attached.is_empty() {
+                    return Some(attached);
+                }
+                return args.get(idx).map(String::as_str);
+            }
+            if SHORT_VALUE_FLAGS.contains(&flag) {
+                let after_flag = byte_pos.saturating_add(flag.len_utf8());
+                if after_flag == cluster.len() {
+                    idx = idx.saturating_add(1);
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// How an interpreter takes a program from its command line.
 struct InlineCodeOptions {
     /// Interpreter and option, for the user.

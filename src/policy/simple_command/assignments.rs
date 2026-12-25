@@ -485,6 +485,9 @@ pub(super) fn inspect_subscript_token(
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
+    if shell_token.hidden_parameters.is_empty() && !shell_token.text.contains(['[', '$', '`']) {
+        return;
+    }
     let candidates = reconstruct_token_slice(shell_token, 0, shell_token.text.len(), acc);
     let mut flagged_ambiguous = false;
     for hidden in &shell_token.hidden_parameters {

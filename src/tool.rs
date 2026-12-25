@@ -25,7 +25,7 @@ use oms_contracts::{
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError};
+use oms_platform_fs_safe::WorkspaceBoundary;
 use oms_platform_pty::PtySize;
 use oms_platform_user::canonicalize;
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
@@ -48,12 +48,12 @@ use self::{
 use crate::{
     jobs::{ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, ShellJobController},
     output_sink::{DEFAULT_ARTIFACT_HEAD_BYTES, OutputSinkConfig},
-    policy::{WORKSPACE_ROOT_HANDLE, analyze_shell_command},
+    policy::{GitGuardDecision, WORKSPACE_ROOT_HANDLE, analyze_shell_command},
     pty::{ActivePtySession, PtyControlHandle, PtyExecutionConfig},
     sandbox::unsandboxed_env,
     session::{
         CapturedSessionState, DirenvMode, DirenvPreflight, ShellSessionKey, ShellSessionState,
-        ShellSessionStore, apply_direnv_preflight,
+        ShellSessionStore, apply_direnv_preflight, workspace_path::map_workspace_path_error,
     },
     shell_program::ShellInvocation,
 };
@@ -131,13 +131,10 @@ impl ShellTool {
         session_id: SessionId,
         branch_id: BranchId,
     ) -> ShellSessionKey {
-        ShellSessionKey::scoped(
+        ShellSessionKey::new(
             session_id,
             branch_id,
-            matches!(
-                default_authority(&self.config),
-                checks::CallAuthority::Sandboxed { .. }
-            ),
+            default_authority(&self.config).sandbox(),
         )
     }
 
@@ -228,21 +225,12 @@ impl ShellTool {
                 for seg in rel.segments() {
                     rel_path.push(seg);
                 }
-                let contained = boundary.resolve(&rel_path).map_err(|error| match error {
-                    WorkspacePathError::SymlinkEscape { .. }
-                    | WorkspacePathError::OutsideRoot { .. }
-                    | WorkspacePathError::ParentTraversal
-                    | WorkspacePathError::HomeDirectory
-                    | WorkspacePathError::Unresolvable {
-                        is_symlink: true, ..
-                    } => SdkError::CapabilityDenied(format!(
-                        "working_subdir `{}` escapes workspace_dir via symlink: {error}",
-                        rel.as_str()
-                    )),
-                    other => SdkError::NotFound(format!(
-                        "working_subdir `{}` does not exist within workspace: {other}",
-                        rel.as_str()
-                    )),
+                let contained = boundary.resolve(&rel_path).map_err(|error| {
+                    map_workspace_path_error(
+                        &error,
+                        &format!("working_subdir `{}`", rel.as_str()),
+                        SdkError::NotFound,
+                    )
                 })?;
                 let canon_candidate = canonicalize(&contained.absolute).map_err(|error| {
                     SdkError::NotFound(format!(
@@ -505,7 +493,15 @@ impl Tool for ShellTool {
         &self,
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let checked = check_command(&self.config, &ShellInput::parse(arguments)?)?;
+        let input = ShellInput::parse(arguments)?;
+        let cwd_hint = self.resolve_cwd(input.working_subdir.as_deref(), None).ok();
+        let checked = check_command(
+            &self.config,
+            &input,
+            cwd_hint
+                .as_deref()
+                .or(Some(self.config.workspace_dir.as_path())),
+        )?;
         Ok(checked.authority.capabilities()?)
     }
 
@@ -546,7 +542,14 @@ impl Tool for ShellTool {
         let input = ShellInput::parse(&invocation.arguments_json)?;
 
         // 1. Analyze command risk & apply all policy guards BEFORE spawning any process!
-        let mut checked = check_command(&self.config, &input)?;
+        let cwd_hint = self.resolve_cwd(input.working_subdir.as_deref(), None).ok();
+        let mut checked = check_command(
+            &self.config,
+            &input,
+            cwd_hint
+                .as_deref()
+                .or(Some(self.config.workspace_dir.as_path())),
+        )?;
         let authority = checked.authority;
         authority.check_granted(&invocation.granted_capabilities)?;
 
@@ -569,23 +572,38 @@ impl Tool for ShellTool {
         };
 
         // 3. Load optional persistent shell session state (strictly isolated between sandboxed
-        //    and unsandboxed scopes so sandboxed state never replays unsandboxed), re-evaluate
-        //    policies over any persisted aliases/functions, and resolve confined `cwd`.
-        let is_sandboxed = matches!(authority, checks::CallAuthority::Sandboxed { .. });
-        let session_key =
-            ShellSessionKey::scoped(invocation.session_id, invocation.branch_id, is_sandboxed);
+        //    and unsandboxed scopes so sandboxed state never replays unsandboxed), resolve
+        //    confined `cwd`, and re-evaluate policies against the resolved `cwd` and any
+        //    persisted aliases/functions.
+        let session_key = ShellSessionKey::new(
+            invocation.session_id,
+            invocation.branch_id,
+            authority.sandbox(),
+        );
         let mut session_state = if self.config.persistent_session {
             Some(self.sessions.get_or_create(session_key)?)
         } else {
             None
         };
-        if let Some(state) = session_state.as_ref() {
-            check_session_replay(&self.config, &mut checked, state)?;
-        }
         let cwd = self.resolve_cwd(
             input.working_subdir.as_deref(),
             session_state.as_ref().map(ShellSessionState::cwd),
         )?;
+        if session_state.is_some() {
+            if let GitGuardDecision::Blocked(violation) = self
+                .config
+                .git_guard
+                .evaluate(&checked.effective_command, Some(&cwd))
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "git guard blocked command: {} ({})",
+                    violation.reason, violation.suggestion
+                )));
+            }
+        }
+        if let Some(state) = session_state.as_ref() {
+            check_session_replay(&self.config, &mut checked, state, Some(&cwd))?;
+        }
 
         // 4. Optional `direnv` `.envrc` preflight hook.
         let mut command_to_run = checked.effective_command.clone();

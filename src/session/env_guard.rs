@@ -104,13 +104,7 @@ pub(crate) fn is_code_loading_env_var(name: &str) -> bool {
             | "LIBPATH"
             | "SHLIB_PATH"
             | "GLIBC_TUNABLES"
-            // Git / SSH command execution hooks & repository redirection
-            | "GIT_DIR"
-            | "GIT_WORK_TREE"
-            | "GIT_COMMON_DIR"
-            | "GIT_INDEX_FILE"
-            | "GIT_OBJECT_DIRECTORY"
-            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            // Git / SSH command execution hooks
             | "GIT_SSH"
             | "GIT_SSH_COMMAND"
             | "GIT_EXEC_PATH"
@@ -127,30 +121,6 @@ pub(crate) fn is_code_loading_env_var(name: &str) -> bool {
             | "GIT_CONFIG_PARAMETERS"
             | "GIT_CONFIG_COUNT"
             | "SSH_ASKPASS"
-            | "SSH_CONFIG"
-            // Build, compiler, editor, pager, and credential/config redirections
-            | "RUSTC"
-            | "CC"
-            | "CXX"
-            | "LD"
-            | "AR"
-            | "MAKEFLAGS"
-            | "GNUMAKEFLAGS"
-            | "PAGER"
-            | "MANPAGER"
-            | "EDITOR"
-            | "VISUAL"
-            | "BROWSER"
-            | "AWS_CONFIG_FILE"
-            | "AWS_SHARED_CREDENTIALS_FILE"
-            | "CURL_HOME"
-            | "WGETRC"
-            | "NPM_CONFIG_USERCONFIG"
-            | "PIP_CONFIG_FILE"
-            | "CARGO_HOME"
-            | "RUSTUP_HOME"
-            | "GOPATH"
-            | "GOBIN"
             // Interpreter / runtime / toolchain preload hooks
             | "NODE_OPTIONS"
             | "NODE_PATH"
@@ -178,5 +148,47 @@ pub(crate) fn is_code_loading_env_var(name: &str) -> bool {
             | "OPENSSL_CONF"
             | "OPENSSL_ENGINES"
             | "OPENSSL_MODULES"
+    )
+}
+
+/// Returns `true` if `name` redirects Git repositories, compilers, build tools, editors, pagers,
+/// or credential/toolchain configs and therefore must not be imported from `.envrc` / `.env`
+/// preflight files, while remaining allowed as an explicit export in a persistent shell session
+/// (for example `export CC=clang` or `export GOPATH=...`).
+pub(crate) fn is_envrc_restricted_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        // Git repository & SSH configuration redirections
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "SSH_CONFIG"
+            // Build, compiler, editor, pager, and credential/config redirections
+            | "RUSTC"
+            | "CC"
+            | "CXX"
+            | "LD"
+            | "AR"
+            | "MAKEFLAGS"
+            | "GNUMAKEFLAGS"
+            | "PAGER"
+            | "MANPAGER"
+            | "EDITOR"
+            | "VISUAL"
+            | "BROWSER"
+            | "AWS_CONFIG_FILE"
+            | "AWS_SHARED_CREDENTIALS_FILE"
+            | "CURL_HOME"
+            | "WGETRC"
+            | "NPM_CONFIG_USERCONFIG"
+            | "PIP_CONFIG_FILE"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GOPATH"
+            | "GOBIN"
     )
 }

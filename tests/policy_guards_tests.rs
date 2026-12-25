@@ -201,7 +201,7 @@ fn git_guard_blocks_mirror_delete_colon_refspec_shortened_lease_embedded_and_bra
             GitGuardViolationKind::ForceDeleteBranch,
         ),
     ] {
-        let decision = guard.evaluate(cmd);
+        let decision = guard.evaluate(cmd, None);
         assert!(
             matches!(&decision, GitGuardDecision::Blocked(violation) if violation.kind == expected_kind),
             "expected {expected_kind:?} for `{cmd}`, got {decision:?}"
@@ -212,7 +212,10 @@ fn git_guard_blocks_mirror_delete_colon_refspec_shortened_lease_embedded_and_bra
     // `allow_force_with_lease` is enabled!
     let lease_guard = GitGuardPolicy::destructive().with_allow_force_with_lease(true);
     assert_eq!(
-        lease_guard.evaluate("git push --force-with-lease --force-if-includes origin main"),
+        lease_guard.evaluate(
+            "git push --force-with-lease --force-if-includes origin main",
+            None
+        ),
         GitGuardDecision::Allow
     );
 }
@@ -251,15 +254,15 @@ async fn git_guard_blocks_destructive_git_operations_before_spawn() {
     let strict = GitGuardPolicy::strict_shared_checkout();
     assert_eq!(strict.mode, GitGuardMode::StrictSharedCheckout);
     assert!(matches!(
-        strict.evaluate("git commit --amend -m msg"),
+        strict.evaluate("git commit --amend -m msg", None),
         GitGuardDecision::Blocked(_)
     ));
     assert!(matches!(
-        strict.evaluate("git rebase main"),
+        strict.evaluate("git rebase main", None),
         GitGuardDecision::Blocked(_)
     ));
     assert_eq!(
-        strict.evaluate("git rebase --abort"),
+        strict.evaluate("git rebase --abort", None),
         GitGuardDecision::Allow
     );
 }
@@ -474,7 +477,7 @@ fn git_guard_inspects_inline_shell_wrappers_fails_closed_at_max_depth_and_catche
         ("git push +main", GitGuardViolationKind::ForcePush),
         ("git push -- +main:main", GitGuardViolationKind::ForcePush),
     ] {
-        let decision = guard.evaluate(cmd);
+        let decision = guard.evaluate(cmd, None);
         assert!(
             matches!(&decision, GitGuardDecision::Blocked(violation) if violation.kind == expected_kind),
             "expected {expected_kind:?} for `{cmd}`, got {decision:?}"
@@ -483,7 +486,7 @@ fn git_guard_inspects_inline_shell_wrappers_fails_closed_at_max_depth_and_catche
 
     // Value of `-o` push option starting with `+` is NOT a refspec.
     assert_eq!(
-        guard.evaluate("git push -o +safe origin feat/work"),
+        guard.evaluate("git push -o +safe origin feat/work", None),
         GitGuardDecision::Allow
     );
 
@@ -491,13 +494,13 @@ fn git_guard_inspects_inline_shell_wrappers_fails_closed_at_max_depth_and_catche
     // nested command substitutions and deeply nested `eval`/`bash -c` wrappers).
     let deep_subshell = "$(echo $(echo $(echo $(echo $(echo $(echo hi))))))";
     assert!(matches!(
-        guard.evaluate(deep_subshell),
+        guard.evaluate(deep_subshell, None),
         GitGuardDecision::Blocked(ref violation)
             if violation.kind == GitGuardViolationKind::NestingLimitExceeded
     ));
     let deep_eval = "eval eval eval eval eval eval git push --force";
     assert!(matches!(
-        guard.evaluate(deep_eval),
+        guard.evaluate(deep_eval, None),
         GitGuardDecision::Blocked(ref violation)
             if violation.kind == GitGuardViolationKind::NestingLimitExceeded
     ));
@@ -605,7 +608,10 @@ fn policy_guards_close_unquoted_heredoc_line_continued_delimiters() {
         "cat <<'EOF'\nE\\\nOF\nEOF\ngit push --force origin main",
     ] {
         assert!(
-            matches!(git_guard.evaluate(git_cmd), GitGuardDecision::Blocked(_)),
+            matches!(
+                git_guard.evaluate(git_cmd, None),
+                GitGuardDecision::Blocked(_)
+            ),
             "GitGuardPolicy must block command after continued heredoc delimiter: {git_cmd:?}"
         );
         let analysis = analyze_shell_command(git_cmd);
@@ -636,7 +642,7 @@ fn policy_guards_close_unquoted_heredoc_line_continued_delimiters() {
     // Quoted heredoc or odd 3-backslash prefix does not terminate early at `E\<nl>OF` / `\\\nEOF`.
     let non_closing_tab = "cat <<-EOF\n\tE\\\n\tOF\n\tEOF\ngit push --force origin main";
     assert!(matches!(
-        git_guard.evaluate(non_closing_tab),
+        git_guard.evaluate(non_closing_tab, None),
         GitGuardDecision::Blocked(_)
     ));
 }
@@ -659,7 +665,7 @@ async fn policy_guards_close_line_continued_heredoc_operators_without_active_ali
     ];
     for cmd in git_payloads {
         assert!(
-            matches!(git_guard.evaluate(cmd), GitGuardDecision::Blocked(_)),
+            matches!(git_guard.evaluate(cmd, None), GitGuardDecision::Blocked(_)),
             "GitGuardPolicy must block line-continued heredoc/operator payload: {cmd:?}"
         );
         let analysis = analyze_shell_command(cmd);
@@ -776,7 +782,7 @@ async fn policy_guards_block_quoted_named_fd_and_dparen_param_breakouts_without_
     ];
     for cmd in git_payloads {
         assert!(
-            matches!(git_guard.evaluate(cmd), GitGuardDecision::Blocked(_)),
+            matches!(git_guard.evaluate(cmd, None), GitGuardDecision::Blocked(_)),
             "GitGuardPolicy must block named-fd/dparen payload without aliases: {cmd:?}"
         );
         let analysis = analyze_shell_command(cmd);
@@ -869,4 +875,244 @@ async fn policy_guards_block_quoted_named_fd_and_dparen_param_breakouts_without_
             "cmd={cmd:?}, err={err}"
         );
     }
+}
+
+#[test]
+fn pattern_and_git_guard_match_full_paths_git_global_options_and_su_runuser_flag_variants() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    for cmd in [
+        "/usr/bin/git push",
+        "git -C sub push",
+        "git --no-pager push",
+        "/usr/bin/git -C sub --no-pager push origin main",
+        "su -lc 'git push'",
+        "su -lc'git push'",
+        "su me --command='git push'",
+        "su me --command 'git push'",
+        "runuser -u bob --session-command='git push'",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy must deny `{cmd}`"
+        );
+    }
+
+    for cmd in [
+        "su -lc 'git push --force'",
+        "su -lc'git push --force'",
+        "su me --command='git push --force'",
+        "su me --command 'git push --force'",
+        "runuser -u bob --session-command='git push --force'",
+        "/usr/bin/git -C sub --no-pager push --force",
+    ] {
+        assert!(
+            matches!(
+                git_guard.evaluate(cmd, None),
+                GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::ForcePush
+            ),
+            "GitGuardPolicy must block `{cmd}`"
+        );
+    }
+}
+
+#[test]
+fn heredoc_and_here_string_descend_only_for_shell_readers_not_data_commands() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    // Shell readers executing stdin via here-document or here-string MUST be caught by both guards.
+    for shell_stdin_cmd in [
+        "bash <<'EOF'\ngit push --force\nEOF",
+        "sh -s arg1 <<'EOF'\ngit push --force\nEOF",
+        "env bash <<'EOF'\ngit push --force\nEOF",
+        "cat <<'EOF' | bash\ngit push --force\nEOF",
+        "{ bash; } <<'EOF'\ngit push --force\nEOF",
+        "bash <<< 'git push --force'",
+        "cat <<< 'git push --force' | sh",
+    ] {
+        let analysis = analyze_shell_command(shell_stdin_cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(shell_stdin_cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy must deny shell-fed stdin command: {shell_stdin_cmd:?}"
+        );
+        assert!(
+            matches!(
+                git_guard.evaluate(shell_stdin_cmd, None),
+                GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::ForcePush
+            ),
+            "GitGuardPolicy must block shell-fed stdin command: {shell_stdin_cmd:?}"
+        );
+    }
+
+    // Non-shell data commands (`cat`, etc.) writing text to files MUST NOT trigger false positives.
+    for benign_data_cmd in [
+        "cat > NOTES.md <<'EOF'\ngit push --force\nEOF",
+        "cat <<< 'git push --force'",
+        "cat <<'EOF' | grep push\ngit push --force\nEOF",
+    ] {
+        let analysis = analyze_shell_command(benign_data_cmd);
+        assert_eq!(
+            deny_policy.evaluate(benign_data_cmd, &analysis),
+            BashPatternDecision::Unmatched,
+            "BashPatternPolicy must allow data heredoc/here-string: {benign_data_cmd:?}"
+        );
+        assert_eq!(
+            git_guard.evaluate(benign_data_cmd, None),
+            GitGuardDecision::Allow,
+            "GitGuardPolicy must allow data heredoc/here-string: {benign_data_cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_launcher_chain_fails_closed_within_bounded_time() {
+    let repeated_env = format!("{}echo hi", "env ".repeat(16_000));
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_pattern_policy(deny_policy.clone())
+            .with_git_guard(git_guard.clone()),
+    );
+
+    let start = std::time::Instant::now();
+    let analysis = analyze_shell_command(&repeated_env);
+    assert!(matches!(
+        deny_policy.evaluate(&repeated_env, &analysis),
+        BashPatternDecision::Deny {
+            rule_pattern, ..
+        } if rule_pattern == "<nesting-limit>"
+    ));
+    assert!(matches!(
+        git_guard.evaluate(&repeated_env, None),
+        GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::NestingLimitExceeded
+    ));
+    assert!(matches!(
+        tool.invocation_capabilities(&json!({ "command": repeated_env })),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "16,000x launcher chain took {:?} (must stay bounded)",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn git_guard_blocks_checkout_of_existing_file_and_push_prune() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let src_dir = workspace.path().join("src");
+    std::fs::create_dir_all(&src_dir).expect("create src");
+    std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let guard = GitGuardPolicy::destructive();
+    assert!(matches!(
+        guard.evaluate("git checkout src/main.rs", Some(workspace.path())),
+        GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::DiscardWorktree
+    ));
+    assert!(matches!(
+        guard.evaluate("git -C src checkout main.rs", Some(workspace.path())),
+        GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::DiscardWorktree
+    ));
+    // Non-existent branch name stays allowed in `DestructiveOnly` mode.
+    assert_eq!(
+        guard.evaluate("git checkout main", Some(workspace.path())),
+        GitGuardDecision::Allow
+    );
+    // `git push --prune --all origin` deletes remote branches absent locally.
+    assert!(matches!(
+        guard.evaluate("git push --prune --all origin", Some(workspace.path())),
+        GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::ForcePush
+    ));
+
+    if no_shell() {
+        return;
+    }
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_git_guard(GitGuardPolicy::destructive()),
+    );
+    // Single-arg checkout of an existing file is blocked directly from workspace root.
+    let root_err = tool
+        .execute(
+            make_invocation(950, json!({ "command": "git checkout src/main.rs" })),
+            make_ctx(950),
+        )
+        .await
+        .expect_err("git checkout of existing file must be blocked");
+    assert!(matches!(root_err, SdkError::CapabilityDenied(_)));
+
+    // After `cd src` in a persistent session, `git checkout main.rs` resolves against session cwd
+    // and is blocked before spawn as well.
+    let cd_ok = tool
+        .execute(
+            make_invocation(951, json!({ "command": "cd src" })),
+            make_ctx(951),
+        )
+        .await
+        .expect("cd src succeeds");
+    assert!(!cd_ok.is_error);
+    let session_err = tool
+        .execute(
+            make_invocation(952, json!({ "command": "git checkout main.rs" })),
+            make_ctx(952),
+        )
+        .await
+        .expect_err("git checkout of existing file in session cwd must be blocked");
+    assert!(matches!(session_err, SdkError::CapabilityDenied(_)));
+}
+
+#[test]
+fn guards_inspect_commands_inside_unquoted_parameter_defaults() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    for cmd in [
+        "${X:-git push --force origin main}",
+        "git ${X:-push --force} origin main",
+        "${X:-bash} <<'EOF'\ngit push --force\nEOF",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy must deny unquoted parameter default command: {cmd:?}"
+        );
+        assert!(
+            matches!(
+                git_guard.evaluate(cmd, None),
+                GitGuardDecision::Blocked(ref violation) if violation.kind == GitGuardViolationKind::ForcePush
+            ),
+            "GitGuardPolicy must block unquoted parameter default command: {cmd:?}"
+        );
+    }
+
+    // Double-quoted data argument containing a default expansion must not false-positive.
+    let quoted_data = r#"echo "${X:-git push --force}""#;
+    let analysis = analyze_shell_command(quoted_data);
+    assert_eq!(
+        deny_policy.evaluate(quoted_data, &analysis),
+        BashPatternDecision::Unmatched
+    );
+    assert_eq!(
+        git_guard.evaluate(quoted_data, None),
+        GitGuardDecision::Allow
+    );
 }

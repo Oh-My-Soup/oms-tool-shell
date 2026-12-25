@@ -62,11 +62,12 @@ fn shell_config(workspace: &Path) -> ShellToolConfig {
 }
 
 fn default_session_key(session: SessionId, branch: BranchId) -> ShellSessionKey {
-    ShellSessionKey::scoped(
-        session,
-        branch,
-        cfg!(unix) && probe_confinement_support().is_ok(),
-    )
+    let sandbox = if cfg!(unix) && probe_confinement_support().is_ok() {
+        ShellSandbox::Workspace
+    } else {
+        ShellSandbox::Off
+    };
+    ShellSessionKey::new(session, branch, sandbox)
 }
 
 fn no_shell() -> bool {
@@ -2555,7 +2556,11 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
     // Confirm sandboxed and unsandboxed keys are stored separately.
     assert!(
         tool.session_store()
-            .get(ShellSessionKey::scoped(session, branch, true))
+            .get(ShellSessionKey::new(
+                session,
+                branch,
+                ShellSandbox::Workspace
+            ))
             .is_some_and(|state| {
                 state.functions().contains_key("inline_fake_cmd")
                     && state
@@ -2567,7 +2572,7 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
     );
     assert!(
         tool.session_store()
-            .get(ShellSessionKey::scoped(session, branch, false))
+            .get(ShellSessionKey::new(session, branch, ShellSandbox::Off))
             .is_some_and(|state| {
                 !state.functions().contains_key("inline_fake_cmd")
                     && !state.functions().contains_key("fake_cmd")
@@ -2780,4 +2785,115 @@ async fn persistent_session_bounds_total_replay_size_and_stays_usable_after_many
         .expect("call 2 succeeds without E2BIG");
     assert!(!call2.is_error, "{}", call2.details_json);
     assert_eq!(call2.details_json["stdout"], "session-still-healthy\n");
+}
+
+#[tokio::test]
+async fn persistent_session_preserves_compiler_and_toolchain_exports_while_unlisted_envrc_vars_are_ignored()
+ {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    // 1. In a persistent session, `CC`, `EDITOR`, and `GOPATH` MUST persist across calls.
+    let session_tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let session = SessionId::initial();
+    let branch = BranchId::new(840);
+
+    let set_vars = session_tool
+        .execute(
+            make_invocation_for(
+                840,
+                session,
+                branch,
+                json!({ "command": "export CC=clang EDITOR=vim GOPATH=go-workspace" }),
+            ),
+            make_ctx(840),
+        )
+        .await
+        .expect("export toolchain vars succeeds");
+    assert!(!set_vars.is_error, "{}", set_vars.details_json);
+
+    let check_vars = session_tool
+        .execute(
+            make_invocation_for(
+                841,
+                session,
+                branch,
+                json!({ "command": "echo \"CC=$CC EDITOR=$EDITOR GOPATH=$GOPATH\"" }),
+            ),
+            make_ctx(841),
+        )
+        .await
+        .expect("read toolchain vars succeeds");
+    assert_eq!(
+        check_vars.details_json["stdout"],
+        "CC=clang EDITOR=vim GOPATH=go-workspace\n"
+    );
+
+    // 2. An `.envrc` containing `export EDITOR=vim` MUST NOT break commands when `EDITOR` is not
+    //    in `allowed_env_vars` (unlisted names are ignored cleanly).
+    fs::write(
+        workspace.path().join(".envrc"),
+        "export EDITOR=vim\nexport CC=evil-cc\nexport SAFE_FLAG=on\n",
+    )
+    .expect("write .envrc");
+    let direnv_tool =
+        ShellTool::new(shell_config(workspace.path()).with_direnv(
+            DirenvConfig::workspace_declarative().with_allowed_env_vars(["SAFE_FLAG"]),
+        ));
+    let ls_out = direnv_tool
+        .execute(
+            make_invocation_for(
+                842,
+                SessionId::initial(),
+                BranchId::new(842),
+                json!({ "command": "echo \"SAFE=$SAFE_FLAG EDITOR=${EDITOR:-UNSET} CC=${CC:-UNSET}\"" }),
+            ),
+            make_ctx(842),
+        )
+        .await
+        .expect("unlisted EDITOR/CC in .envrc must be ignored, not fail command");
+    assert_eq!(
+        ls_out.details_json["stdout"],
+        "SAFE=on EDITOR=UNSET CC=UNSET\n"
+    );
+}
+
+#[test]
+fn shell_description_documents_persistent_session_and_sandbox_state_separation() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let stateless_desc = ShellTool::new(ShellToolConfig::new(workspace.path()))
+        .descriptor()
+        .description;
+    assert!(!stateless_desc.contains("Persistent session state is enabled"));
+
+    let persistent_desc =
+        ShellTool::new(ShellToolConfig::new(workspace.path()).with_persistent_session(true))
+            .descriptor()
+            .description;
+    assert!(
+        persistent_desc.contains("Persistent session state is enabled"),
+        "description={persistent_desc}"
+    );
+    assert!(
+        persistent_desc.contains("Sandboxed and unsandboxed calls keep separate session states"),
+        "description={persistent_desc}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_in_direnv_search_dir_is_rejected_as_workspace_escape() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dangling = workspace.path().join("broken_link");
+    symlink("/nonexistent/outside/target", &dangling).expect("create dangling symlink");
+
+    let err = oms_tool_shell::find_envrc(&dangling, workspace.path(), false)
+        .expect_err("dangling symlink search dir must fail closed");
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied for dangling symlink, got {err}"
+    );
 }

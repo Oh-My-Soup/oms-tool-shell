@@ -22,16 +22,17 @@ use std::{
 
 use oms_confinement::{CaptureEnd, StdioConfig, capture_output, spawn_clean_env};
 use oms_contracts::ContentDigest;
-use oms_platform_fs_safe::{
-    ConfinedRoot, FsSafeError, WorkspaceBoundary, WorkspacePathError, slash_text,
-};
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError, WorkspaceBoundary, slash_text};
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    env_guard::{is_code_loading_env_var, is_sandbox_protected_env_var},
+    env_guard::{
+        is_code_loading_env_var, is_envrc_restricted_env_var, is_sandbox_protected_env_var,
+    },
     is_safe_posix_ident,
+    workspace_path::map_workspace_path_error,
 };
 
 /// Default timeout for `.envrc` preflight loading (30 seconds).
@@ -227,18 +228,12 @@ fn find_envrc_relative(
         })?
         .into_owned();
 
-    let start_contained = boundary.resolve(start_dir).map_err(|err| match err {
-        WorkspacePathError::OutsideRoot { .. }
-        | WorkspacePathError::SymlinkEscape { .. }
-        | WorkspacePathError::ParentTraversal
-        | WorkspacePathError::HomeDirectory => SdkError::CapabilityDenied(format!(
-            "direnv search directory `{}` escapes workspace root: {err}",
-            start_dir.display()
-        )),
-        other => SdkError::InvalidArgument(format!(
-            "invalid direnv search directory `{}`: {other}",
-            start_dir.display()
-        )),
+    let start_contained = boundary.resolve(start_dir).map_err(|err| {
+        map_workspace_path_error(
+            &err,
+            &format!("direnv search directory `{}`", start_dir.display()),
+            SdkError::InvalidArgument,
+        )
     })?;
 
     let names: &[&str] = if include_dotenv {
@@ -502,6 +497,7 @@ pub fn apply_direnv_preflight(
             is_safe_posix_ident(key)
                 && !is_sandbox_protected_env_var(key)
                 && !is_code_loading_env_var(key)
+                && !is_envrc_restricted_env_var(key)
         })
         .map(|(key, val)| (key.clone(), val.clone()))
         .collect();
@@ -696,10 +692,11 @@ impl DirenvPreflight {
                 parse_declarative_envrc(&text, envrc_path.clone())?
             };
 
-        // Fail-closed allowlist filter (`CS-34`): only load variable names explicitly listed in
-        // `DirenvConfig::allowed_env_vars`, and never allow sandbox-protected or code-loading
-        // variables even if listed.
-        filter_diff_by_allowlist(&mut diff, &self.config.allowed_env_vars);
+        // Fail-closed allowlist filter (`CS-34`): first drop names not explicitly listed in
+        // `DirenvConfig::allowed_env_vars`, then refuse any surviving restricted/code-loading
+        // variable so unlisted `.envrc` variables (e.g. `export EDITOR=vim`) are ignored cleanly
+        // rather than breaking every workspace command.
+        filter_and_validate_diff(&mut diff, &self.config.allowed_env_vars, &envrc_path)?;
 
         if !use_external_cli {
             let mut guard = lock_cache(&self.cache);
@@ -718,14 +715,25 @@ impl DirenvPreflight {
     }
 }
 
-fn filter_diff_by_allowlist(diff: &mut DirenvExportDiff, allowed_env_vars: &BTreeSet<String>) {
-    diff.set.retain(|key, _| {
-        allowed_env_vars.contains(key)
-            && !is_sandbox_protected_env_var(key)
-            && !is_code_loading_env_var(key)
-    });
+fn filter_and_validate_diff(
+    diff: &mut DirenvExportDiff,
+    allowed_env_vars: &BTreeSet<String>,
+    source_file: &Path,
+) -> Result<(), SdkError> {
+    diff.set.retain(|key, _| allowed_env_vars.contains(key));
+    if let Some(bad) = diff.set.keys().find(|key| {
+        is_sandbox_protected_env_var(key)
+            || is_code_loading_env_var(key)
+            || is_envrc_restricted_env_var(key)
+    }) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "refused loading restricted variable `{bad}` from `{}`",
+            source_file.display()
+        )));
+    }
     diff.unset
         .retain(|key| allowed_env_vars.contains(key) && !is_sandbox_protected_env_var(key));
+    Ok(())
 }
 
 fn lock_cache(

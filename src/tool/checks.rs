@@ -1,6 +1,9 @@
 //! Pre-spawn command analysis, authority checks, and policy guards for [`super::ShellTool`].
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use oms_contracts::{
     CapabilitySpec, ContractError, FsConstraints, HOST_FILESYSTEM_HANDLE, ResourceHandleId,
@@ -147,6 +150,7 @@ pub(super) const fn default_authority(config: &ShellToolConfig) -> CallAuthority
 pub(super) fn check_command(
     config: &ShellToolConfig,
     input: &ShellInput,
+    working_dir: Option<&Path>,
 ) -> Result<CheckedCommand, SdkError> {
     if input.command.trim().is_empty() {
         return Err(SdkError::InvalidArgument(
@@ -198,7 +202,9 @@ pub(super) fn check_command(
     }
 
     // 2. Configurable `GitGuardPolicy` guarding destructive git ops.
-    if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(&input.command) {
+    if let GitGuardDecision::Blocked(violation) =
+        config.git_guard.evaluate(&input.command, working_dir)
+    {
         return Err(SdkError::CapabilityDenied(format!(
             "git guard blocked command: {} ({})",
             violation.reason, violation.suggestion
@@ -317,7 +323,7 @@ pub(super) fn check_command(
                     )?;
                 }
                 if let GitGuardDecision::Blocked(violation) =
-                    config.git_guard.evaluate(&inline_expanded)
+                    config.git_guard.evaluate(&inline_expanded, working_dir)
                 {
                     return Err(SdkError::CapabilityDenied(format!(
                         "git guard blocked inline-alias-expanded command: {} ({})",
@@ -402,7 +408,9 @@ pub(super) fn check_command(
                     rewritten_decision,
                 )?;
             }
-            if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(&cmd) {
+            if let GitGuardDecision::Blocked(violation) =
+                config.git_guard.evaluate(&cmd, working_dir)
+            {
                 return Err(SdkError::CapabilityDenied(format!(
                     "git guard blocked rewritten command: {} ({})",
                     violation.reason, violation.suggestion
@@ -530,6 +538,7 @@ pub(super) fn check_session_replay(
     config: &ShellToolConfig,
     checked: &mut CheckedCommand,
     session: &ShellSessionState,
+    working_dir: Option<&Path>,
 ) -> Result<(), SdkError> {
     if session.aliases().is_empty() && session.functions().is_empty() {
         return Ok(());
@@ -625,7 +634,9 @@ pub(super) fn check_session_replay(
         }
         merge_shell_analysis(&mut checked.analysis, &snippet_analysis, None);
 
-        if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(snippet) {
+        if let GitGuardDecision::Blocked(violation) =
+            config.git_guard.evaluate(snippet, working_dir)
+        {
             return Err(SdkError::CapabilityDenied(format!(
                 "git guard blocked persisted session replay: {} ({})",
                 violation.reason, violation.suggestion

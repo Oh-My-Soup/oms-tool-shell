@@ -5,9 +5,9 @@
 //!   `WAIT_TOP_MIN_MS = 4m` up to `WAIT_TOP_MAX_MS = 30m`, staying `WAIT_CACHE_MARGIN_MS = 60s`
 //!   inside the active prompt cache TTL; clamped below 60 seconds via [`WaitToolConfig::for_rpc`]
 //!   when hosted over stdio RPC).
-//! - Tracks per-`(SessionId, BranchId)` monotonic controller event cursors so `wait` without
-//!   `job_ids` blocks for newly settled/ready jobs instead of spinning on already-reported ones,
-//!   and reports each completed result once.
+//! - Tracks per-job reported state inside [`ShellJobController`] so `wait` without `job_ids`
+//!   blocks for newly settled/ready jobs instead of spinning on already-reported ones, and
+//!   waiting on one explicit `job_id` never hides an earlier-finished sibling job.
 //! - Supports `action: "cancel"` to stop background jobs/services and `action: "read_output"` to
 //!   read bounded pages from a job's captured `stdout`, `stderr`, or `combined` stream.
 
@@ -28,7 +28,7 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
 use self::output::{WaitOutputSummary, build_wait_output};
-use crate::jobs::{ServiceReadinessStatus, ShellJobController, ShellJobSnapshot};
+use crate::jobs::{ServiceReadinessStatus, ShellJobController, ShellJobSnapshot, WaitJobState};
 
 /// Canonical tool identifier advertised by [`WaitTool`].
 pub const WAIT_TOOL_ID: &str = "wait";
@@ -61,7 +61,7 @@ const DEFAULT_READ_OUTPUT_LINES: usize = 200;
 /// Hard cap on lines returned by a single `action: "read_output"` call (`CS-37`).
 const MAX_READ_OUTPUT_LINES: usize = 1_000;
 
-/// Maximum per-session idle streaks and event cursors tracked in memory (`CS-37`).
+/// Maximum per-session idle streaks tracked in memory (`CS-37`).
 const MAX_TRACKED_SESSIONS: usize = 128;
 
 /// Wait timeout policy mode for [`WaitTool`].
@@ -231,7 +231,6 @@ pub struct WaitTool {
     jobs: Arc<ShellJobController>,
     config: WaitToolConfig,
     streaks: Arc<Mutex<BTreeMap<SessionId, IdleStreak>>>,
-    event_cursors: Arc<Mutex<BTreeMap<(SessionId, BranchId), u64>>>,
 }
 
 impl WaitTool {
@@ -246,7 +245,6 @@ impl WaitTool {
             jobs,
             config,
             streaks: Arc::new(Mutex::new(BTreeMap::new())),
-            event_cursors: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -258,30 +256,6 @@ impl WaitTool {
     /// Borrow this tool's configuration.
     pub fn config(&self) -> &WaitToolConfig {
         &self.config
-    }
-
-    fn last_reported_seq(&self, session_id: SessionId, branch_id: BranchId) -> u64 {
-        lock_cursors(&self.event_cursors)
-            .get(&(session_id, branch_id))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn advance_reported_seq(&self, session_id: SessionId, branch_id: BranchId, max_seq: u64) {
-        if max_seq == 0 {
-            return;
-        }
-        let mut guard = lock_cursors(&self.event_cursors);
-        let key = (session_id, branch_id);
-        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_SESSIONS {
-            if let Some(oldest) = guard.keys().next().copied() {
-                guard.remove(&oldest);
-            }
-        }
-        let entry = guard.entry(key).or_insert(0);
-        if max_seq > *entry {
-            *entry = max_seq;
-        }
     }
 
     fn compute_window(
@@ -362,14 +336,9 @@ impl WaitTool {
         session_id: SessionId,
         branch_id: BranchId,
         job_ids: &[String],
-    ) -> Vec<ShellJobSnapshot> {
-        if job_ids.is_empty() {
-            return self.jobs.list_jobs_for(session_id, branch_id);
-        }
-        job_ids
-            .iter()
-            .filter_map(|id| self.jobs.get_job_for(session_id, branch_id, id))
-            .collect()
+    ) -> Vec<WaitJobState> {
+        self.jobs
+            .collect_jobs_for_wait(session_id, branch_id, job_ids)
     }
 
     fn execute_cancel(
@@ -533,26 +502,21 @@ fn satisfies_target(snap: &ShellJobSnapshot, target: WaitTarget) -> bool {
     }
 }
 
-/// Whether `snap` counts as a match for this `wait` call.
+/// Whether `state` counts as a match for this `wait` call.
 ///
-/// When `explicit_ids` is `false` (watching all session/branch jobs), only jobs whose
-/// `last_event_seq > cursor` count as newly matched so already-reported finished jobs and already-
-/// ready services do not cause `wait` to spin immediately.
-fn matches_wait(
-    snap: &ShellJobSnapshot,
-    target: WaitTarget,
-    explicit_ids: bool,
-    cursor: u64,
-) -> bool {
-    if !satisfies_target(snap, target) {
+/// When `explicit_ids` is `false` (watching all session/branch jobs), only jobs with an
+/// unreported event count as newly matched so already-reported finished jobs and already-ready
+/// services do not cause `wait` to spin immediately.
+fn matches_wait(state: &WaitJobState, target: WaitTarget, explicit_ids: bool) -> bool {
+    if !satisfies_target(&state.snapshot, target) {
         return false;
     }
-    explicit_ids || snap.last_event_seq > cursor
+    explicit_ids || state.unreported
 }
 
-/// Whether `snap` is still waiting to reach `target`.
-fn is_pending_for_target(snap: &ShellJobSnapshot, target: WaitTarget) -> bool {
-    !satisfies_target(snap, target)
+/// Whether `state` is still waiting to reach `target`.
+fn is_pending_for_target(state: &WaitJobState, target: WaitTarget) -> bool {
+    !satisfies_target(&state.snapshot, target)
 }
 
 #[async_trait]
@@ -672,7 +636,6 @@ impl Tool for WaitTool {
             }
         }
 
-        let cursor = self.last_reported_seq(invocation.session_id, invocation.branch_id);
         let (window, top_window, _prior_streak) = self.compute_window(
             invocation.session_id,
             input.timeout_ms,
@@ -690,46 +653,45 @@ impl Tool for WaitTool {
             self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
         if initial_watched.is_empty() {
             self.clear_idle_streak(invocation.session_id);
-            return Ok(build_wait_output(
+            let (output, _) = build_wait_output(
                 &[],
                 WaitOutputSummary {
                     target: input.wait_for,
                     explicit_ids,
-                    cursor,
                     elapsed: started.elapsed(),
                     window,
                     top_window,
                     timed_out: false,
                     idle_streak: 0,
                 },
-            ));
+            );
+            return Ok(output);
         }
 
         let has_active_pending = initial_watched
             .iter()
-            .any(|snap| is_pending_for_target(snap, input.wait_for));
+            .any(|state| is_pending_for_target(state, input.wait_for));
         let already_matched = initial_watched
             .iter()
-            .any(|snap| matches_wait(snap, input.wait_for, explicit_ids, cursor));
+            .any(|state| matches_wait(state, input.wait_for, explicit_ids));
 
         if already_matched || !has_active_pending {
             self.clear_idle_streak(invocation.session_id);
-            let max_seq =
-                max_reported_event_seq(&initial_watched, input.wait_for, explicit_ids, cursor);
-            self.advance_reported_seq(invocation.session_id, invocation.branch_id, max_seq);
-            return Ok(build_wait_output(
+            let (output, reported) = build_wait_output(
                 &initial_watched,
                 WaitOutputSummary {
                     target: input.wait_for,
                     explicit_ids,
-                    cursor,
                     elapsed: started.elapsed(),
                     window,
                     top_window,
                     timed_out: false,
                     idle_streak: 0,
                 },
-            ));
+            );
+            self.jobs
+                .mark_jobs_reported(invocation.session_id, invocation.branch_id, &reported);
+            return Ok(output);
         }
 
         let mut timed_out = false;
@@ -740,10 +702,10 @@ impl Tool for WaitTool {
                 self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
             let any_matched = watched
                 .iter()
-                .any(|snap| matches_wait(snap, input.wait_for, explicit_ids, cursor));
+                .any(|state| matches_wait(state, input.wait_for, explicit_ids));
             let any_still_pending = watched
                 .iter()
-                .any(|snap| is_pending_for_target(snap, input.wait_for));
+                .any(|state| is_pending_for_target(state, input.wait_for));
 
             if any_matched && !any_still_pending {
                 break;
@@ -774,7 +736,10 @@ impl Tool for WaitTool {
                     }
                 }
                 _ = progress_ticker.tick() => {
-                    let active = watched.iter().filter(|snap| snap.status.is_active()).count();
+                    let active = watched
+                        .iter()
+                        .filter(|state| state.snapshot.status.is_active())
+                        .count();
                     ctx.progress
                         .emit(
                             format!(
@@ -791,8 +756,6 @@ impl Tool for WaitTool {
 
         let final_watched =
             self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
-        let max_seq = max_reported_event_seq(&final_watched, input.wait_for, explicit_ids, cursor);
-        self.advance_reported_seq(invocation.session_id, invocation.branch_id, max_seq);
 
         let idle_streak = if timed_out {
             self.record_idle_timeout(invocation.session_id)
@@ -801,45 +764,27 @@ impl Tool for WaitTool {
             0
         };
 
-        Ok(build_wait_output(
+        let (output, reported) = build_wait_output(
             &final_watched,
             WaitOutputSummary {
                 target: input.wait_for,
                 explicit_ids,
-                cursor,
                 elapsed: started.elapsed(),
                 window,
                 top_window,
                 timed_out,
                 idle_streak,
             },
-        ))
+        );
+        self.jobs
+            .mark_jobs_reported(invocation.session_id, invocation.branch_id, &reported);
+        Ok(output)
     }
-}
-
-fn max_reported_event_seq(
-    watched: &[ShellJobSnapshot],
-    target: WaitTarget,
-    explicit_ids: bool,
-    cursor: u64,
-) -> u64 {
-    watched
-        .iter()
-        .filter(|snap| matches_wait(snap, target, explicit_ids, cursor))
-        .map(|snap| snap.last_event_seq)
-        .max()
-        .unwrap_or(0)
 }
 
 fn lock_streaks(
     mutex: &Mutex<BTreeMap<SessionId, IdleStreak>>,
 ) -> MutexGuard<'_, BTreeMap<SessionId, IdleStreak>> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn lock_cursors(
-    mutex: &Mutex<BTreeMap<(SessionId, BranchId), u64>>,
-) -> MutexGuard<'_, BTreeMap<(SessionId, BranchId), u64>> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

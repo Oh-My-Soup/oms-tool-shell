@@ -1,6 +1,7 @@
 //! Async process stream readers, draining helpers, and background/service event loops.
 
 use std::{
+    process::ExitStatus,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -13,7 +14,7 @@ use tokio::{
 };
 
 use super::{
-    JobKey, JobStatus, ManagedProcess, ShellJobController, lock_str,
+    JobKey, JobStatus, ManagedProcess, ShellJobController, StreamingProcessOutcome, lock_str,
     probes::{
         DEFAULT_READINESS_POLL_MS, RegexLineMatcher, ServiceReadinessSpec, ServiceReadinessStatus,
         probe_tcp_once,
@@ -22,8 +23,58 @@ use super::{
 use crate::{
     output_sink::{OutputSink, OutputSinkConfig},
     pipe_streams::PipeStreams,
-    session::SessionStateCapture,
+    session::{CapturedSessionState, SessionStateCapture},
 };
+
+pub(super) enum LoopStop {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+    PromoteToBackground,
+}
+
+pub(super) fn service_artifact_id(instance_id: u64, name: &str) -> String {
+    let prefix = format!("svc-{instance_id}-");
+    let max_name = 64usize.saturating_sub(prefix.len());
+    let truncated = name.get(..name.len().min(max_name)).unwrap_or("");
+    let cleaned = truncated.trim_end_matches('.');
+    if cleaned.is_empty() {
+        format!("svc-{instance_id}")
+    } else {
+        format!("{prefix}{cleaned}")
+    }
+}
+
+pub(super) fn finish_foreground(
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    output_incomplete: bool,
+    handles: &StreamHandles,
+    buffers: StreamBuffers,
+    captured_state: Option<CapturedSessionState>,
+) -> StreamingProcessOutcome {
+    handles.streams.close_all();
+    let streams_snapshot = handles.streams.snapshot();
+    let summary = buffers.combined.finish();
+    let artifact = summary.to_tool_artifact();
+    let stdout = buffers.stdout.finish().output;
+    let stderr = buffers.stderr.finish().output;
+    StreamingProcessOutcome {
+        exit_code,
+        timed_out,
+        cancelled,
+        stdout,
+        stderr,
+        stdout_bytes: buffers.stdout_bytes,
+        stderr_bytes: buffers.stderr_bytes,
+        output_incomplete,
+        summary,
+        artifact,
+        streams_snapshot,
+        captured_state,
+    }
+}
 
 /// Maximum bytes read per single stdout/stderr chunk in streaming capture.
 const STREAM_READ_CHUNK_BYTES: usize = 8 * 1024;

@@ -1,48 +1,57 @@
 //! Shared shell simple-command walker used across all policy guards (`patterns`, `git_guard`,
-//! `interceptor`, and `session_guard`) so grouping keywords, launchers, and nested wrappers are
-//! traversed consistently in one place (`CS-85`).
+//! `interceptor`, and `session_guard`) so grouping keywords, launchers, parameter defaults,
+//! shell-fed here-documents/here-strings, and nested wrappers are traversed consistently in one
+//! place (`CS-85`).
 
 use std::ops::ControlFlow;
 
 use super::{
     git_command,
     host_system::HostSystem,
-    inline_code::{ShellCodeArg, find_shell_c_payload, short_flag_cluster},
+    inline_code::{
+        ShellCodeArg, find_shell_c_payload, find_su_command_payload, has_shell_stdin_flag,
+        short_flag_cluster,
+    },
     launcher::{
-        begins_with_named_group, env_split_string, is_grouping_or_shell_prefix_keyword,
-        is_posix_shell, skip_launcher_prefix, split_assignment,
+        begins_with_named_group, env_split_string, find_interpreter,
+        is_grouping_or_shell_prefix_keyword, is_posix_shell, reads_program_from_stdin,
+        skip_launcher_prefix, split_assignment,
     },
     risk::AnalysisAccumulator,
-    structure_scan::{PayloadSource, scan_shell_structure},
-    tokenizer::{ParenOperator, ShellToken, tokenize_stage},
+    structure_scan::{PayloadSource, PipelineStage, scan_shell_structure},
+    tokenizer::{
+        ParameterSplitMode, ParenOperator, ShellToken, TokenizedStage,
+        expand_unquoted_parameter_defaults, tokenize_stage,
+    },
 };
+
+/// Maximum launcher unwrapping steps permitted in a single simple command (`CS-37`).
+const MAX_LAUNCHER_STEPS: usize = 16;
+
+/// Whether [`walk_simple_commands`] inspects every pipeline stage or skips stages consuming piped stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StageFilter {
+    All,
+    NonPipedOnly,
+}
 
 /// Options controlling how [`walk_simple_commands`] traverses pipelines, launchers, and wrappers.
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "walker options toggle independent traversal axes for the four policy guards"
-)]
 pub(super) struct WalkOptions {
     /// Fail-closed nesting limit: visiting a command at `depth >= max_depth` stops and marks
     /// [`WalkOutcome::depth_exceeded`].
     pub(super) max_depth: usize,
-    /// When `true`, skip pipeline stages that consume piped stdin (`stage_idx > 0 && part_idx == 0`).
-    pub(super) non_piped_only: bool,
-    /// When `true`, recursively walk `<<<` here-string payloads.
-    pub(super) include_here_strings: bool,
-    /// When `true`, recursively walk `sh -c`, `eval`, `env -S`, `find -exec`, `su -c`, `script -c`,
-    /// `flock -c`, `ssh`/`watch`/`parallel`, `trap`, and `git` embedded commands/aliases.
+    /// Which pipeline stages to visit (`All` or `NonPipedOnly`).
+    pub(super) stage_filter: StageFilter,
+    /// When `true`, recursively walk `sh -c`, `eval`, `env -S`, `find -exec`, `su`/`runuser`,
+    /// `script -c`, `flock -c`, `ssh`/`watch`/`parallel`, `trap`, `git` embedded commands/aliases,
+    /// and here-documents/here-strings whose reading command is a shell.
     pub(super) descend_wrappers: bool,
     /// When `true`, recursively walk `alias name=body` right-hand sides.
     pub(super) descend_alias_bodies: bool,
     /// When `true`, unwrap all launcher prefixes (`env`, `timeout`, `sudo`, `command`, `time`, ...).
     /// When `false`, only strip assignments, grouping keywords, and named groups.
     pub(super) unwrap_launchers: bool,
-    /// When `true`, recursively walk all `nested_payloads` regardless of `PayloadSource` (including
-    /// here-document input bodies). When `false`, only walk `PayloadSource::Commands` or payloads
-    /// from scans with `has_unclear_end`.
-    pub(super) include_input_payloads: bool,
 }
 
 /// Summary returned by [`walk_simple_commands`].
@@ -132,7 +141,8 @@ pub(super) fn is_command_builtin_query(args: &[String]) -> bool {
 /// Walk every simple command inside `command`, invoking `visit` in source order.
 ///
 /// Returning [`ControlFlow::Break`] stops traversal immediately. If recursion reaches
-/// `options.max_depth`, traversal stops and sets [`WalkOutcome::depth_exceeded`].
+/// `options.max_depth` or a single command chains more than `MAX_LAUNCHER_STEPS` launchers,
+/// traversal stops and sets [`WalkOutcome::depth_exceeded`].
 pub(super) fn walk_simple_commands<F>(
     command: &str,
     options: WalkOptions,
@@ -163,6 +173,15 @@ struct SliceContext<'a> {
     depth: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct StageStdinRole {
+    /// Whether this stage starts a POSIX shell reading commands from standard input.
+    reads_shell_stdin: bool,
+    /// Whether this stage has only compound-closing tokens (e.g. `}`, `)`, `fi`, `done`, `esac`)
+    /// so redirections attached to it feed the enclosing compound command.
+    is_compound_closer: bool,
+}
+
 struct CommandWalker<'a, F> {
     options: WalkOptions,
     acc: &'a mut AnalysisAccumulator,
@@ -180,68 +199,155 @@ where
             return ControlFlow::Break(());
         }
         let scan = scan_shell_structure(command, self.acc);
-        for pipeline in &scan.pipelines {
+        let mut pipeline_roles: Vec<Vec<StageStdinRole>> = Vec::with_capacity(scan.pipelines.len());
+        let mut pending_here_strings: Vec<(usize, usize, String)> = Vec::new();
+
+        for (pipeline_idx, pipeline) in scan.pipelines.iter().enumerate() {
+            let mut roles = Vec::with_capacity(pipeline.len());
             for (stage_idx, stage) in pipeline.iter().enumerate() {
                 let trimmed = stage.text.trim();
                 if trimmed.is_empty() {
+                    roles.push(StageStdinRole::default());
                     continue;
                 }
                 let tokenized = tokenize_stage(stage);
-                let mut parts = tokenized
-                    .tokens
-                    .split(|token| token.paren == ParenOperator::Group && token.text == ")")
-                    .enumerate()
-                    .peekable();
-                while let Some((part_idx, part)) = parts.next() {
-                    if self.options.non_piped_only && stage_idx > 0 && part_idx == 0 {
-                        continue;
-                    }
-                    let has_closing_paren = parts.peek().is_some() || tokenized.ends_with_paren;
-                    self.walk_slice(
-                        part,
-                        SliceContext {
-                            stage_text: trimmed,
-                            stage_idx,
-                            part_idx,
-                            has_closing_paren,
-                            depth,
-                        },
-                    )?;
-                }
-                if !self.options.non_piped_only || stage_idx == 0 {
-                    let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
-                    while let Some(start) = starts.next() {
-                        let count = tokenized.tokens.len();
-                        let end = starts.peek().map_or(count, |next| count.min(*next));
-                        let slice = tokenized.tokens.get(start..end).unwrap_or_default();
-                        self.walk_slice(
-                            slice,
-                            SliceContext {
-                                stage_text: trimmed,
-                                stage_idx,
-                                part_idx: 1,
-                                has_closing_paren: false,
-                                depth,
-                            },
-                        )?;
-                    }
-                }
-                if self.options.include_here_strings {
+                let mut role = classify_stage_stdin(&tokenized, self.acc.system);
+                self.walk_tokenized_stage(trimmed, &tokenized, stage_idx, depth)?;
+                if self.options.descend_wrappers {
                     for input in &tokenized.here_strings {
                         if !input.text.trim().is_empty() {
-                            self.walk_command(&input.text, depth.saturating_add(1))?;
+                            pending_here_strings.push((
+                                pipeline_idx,
+                                stage_idx,
+                                input.text.clone(),
+                            ));
                         }
                     }
+                }
+
+                if stage.text.contains("${") {
+                    let mut seen_stages: Vec<PipelineStage> = Vec::new();
+                    for split_mode in [
+                        ParameterSplitMode::AllWords,
+                        ParameterSplitMode::UnsetVariables,
+                        ParameterSplitMode::EmptySetVariables,
+                        ParameterSplitMode::SetVariables,
+                    ] {
+                        let expanded =
+                            expand_unquoted_parameter_defaults(stage, split_mode, self.acc);
+                        if expanded.diagnostics.hit_depth_limit {
+                            self.outcome.depth_exceeded = true;
+                            return ControlFlow::Break(());
+                        }
+                        let Some(expanded_stage) = expanded.stage else {
+                            continue;
+                        };
+                        if expanded_stage == *stage || seen_stages.contains(&expanded_stage) {
+                            continue;
+                        }
+                        let expanded_trimmed = expanded_stage.text.trim();
+                        if !expanded_trimmed.is_empty() {
+                            let expanded_tokenized = tokenize_stage(&expanded_stage);
+                            let expanded_role =
+                                classify_stage_stdin(&expanded_tokenized, self.acc.system);
+                            role.reads_shell_stdin |= expanded_role.reads_shell_stdin;
+                            self.walk_tokenized_stage(
+                                expanded_trimmed,
+                                &expanded_tokenized,
+                                stage_idx,
+                                depth,
+                            )?;
+                            if self.options.descend_wrappers {
+                                for input in &expanded_tokenized.here_strings {
+                                    if !input.text.trim().is_empty() {
+                                        pending_here_strings.push((
+                                            pipeline_idx,
+                                            stage_idx,
+                                            input.text.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        seen_stages.push(expanded_stage);
+                    }
+                }
+                roles.push(role);
+            }
+            pipeline_roles.push(roles);
+        }
+
+        if self.options.descend_wrappers {
+            for (pipeline_idx, stage_idx, text) in pending_here_strings {
+                if scan.has_unclear_end
+                    || owner_feeds_shell_stdin(&pipeline_roles, Some((pipeline_idx, stage_idx)))
+                {
+                    self.walk_command(&text, depth.saturating_add(1))?;
                 }
             }
         }
 
         for payload in &scan.nested_payloads {
-            let should_descend = self.options.include_input_payloads
-                || payload.source == PayloadSource::Commands
-                || scan.has_unclear_end;
+            let should_descend = match payload.source {
+                PayloadSource::Commands => true,
+                PayloadSource::Input => {
+                    scan.has_unclear_end
+                        || (self.options.descend_wrappers
+                            && owner_feeds_shell_stdin(&pipeline_roles, payload.owner))
+                }
+            };
             if should_descend && !payload.text.trim().is_empty() {
                 self.walk_command(&payload.text, depth.saturating_add(1))?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn walk_tokenized_stage(
+        &mut self,
+        stage_text: &str,
+        tokenized: &TokenizedStage,
+        stage_idx: usize,
+        depth: usize,
+    ) -> ControlFlow<()> {
+        let mut parts = tokenized
+            .tokens
+            .split(|token| token.paren == ParenOperator::Group && token.text == ")")
+            .enumerate()
+            .peekable();
+        let non_piped_only = self.options.stage_filter == StageFilter::NonPipedOnly;
+        while let Some((part_idx, part)) = parts.next() {
+            if non_piped_only && stage_idx > 0 && part_idx == 0 {
+                continue;
+            }
+            let has_closing_paren = parts.peek().is_some() || tokenized.ends_with_paren;
+            self.walk_slice(
+                part,
+                SliceContext {
+                    stage_text,
+                    stage_idx,
+                    part_idx,
+                    has_closing_paren,
+                    depth,
+                },
+            )?;
+        }
+        if !non_piped_only || stage_idx == 0 {
+            let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
+            while let Some(start) = starts.next() {
+                let count = tokenized.tokens.len();
+                let end = starts.peek().map_or(count, |next| count.min(*next));
+                let slice = tokenized.tokens.get(start..end).unwrap_or_default();
+                self.walk_slice(
+                    slice,
+                    SliceContext {
+                        stage_text,
+                        stage_idx,
+                        part_idx: 1,
+                        has_closing_paren: false,
+                        depth,
+                    },
+                )?;
             }
         }
         ControlFlow::Continue(())
@@ -254,6 +360,7 @@ where
         let words: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
         let mut idx = 0usize;
         let mut yielded_any = false;
+        let mut launcher_steps = 0usize;
 
         loop {
             let next_idx = skip_non_launcher_prefixes(&words, idx);
@@ -323,6 +430,11 @@ where
                     }
                 }
                 if consumed_posix {
+                    launcher_steps = launcher_steps.saturating_add(1);
+                    if launcher_steps > MAX_LAUNCHER_STEPS {
+                        self.outcome.depth_exceeded = true;
+                        return ControlFlow::Break(());
+                    }
                     idx = time_idx;
                     continue;
                 }
@@ -348,6 +460,11 @@ where
                     }
                 }
                 if after_launcher > idx {
+                    launcher_steps = launcher_steps.saturating_add(1);
+                    if launcher_steps > MAX_LAUNCHER_STEPS {
+                        self.outcome.depth_exceeded = true;
+                        return ControlFlow::Break(());
+                    }
                     idx = after_launcher;
                     continue;
                 }
@@ -408,8 +525,7 @@ where
             return ControlFlow::Continue(());
         }
         if matches!(bin, "su" | "runuser") {
-            let mut iter = args.iter().skip_while(|arg| *arg != "-c");
-            if let Some(code) = iter.nth(1) {
+            if let Some(code) = find_su_command_payload(args) {
                 if !code.trim().is_empty() {
                     self.walk_command(code, next_depth)?;
                 }
@@ -496,4 +612,72 @@ where
         }
         ControlFlow::Continue(())
     }
+}
+
+fn classify_stage_stdin(tokenized: &TokenizedStage, system: HostSystem) -> StageStdinRole {
+    let is_compound_closer = tokenized.tokens.is_empty()
+        || tokenized
+            .tokens
+            .iter()
+            .all(|tok| matches!(tok.text.as_str(), "}" | ")" | "fi" | "done" | "esac"));
+    let reads_shell_stdin = tokenized
+        .tokens
+        .split(|tok| tok.paren == ParenOperator::Group && tok.text == ")")
+        .any(|part| slice_reads_shell_from_stdin(part, system));
+    StageStdinRole {
+        reads_shell_stdin,
+        is_compound_closer,
+    }
+}
+
+fn slice_reads_shell_from_stdin(tokens: &[ShellToken], system: HostSystem) -> bool {
+    find_interpreter(tokens, system).is_some_and(|(bin, args)| {
+        if matches!(bin.as_str(), "." | "source") {
+            return reads_program_from_stdin(&args);
+        }
+        if !is_posix_shell(&bin) {
+            return false;
+        }
+        if find_shell_c_payload(&args).is_some() {
+            return false;
+        }
+        reads_program_from_stdin(&args) || has_shell_stdin_flag(&args)
+    })
+}
+
+/// Whether a here-document or here-string attached to `owner` feeds stdin into a shell.
+fn owner_feeds_shell_stdin(
+    pipeline_roles: &[Vec<StageStdinRole>],
+    owner: Option<(usize, usize)>,
+) -> bool {
+    let Some((pipeline_idx, stage_idx)) = owner else {
+        return false;
+    };
+    let Some(pipeline) = pipeline_roles.get(pipeline_idx) else {
+        return false;
+    };
+    let Some(role) = pipeline.get(stage_idx) else {
+        return false;
+    };
+    if role.reads_shell_stdin {
+        return true;
+    }
+    // Downstream stage in the same pipeline reading piped output into a shell (e.g. `cat <<'EOF' | sh`).
+    if pipeline
+        .get(stage_idx.saturating_add(1)..)
+        .is_some_and(|tail| tail.iter().any(|stage| stage.reads_shell_stdin))
+    {
+        return true;
+    }
+    // Compound-closing redirection (e.g. `{ bash; } <<'EOF'` or `(sh) <<< '...'`): check whether
+    // an earlier stage inside the enclosing group reads commands from stdin.
+    if role.is_compound_closer {
+        return pipeline_roles.get(..=pipeline_idx).is_some_and(|prefix| {
+            prefix
+                .iter()
+                .flat_map(|stages| stages.iter())
+                .any(|stage| stage.reads_shell_stdin)
+        });
+    }
+    false
 }

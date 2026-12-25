@@ -1,6 +1,6 @@
 //! Configuration and structured input parsing for [`super::ShellTool`].
 
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use oms_confinement::{CHILD_LOCALE, default_search_path};
 use oms_platform_pty::PtySize;
@@ -99,8 +99,9 @@ pub struct ShellToolConfig {
     /// Optional session scratch directory where overflowing output spills to `local://<id>.log`
     /// when [`Self::output_redactor`] is also configured (`CS-55`).
     pub scratch_dir: Option<PathBuf>,
-    /// Secret redactor required before overflowing output is spilled to [`Self::scratch_dir`].
-    pub output_redactor: Option<OutputRedactor>,
+    /// Streaming secret redactor required before overflowing output is spilled to
+    /// [`Self::scratch_dir`].
+    pub output_redactor: Option<Arc<dyn OutputRedactor>>,
     /// Head retention bytes for [`crate::OutputSink`] middle-elision (`0` disables middle-elision).
     pub output_head_bytes: usize,
     /// Optional per-line column cap in UTF-8 bytes (`0` disables per-line capping).
@@ -309,9 +310,9 @@ impl ShellToolConfig {
         self
     }
 
-    /// Attach the secret redactor required before overflowing output is written to
+    /// Attach the streaming secret redactor required before overflowing output is written to
     /// [`Self::scratch_dir`] (`CS-55`).
-    pub fn with_output_redactor(mut self, redactor: OutputRedactor) -> Self {
+    pub fn with_output_redactor(mut self, redactor: Arc<dyn OutputRedactor>) -> Self {
         self.output_redactor = Some(redactor);
         self
     }
