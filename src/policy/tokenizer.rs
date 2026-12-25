@@ -10,7 +10,9 @@ pub(super) use self::{
         BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
         decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words_with_pids,
     },
-    parameter_split::{ParameterSplitMode, expand_unquoted_parameter_defaults},
+    parameter_split::{
+        ExpandedParameterStage, ParameterSplitMode, expand_unquoted_parameter_defaults,
+    },
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},

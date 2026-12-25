@@ -9,7 +9,7 @@ use self::{
     prefix::PrefixTracker,
     sanitize::{
         SanitizeOptions, SanitizeSink, SplitAction, classify_split_action, decoded_dollar_edges,
-        splice_expanded_word,
+        splice_expanded_word, starts_with_quoted_dollar,
     },
 };
 use super::{
@@ -71,416 +71,380 @@ pub(in crate::policy) fn expand_unquoted_parameter_defaults(
         };
     }
 
-    let chars: Vec<char> = stage.text.chars().collect();
-    let mut byte_offsets = Vec::with_capacity(chars.len().saturating_add(1));
-    let mut byte_pos = 0usize;
-    for &ch in &chars {
-        byte_offsets.push(byte_pos);
-        byte_pos = byte_pos.saturating_add(ch.len_utf8());
+    let mut byte_offsets = Vec::with_capacity(stage.text.len().saturating_add(1));
+    byte_offsets.extend(stage.text.char_indices().map(|(offset, _)| offset));
+    let expander = StageExpander {
+        stage,
+        mode,
+        chars: stage.text.chars().collect(),
+        byte_offsets,
+        hidden_idx: 0,
+        prefix: PrefixTracker::default(),
+        quote: None,
+        substitution_depth: 0,
+        after_param_dollar: false,
+        has_expanded: false,
+        out: String::with_capacity(stage.text.len()),
+        preserved_hidden: Vec::new(),
+        diagnostics: DecodeDiagnostics::default(),
+        has_unknown_parameter: false,
+        acc,
+    };
+    expander.expand()
+}
+
+/// How many characters the redirection operator at the start of `rest` has.
+fn redirect_length(rest: &[char]) -> usize {
+    match rest {
+        ['&', '>', '>', ..] | ['<', '<', '<' | '-', ..] => 3,
+        ['&', '>', ..] | ['<', '<' | '&' | '>', ..] | ['>', '>' | '|' | '&', ..] => 2,
+        _ => 1,
     }
-    byte_offsets.push(byte_pos);
+}
 
-    let mut out = String::with_capacity(stage.text.len());
-    let mut preserved_hidden: Vec<HiddenParameter> = Vec::new();
-    let mut diagnostics = DecodeDiagnostics::default();
-    let mut has_unknown_parameter = false;
-    let mut prefix = PrefixTracker::default();
-    let mut hidden_idx = 0usize;
-    let mut quote = None;
-    let mut substitution_depth = 0usize;
-    let mut after_param_dollar = false;
-    let mut expanded_any = false;
-    let mut idx = 0usize;
+/// State of one [`expand_unquoted_parameter_defaults`] pass. The steps return the next character
+/// index, or `None` when the analysis budget is exhausted.
+struct StageExpander<'a> {
+    stage: &'a PipelineStage,
+    mode: ParameterSplitMode,
+    chars: Vec<char>,
+    /// Byte offset in the text of the stage of each of the `chars`.
+    byte_offsets: Vec<usize>,
+    /// Index of the next collapsed parameter of the stage.
+    hidden_idx: usize,
+    prefix: PrefixTracker,
+    quote: Option<Quote>,
+    substitution_depth: usize,
+    /// Whether the last output is a `$` from a parameter expansion.
+    after_param_dollar: bool,
+    has_expanded: bool,
+    out: String,
+    preserved_hidden: Vec<HiddenParameter>,
+    diagnostics: DecodeDiagnostics,
+    has_unknown_parameter: bool,
+    acc: &'a mut AnalysisAccumulator,
+}
 
-    while let Some(&ch) = chars.get(idx) {
-        if !acc.charge(1) {
-            break;
+impl<'a> StageExpander<'a> {
+    fn expand(mut self) -> ExpandedParameterStage {
+        let mut idx = 0usize;
+        while let Some(&ch) = self.chars.get(idx) {
+            if !self.acc.charge(1) {
+                break;
+            }
+            self.skip_hidden_before(self.byte_offset(idx));
+
+            let next_idx = match self.quote {
+                Some(Quote::Single) => Some(self.step_single_quoted(idx, ch)),
+                Some(Quote::Double) => Some(self.step_double_quoted(idx, ch)),
+                None => self.step_unquoted(idx, ch),
+            };
+            let Some(next_idx) = next_idx else {
+                break;
+            };
+            idx = next_idx;
         }
-        let cur_byte = byte_offsets.get(idx).copied().unwrap_or(byte_pos);
-        while stage
+
+        ExpandedParameterStage {
+            stage: self.has_expanded.then_some(PipelineStage {
+                text: self.out,
+                hidden_parameters: self.preserved_hidden,
+            }),
+            diagnostics: self.diagnostics,
+            has_unknown_parameter: self.has_unknown_parameter,
+        }
+    }
+
+    fn byte_offset(&self, idx: usize) -> usize {
+        self.byte_offsets
+            .get(idx)
+            .copied()
+            .unwrap_or(self.stage.text.len())
+    }
+
+    fn skip_hidden_before(&mut self, byte_pos: usize) {
+        while self
+            .stage
             .hidden_parameters
-            .get(hidden_idx)
-            .is_some_and(|hidden| hidden.offset < cur_byte)
+            .get(self.hidden_idx)
+            .is_some_and(|hidden| hidden.offset < byte_pos)
         {
-            hidden_idx = hidden_idx.saturating_add(1);
-        }
-        let next = chars.get(idx.saturating_add(1)).copied();
-
-        match quote {
-            Some(Quote::Single) => {
-                out.push(ch);
-                if ch == '\'' {
-                    quote = None;
-                }
-                idx = idx.saturating_add(1);
-            }
-            Some(Quote::Double) => {
-                if chars.get(idx..idx.saturating_add(3)) == Some(&['$', '{', '}']) {
-                    if let Some(entry) = stage
-                        .hidden_parameters
-                        .get(hidden_idx)
-                        .filter(|entry| entry.offset == cur_byte)
-                    {
-                        preserved_hidden.push(HiddenParameter {
-                            offset: out.len(),
-                            raw: entry.raw.clone(),
-                        });
-                        hidden_idx = hidden_idx.saturating_add(1);
-                        out.push_str("${}");
-                        idx = idx.saturating_add(3);
-                        continue;
-                    }
-                }
-                match (ch, next) {
-                    ('\\', Some(escaped)) => {
-                        out.push(ch);
-                        out.push(escaped);
-                        idx = idx.saturating_add(2);
-                    }
-                    ('"', _) => {
-                        out.push(ch);
-                        quote = None;
-                        idx = idx.saturating_add(1);
-                    }
-                    _ => {
-                        out.push(ch);
-                        idx = idx.saturating_add(1);
-                    }
-                }
-            }
-            None => match (ch, next) {
-                ('\\', Some(escaped)) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    if after_param_dollar && escaped == '$' {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    out.push(ch);
-                    out.push(escaped);
-                    idx = idx.saturating_add(2);
-                }
-                ('\'', Some('\'')) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    out.push_str("''");
-                    idx = idx.saturating_add(2);
-                }
-                ('\'', _) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    if after_param_dollar && next == Some('$') {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    quote = Some(Quote::Single);
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                ('"', Some('"')) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    out.push_str("\"\"");
-                    idx = idx.saturating_add(2);
-                }
-                ('"', _) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    let starts_dollar = next == Some('$')
-                        || (next == Some('\\') && chars.get(idx.saturating_add(2)) == Some(&'$'));
-                    if after_param_dollar && starts_dollar {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    quote = Some(Quote::Double);
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                ('$', Some('$')) => {
-                    prefix.begin_word(cur_byte);
-                    if after_param_dollar {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    out.push_str("$$");
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('\'')) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    let after = chars.get(idx.saturating_add(2)..).unwrap_or_default();
-                    let (_, consumed) = split_ansi_quote(after);
-                    if !acc.charge(consumed) {
-                        break;
-                    }
-                    let end_idx = idx.saturating_add(2).saturating_add(consumed);
-                    let end_byte = byte_offsets.get(end_idx).copied().unwrap_or(byte_pos);
-                    let ansi_raw = stage.text.get(cur_byte..end_byte).unwrap_or_default();
-                    if after_param_dollar && decoded_dollar_edges(ansi_raw, acc).0 {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    out.push_str(ansi_raw);
-                    idx = end_idx;
-                }
-                ('$', Some('"')) => {
-                    prefix.note_quote_or_escape(cur_byte);
-                    let after_open = chars.get(idx.saturating_add(2)).copied();
-                    if after_open == Some('"') {
-                        out.push_str("$\"\"");
-                        idx = idx.saturating_add(3);
-                        continue;
-                    }
-                    let starts_dollar = after_open == Some('$')
-                        || (after_open == Some('\\')
-                            && chars.get(idx.saturating_add(3)) == Some(&'$'));
-                    if after_param_dollar && starts_dollar {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    quote = Some(Quote::Double);
-                    out.push_str("$\"");
-                    idx = idx.saturating_add(2);
-                }
-                ('$', Some('{')) => {
-                    prefix.begin_word(cur_byte);
-                    let is_collapsed =
-                        chars.get(idx..idx.saturating_add(3)) == Some(&['$', '{', '}']);
-                    let hidden = is_collapsed
-                        .then(|| {
-                            stage
-                                .hidden_parameters
-                                .get(hidden_idx)
-                                .filter(|entry| entry.offset == cur_byte)
-                        })
-                        .flatten();
-                    if let Some(entry) = hidden {
-                        hidden_idx = hidden_idx.saturating_add(1);
-                        let inner = entry
-                            .raw
-                            .strip_prefix("${")
-                            .and_then(|rest| rest.strip_suffix('}'))
-                            .unwrap_or(&entry.raw);
-                        if prefix.in_bare_assignment() {
-                            if after_param_dollar {
-                                out.push_str("\\ ");
-                                after_param_dollar = false;
-                            }
-                            preserved_hidden.push(HiddenParameter {
-                                offset: out.len(),
-                                raw: entry.raw.clone(),
-                            });
-                            out.push_str("${}");
-                        } else {
-                            match classify_split_action(
-                                inner,
-                                mode,
-                                &mut has_unknown_parameter,
-                                acc,
-                            ) {
-                                SplitAction::Expand(word) => {
-                                    expanded_any = true;
-                                    let mut sink = SanitizeSink {
-                                        out: &mut out,
-                                        hidden: &mut preserved_hidden,
-                                        diagnostics: &mut diagnostics,
-                                        has_unknown_parameter: &mut has_unknown_parameter,
-                                        acc,
-                                    };
-                                    splice_expanded_word(
-                                        word,
-                                        SanitizeOptions {
-                                            escape_blanks: prefix.in_redirect_target(),
-                                            mode,
-                                            depth: 0,
-                                        },
-                                        &mut after_param_dollar,
-                                        &mut sink,
-                                    );
-                                }
-                                SplitAction::Elide => {
-                                    expanded_any |= mode != ParameterSplitMode::SetVariables;
-                                }
-                                SplitAction::Placeholder => {
-                                    after_param_dollar = false;
-                                    out.push('0');
-                                }
-                                SplitAction::Keep => {
-                                    if after_param_dollar {
-                                        out.push_str("\\ ");
-                                        after_param_dollar = false;
-                                    }
-                                    preserved_hidden.push(HiddenParameter {
-                                        offset: out.len(),
-                                        raw: entry.raw.clone(),
-                                    });
-                                    out.push_str("${}");
-                                }
-                            }
-                        }
-                        idx = idx.saturating_add(3);
-                        continue;
-                    }
-                    match find_matching_brace(&chars, idx.saturating_add(2), acc) {
-                        BraceMatch::LimitReached => break,
-                        BraceMatch::Found(close) => {
-                            let inner_start = byte_offsets
-                                .get(idx.saturating_add(2))
-                                .copied()
-                                .unwrap_or(byte_pos);
-                            let inner_end = byte_offsets.get(close).copied().unwrap_or(byte_pos);
-                            let inner = stage.text.get(inner_start..inner_end).unwrap_or_default();
-                            if !prefix.in_bare_assignment() {
-                                match classify_split_action(
-                                    inner,
-                                    mode,
-                                    &mut has_unknown_parameter,
-                                    acc,
-                                ) {
-                                    SplitAction::Expand(word) => {
-                                        expanded_any = true;
-                                        let mut sink = SanitizeSink {
-                                            out: &mut out,
-                                            hidden: &mut preserved_hidden,
-                                            diagnostics: &mut diagnostics,
-                                            has_unknown_parameter: &mut has_unknown_parameter,
-                                            acc,
-                                        };
-                                        splice_expanded_word(
-                                            word,
-                                            SanitizeOptions {
-                                                escape_blanks: prefix.in_redirect_target(),
-                                                mode,
-                                                depth: 0,
-                                            },
-                                            &mut after_param_dollar,
-                                            &mut sink,
-                                        );
-                                        idx = close.saturating_add(1);
-                                        continue;
-                                    }
-                                    SplitAction::Elide => {
-                                        expanded_any |= mode != ParameterSplitMode::SetVariables;
-                                        idx = close.saturating_add(1);
-                                        continue;
-                                    }
-                                    SplitAction::Placeholder => {
-                                        after_param_dollar = false;
-                                        out.push('0');
-                                        idx = close.saturating_add(1);
-                                        continue;
-                                    }
-                                    SplitAction::Keep => {}
-                                }
-                            }
-                            if after_param_dollar {
-                                out.push_str("\\ ");
-                                after_param_dollar = false;
-                            }
-                            let end_byte = byte_offsets
-                                .get(close.saturating_add(1))
-                                .copied()
-                                .unwrap_or(byte_pos);
-                            if let Some(raw_param) = stage.text.get(cur_byte..end_byte) {
-                                out.push_str(raw_param);
-                            }
-                            idx = close.saturating_add(1);
-                        }
-                        BraceMatch::Unclosed => {
-                            if after_param_dollar {
-                                out.push_str("\\ ");
-                                after_param_dollar = false;
-                            }
-                            out.push(ch);
-                            idx = idx.saturating_add(1);
-                        }
-                    }
-                }
-                (' ' | '\t' | '\n', _) => {
-                    after_param_dollar = false;
-                    prefix.finish_word(&stage.text, cur_byte);
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                ('$' | '<' | '>', Some('(')) => {
-                    if ch == '$' && after_param_dollar {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    prefix.begin_word(cur_byte);
-                    substitution_depth = substitution_depth.saturating_add(1);
-                    out.push(ch);
-                    out.push('(');
-                    idx = idx.saturating_add(2);
-                }
-                ('(', _) => {
-                    after_param_dollar = false;
-                    if substitution_depth > 0 {
-                        substitution_depth = substitution_depth.saturating_add(1);
-                    } else {
-                        prefix.finish_word(&stage.text, cur_byte);
-                        prefix.reset();
-                    }
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                (')', _) => {
-                    after_param_dollar = false;
-                    if substitution_depth > 0 {
-                        substitution_depth = substitution_depth.saturating_sub(1);
-                    } else {
-                        prefix.finish_word(&stage.text, cur_byte);
-                        prefix.reset();
-                    }
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                ('&', Some('>')) => {
-                    after_param_dollar = false;
-                    prefix.note_redirect(&stage.text, cur_byte);
-                    let len = if chars.get(idx.saturating_add(2)) == Some(&'>') {
-                        3
-                    } else {
-                        2
-                    };
-                    for &op_ch in chars.get(idx..idx.saturating_add(len)).unwrap_or_default() {
-                        out.push(op_ch);
-                    }
-                    idx = idx.saturating_add(len);
-                }
-                ('<' | '>', _) => {
-                    after_param_dollar = false;
-                    prefix.note_redirect(&stage.text, cur_byte);
-                    let len = match chars.get(idx..) {
-                        Some(['<', '<', '<' | '-', ..]) => 3,
-                        Some(['<', '<' | '&' | '>', ..] | ['>', '>' | '|' | '&', ..]) => 2,
-                        _ => 1,
-                    };
-                    for &op_ch in chars.get(idx..idx.saturating_add(len)).unwrap_or_default() {
-                        out.push(op_ch);
-                    }
-                    idx = idx.saturating_add(len);
-                }
-                ('=', _) => {
-                    after_param_dollar = false;
-                    prefix.note_equals(&stage.text, cur_byte);
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-                _ => {
-                    if ch == '$' && after_param_dollar {
-                        out.push_str("\\ ");
-                    }
-                    after_param_dollar = false;
-                    prefix.begin_word(cur_byte);
-                    out.push(ch);
-                    idx = idx.saturating_add(1);
-                }
-            },
+            self.hidden_idx = self.hidden_idx.saturating_add(1);
         }
     }
 
-    ExpandedParameterStage {
-        stage: expanded_any.then_some(PipelineStage {
-            text: out,
-            hidden_parameters: preserved_hidden,
-        }),
-        diagnostics,
-        has_unknown_parameter,
+    /// Take the raw text of the collapsed parameter if its `${}` stands at `idx`.
+    fn take_hidden(&mut self, idx: usize) -> Option<&'a str> {
+        if !matches!(self.chars.get(idx..), Some(['$', '{', '}', ..])) {
+            return None;
+        }
+
+        let stage = self.stage;
+        let hidden = stage
+            .hidden_parameters
+            .get(self.hidden_idx)
+            .filter(|hidden| hidden.offset == self.byte_offset(idx))?;
+        self.hidden_idx = self.hidden_idx.saturating_add(1);
+        Some(&hidden.raw)
+    }
+
+    /// Keep a collapsed parameter in the output.
+    fn preserve_hidden(&mut self, raw: &str) {
+        self.preserved_hidden.push(HiddenParameter {
+            offset: self.out.len(),
+            raw: raw.to_owned(),
+        });
+        self.out.push_str("${}");
+    }
+
+    /// Keep a `$` that comes next apart from the `$` of an expansion before it.
+    fn separate_dollar(&mut self, starts_with_dollar: bool) {
+        if self.after_param_dollar && starts_with_dollar {
+            self.out.push_str("\\ ");
+        }
+        self.after_param_dollar = false;
+    }
+
+    fn step_single_quoted(&mut self, idx: usize, ch: char) -> usize {
+        self.out.push(ch);
+        if ch == '\'' {
+            self.quote = None;
+        }
+        idx.saturating_add(1)
+    }
+
+    fn step_double_quoted(&mut self, idx: usize, ch: char) -> usize {
+        if let Some(raw) = self.take_hidden(idx) {
+            self.preserve_hidden(raw);
+            return idx.saturating_add(3);
+        }
+
+        self.out.push(ch);
+        let next = self.chars.get(idx.saturating_add(1)).copied();
+        if let ('\\', Some(escaped)) = (ch, next) {
+            self.out.push(escaped);
+            return idx.saturating_add(2);
+        }
+
+        if ch == '"' {
+            self.quote = None;
+        }
+        idx.saturating_add(1)
+    }
+
+    fn step_unquoted(&mut self, idx: usize, ch: char) -> Option<usize> {
+        let byte_pos = self.byte_offset(idx);
+        let next = self.chars.get(idx.saturating_add(1)).copied();
+        match (ch, next) {
+            ('\\', Some(escaped)) => {
+                self.prefix.note_quote_or_escape(byte_pos);
+                self.separate_dollar(escaped == '$');
+                self.out.push(ch);
+                self.out.push(escaped);
+                Some(idx.saturating_add(2))
+            }
+            ('\'', Some('\'')) => {
+                self.prefix.note_quote_or_escape(byte_pos);
+                self.out.push_str("''");
+                Some(idx.saturating_add(2))
+            }
+            ('\'', _) => {
+                self.prefix.note_quote_or_escape(byte_pos);
+                self.separate_dollar(next == Some('$'));
+                self.quote = Some(Quote::Single);
+                self.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            ('"', Some('"')) => {
+                self.prefix.note_quote_or_escape(byte_pos);
+                self.out.push_str("\"\"");
+                Some(idx.saturating_add(2))
+            }
+            ('"', _) => {
+                let body_start = idx.saturating_add(1);
+                self.prefix.note_quote_or_escape(byte_pos);
+                self.separate_dollar(starts_with_quoted_dollar(&self.chars, body_start));
+                self.quote = Some(Quote::Double);
+                self.out.push(ch);
+                Some(body_start)
+            }
+            ('$', Some('$')) => {
+                self.prefix.begin_word(byte_pos);
+                self.separate_dollar(true);
+                self.out.push_str("$$");
+                Some(idx.saturating_add(2))
+            }
+            ('$', Some('\'')) => self.step_ansi_quote(idx),
+            ('$', Some('"')) => Some(self.open_translated_quote(idx)),
+            ('$', Some('{')) => self.step_parameter(idx),
+            (' ' | '\t' | '\n', _) => {
+                self.after_param_dollar = false;
+                self.prefix.finish_word(&self.stage.text, byte_pos);
+                self.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            ('$' | '<' | '>', Some('(')) => {
+                self.separate_dollar(ch == '$');
+                self.prefix.begin_word(byte_pos);
+                self.substitution_depth = self.substitution_depth.saturating_add(1);
+                self.out.push(ch);
+                self.out.push('(');
+                Some(idx.saturating_add(2))
+            }
+            ('(' | ')', _) => {
+                self.after_param_dollar = false;
+                self.follow_paren(ch, byte_pos);
+                self.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            ('&', Some('>')) | ('<' | '>', _) => {
+                self.after_param_dollar = false;
+                self.prefix.note_redirect(&self.stage.text, byte_pos);
+                let rest = self.chars.get(idx..).unwrap_or_default();
+                let length = redirect_length(rest);
+                self.out.extend(rest.iter().take(length));
+                Some(idx.saturating_add(length))
+            }
+            ('=', _) => {
+                self.after_param_dollar = false;
+                self.prefix.note_equals(&self.stage.text, byte_pos);
+                self.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+            _ => {
+                self.separate_dollar(ch == '$');
+                self.prefix.begin_word(byte_pos);
+                self.out.push(ch);
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    /// Copy the `$'…'` at `idx`.
+    fn step_ansi_quote(&mut self, idx: usize) -> Option<usize> {
+        let byte_pos = self.byte_offset(idx);
+        self.prefix.note_quote_or_escape(byte_pos);
+        let body_start = idx.saturating_add(2);
+        let after = self.chars.get(body_start..).unwrap_or_default();
+        let (_, consumed) = split_ansi_quote(after);
+        if !self.acc.charge(consumed) {
+            return None;
+        }
+
+        let stage = self.stage;
+        let end = body_start.saturating_add(consumed);
+        let raw = stage
+            .text
+            .get(byte_pos..self.byte_offset(end))
+            .unwrap_or_default();
+        let needs_separator = self.after_param_dollar && decoded_dollar_edges(raw, self.acc).0;
+        self.separate_dollar(needs_separator);
+        self.out.push_str(raw);
+        Some(end)
+    }
+
+    /// Open the `$"…"` at `idx`, or copy it if it is empty.
+    fn open_translated_quote(&mut self, idx: usize) -> usize {
+        self.prefix.note_quote_or_escape(self.byte_offset(idx));
+        let body_start = idx.saturating_add(2);
+        if self.chars.get(body_start) == Some(&'"') {
+            self.out.push_str("$\"\"");
+            return idx.saturating_add(3);
+        }
+
+        self.separate_dollar(starts_with_quoted_dollar(&self.chars, body_start));
+        self.quote = Some(Quote::Double);
+        self.out.push_str("$\"");
+        body_start
+    }
+
+    /// Follow a parenthesis, which begins a new command unless it belongs to a substitution.
+    fn follow_paren(&mut self, ch: char, byte_pos: usize) {
+        if self.substitution_depth == 0 {
+            self.prefix.finish_word(&self.stage.text, byte_pos);
+            self.prefix.reset();
+        } else if ch == '(' {
+            self.substitution_depth = self.substitution_depth.saturating_add(1);
+        } else {
+            self.substitution_depth = self.substitution_depth.saturating_sub(1);
+        }
+    }
+
+    /// Replace or copy the `${…}` at `idx`.
+    fn step_parameter(&mut self, idx: usize) -> Option<usize> {
+        let byte_pos = self.byte_offset(idx);
+        self.prefix.begin_word(byte_pos);
+        if let Some(raw) = self.take_hidden(idx) {
+            let inner = raw
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .unwrap_or(raw);
+            if !self.replace_parameter(inner) {
+                self.separate_dollar(true);
+                self.preserve_hidden(raw);
+            }
+            return Some(idx.saturating_add(3));
+        }
+
+        let stage = self.stage;
+        let body_start = idx.saturating_add(2);
+        match find_matching_brace(&self.chars, body_start, self.acc) {
+            BraceMatch::LimitReached => None,
+            BraceMatch::Found(close) => {
+                let end = close.saturating_add(1);
+                let body = self.byte_offset(body_start)..self.byte_offset(close);
+                if !self.replace_parameter(stage.text.get(body).unwrap_or_default()) {
+                    self.separate_dollar(true);
+                    let raw = stage.text.get(byte_pos..self.byte_offset(end));
+                    self.out.push_str(raw.unwrap_or_default());
+                }
+                Some(end)
+            }
+            BraceMatch::Unclosed => {
+                self.separate_dollar(true);
+                self.out.push('$');
+                Some(idx.saturating_add(1))
+            }
+        }
+    }
+
+    /// Append what `${inner}` expands to. Returns `false` if the expansion has to stay as it is.
+    fn replace_parameter(&mut self, inner: &str) -> bool {
+        if self.prefix.in_bare_assignment() {
+            return false;
+        }
+
+        let action =
+            classify_split_action(inner, self.mode, &mut self.has_unknown_parameter, self.acc);
+        match action {
+            SplitAction::Expand(word) => {
+                self.has_expanded = true;
+                let opts = SanitizeOptions {
+                    escape_blanks: self.prefix.in_redirect_target(),
+                    mode: self.mode,
+                    depth: 0,
+                };
+                let mut sink = SanitizeSink {
+                    out: &mut self.out,
+                    hidden: &mut self.preserved_hidden,
+                    diagnostics: &mut self.diagnostics,
+                    has_unknown_parameter: &mut self.has_unknown_parameter,
+                    acc: self.acc,
+                };
+                splice_expanded_word(word, opts, &mut self.after_param_dollar, &mut sink);
+                true
+            }
+            SplitAction::Elide => {
+                self.has_expanded |= self.mode != ParameterSplitMode::SetVariables;
+                true
+            }
+            SplitAction::Placeholder => {
+                self.after_param_dollar = false;
+                self.out.push('0');
+                true
+            }
+            SplitAction::Keep => false,
+        }
     }
 }
 

@@ -61,16 +61,14 @@ pub(in crate::policy::tokenizer) fn find_matching_brace(
                 }
                 idx = idx.saturating_add(1);
             }
-            Some(BraceFrame::Ansi) => {
-                if ch == '\\' && next.is_some() {
-                    idx = idx.saturating_add(2);
-                } else {
-                    if ch == '\'' {
-                        stack.pop();
-                    }
+            Some(BraceFrame::Ansi) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\'', _) => {
+                    stack.pop();
                     idx = idx.saturating_add(1);
                 }
-            }
+                _ => idx = idx.saturating_add(1),
+            },
             Some(BraceFrame::Double) => match (ch, next) {
                 ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('"', _) => {
@@ -85,11 +83,9 @@ pub(in crate::policy::tokenizer) fn find_matching_brace(
             },
             Some(BraceFrame::Param) => match (ch, next) {
                 ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
+                ('}', _) if stack.len() == 1 => return BraceMatch::Found(idx),
                 ('}', _) => {
                     stack.pop();
-                    if stack.is_empty() {
-                        return BraceMatch::Found(idx);
-                    }
                     idx = idx.saturating_add(1);
                 }
                 ('\'', _) => {
@@ -148,26 +144,22 @@ pub(super) fn find_matching_subst_paren(
                 }
                 idx = idx.saturating_add(1);
             }
-            Some(SubstParenFrame::Ansi) => {
-                if ch == '\\' && next.is_some() {
-                    idx = idx.saturating_add(2);
-                } else {
-                    if ch == '\'' {
-                        stack.pop();
-                    }
+            Some(SubstParenFrame::Ansi) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\'', _) => {
+                    stack.pop();
                     idx = idx.saturating_add(1);
                 }
-            }
-            Some(SubstParenFrame::Backtick) => {
-                if ch == '\\' && next.is_some() {
-                    idx = idx.saturating_add(2);
-                } else {
-                    if ch == '`' {
-                        stack.pop();
-                    }
+                _ => idx = idx.saturating_add(1),
+            },
+            Some(SubstParenFrame::Backtick) => match (ch, next) {
+                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('`', _) => {
+                    stack.pop();
                     idx = idx.saturating_add(1);
                 }
-            }
+                _ => idx = idx.saturating_add(1),
+            },
             Some(SubstParenFrame::Double) => match (ch, next) {
                 ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('"', _) => {
@@ -226,11 +218,9 @@ pub(super) fn find_matching_subst_paren(
                     stack.push(SubstParenFrame::Paren);
                     idx = idx.saturating_add(1);
                 }
+                (')', _) if stack.len() == 1 => return BraceMatch::Found(idx),
                 (')', _) => {
                     stack.pop();
-                    if stack.is_empty() {
-                        return BraceMatch::Found(idx);
-                    }
                     idx = idx.saturating_add(1);
                 }
                 ('\'', _) => {
@@ -263,6 +253,33 @@ pub(super) fn find_matching_subst_paren(
         }
     }
     BraceMatch::Unclosed
+}
+
+/// Advance from `start`, just behind an opening `"`, past the closing one, or to the end without
+/// one. Returns `None` when `acc` runs out of budget.
+fn skip_double_quoted(
+    chars: &[char],
+    start: usize,
+    acc: &mut AnalysisAccumulator,
+) -> Option<usize> {
+    let mut cursor = start;
+    while let Some(&ch) = chars.get(cursor) {
+        if !acc.charge(1) {
+            return None;
+        }
+        let next = chars.get(cursor.saturating_add(1)).copied();
+        match (ch, next) {
+            ('\\', Some(_)) | ('$', Some('$')) => cursor = cursor.saturating_add(2),
+            ('"', _) => return Some(cursor.saturating_add(1)),
+            ('$', Some('{')) => match find_matching_brace(chars, cursor.saturating_add(2), acc) {
+                BraceMatch::Found(close) => cursor = close.saturating_add(1),
+                BraceMatch::Unclosed => return Some(chars.len()),
+                BraceMatch::LimitReached => return None,
+            },
+            _ => cursor = cursor.saturating_add(1),
+        }
+    }
+    Some(chars.len())
 }
 
 /// Advance past a quote, escape, or nested `${…}` starting at `chars[idx]`, returning the next
@@ -302,28 +319,7 @@ fn advance_raw_atom(chars: &[char], idx: usize, acc: &mut AnalysisAccumulator) -
                     .min(chars.len()),
             )
         }
-        ('"', _) => {
-            let mut cursor = idx.saturating_add(1);
-            while let Some(&inner_ch) = chars.get(cursor) {
-                if !acc.charge(1) {
-                    return None;
-                }
-                let inner_next = chars.get(cursor.saturating_add(1)).copied();
-                match (inner_ch, inner_next) {
-                    ('\\', Some(_)) | ('$', Some('$')) => cursor = cursor.saturating_add(2),
-                    ('"', _) => return Some(cursor.saturating_add(1)),
-                    ('$', Some('{')) => {
-                        match find_matching_brace(chars, cursor.saturating_add(2), acc) {
-                            BraceMatch::Found(close) => cursor = close.saturating_add(1),
-                            BraceMatch::Unclosed => return Some(chars.len()),
-                            BraceMatch::LimitReached => return None,
-                        }
-                    }
-                    _ => cursor = cursor.saturating_add(1),
-                }
-            }
-            Some(chars.len())
-        }
+        ('"', _) => skip_double_quoted(chars, idx.saturating_add(1), acc),
         ('$', Some('{')) => match find_matching_brace(chars, idx.saturating_add(2), acc) {
             BraceMatch::Found(close) => Some(close.saturating_add(1)),
             BraceMatch::Unclosed => Some(chars.len()),
@@ -395,6 +391,57 @@ fn skip_name_and_subscript(
     Some(pos)
 }
 
+/// Classify `${#}` and `${#name}` / `${#a[...]}` / `${#1}` / `${#10}` / `${#@}` / `${#*}` / `${#$}`
+/// / `${#?}` / `${#!}` / `${#-}`, which yield non-empty decimal lengths. Returns `None` for other
+/// expansions, such as `${#:-word}` or `${##pat}`, which apply an operator to `$#`.
+fn classify_length<'a>(chars: &[char], acc: &mut AnalysisAccumulator) -> Option<ParameterOp<'a>> {
+    if chars.first() != Some(&'#') {
+        return None;
+    }
+
+    let Some(&after_hash) = chars.get(1) else {
+        return Some(ParameterOp::NonEmptySpecial);
+    };
+    if after_hash.is_ascii_alphabetic() || after_hash == '_' {
+        let Some(end) = skip_name_and_subscript(chars, 1, acc) else {
+            return Some(ParameterOp::Unknown);
+        };
+        return (end == chars.len()).then_some(ParameterOp::NonEmptySpecial);
+    }
+
+    let is_positional = chars
+        .get(1..)
+        .is_some_and(|rest| rest.iter().all(char::is_ascii_digit));
+    let is_special = matches!(after_hash, '@' | '*' | '$' | '?' | '!' | '-') && chars.len() == 2;
+    (is_positional || is_special).then_some(ParameterOp::NonEmptySpecial)
+}
+
+/// The replacement in `${var/pat/rep}`, whose first `/` is at `slash_pos`. It is empty without a
+/// second `/`. Returns `None` when `acc` runs out of budget.
+fn replacement_word<'a>(
+    inner: &'a str,
+    indexed: &[(usize, char)],
+    chars: &[char],
+    slash_pos: usize,
+    acc: &mut AnalysisAccumulator,
+) -> Option<&'a str> {
+    let mut pat_pos = slash_pos.saturating_add(1);
+    if matches!(chars.get(pat_pos), Some('/' | '#' | '%')) {
+        pat_pos = pat_pos.saturating_add(1);
+    }
+
+    while let Some(&ch) = chars.get(pat_pos) {
+        if ch == '/' {
+            let word = indexed
+                .get(pat_pos.saturating_add(1))
+                .and_then(|(start, _)| inner.get(*start..));
+            return Some(word.unwrap_or_default());
+        }
+        pat_pos = advance_raw_atom(chars, pat_pos, acc)?;
+    }
+    Some("")
+}
+
 /// Classify a `${…}` parameter expansion body (without outer `${` and `}`).
 pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
     inner: &'a str,
@@ -404,30 +451,8 @@ pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
     let chars: Vec<char> = indexed.iter().map(|(_, ch)| *ch).collect();
     let mut pos = 0usize;
 
-    // `${#}` and `${#name}` / `${#a[...]}` / `${#1}` / `${#10}` / `${#@}` / `${#*}` / `${#$}` /
-    // `${#?}` / `${#!}` / `${#-}` yield non-empty decimal lengths, whereas `${#:-word}` or
-    // `${##pat}` apply an operator to `$#`.
-    if chars.first() == Some(&'#') {
-        if chars.len() == 1 {
-            return ParameterOp::NonEmptySpecial;
-        }
-        if let Some(&after_hash) = chars.get(1) {
-            if after_hash.is_ascii_alphabetic() || after_hash == '_' {
-                let Some(end) = skip_name_and_subscript(&chars, 1, acc) else {
-                    return ParameterOp::Unknown;
-                };
-                if end == chars.len() {
-                    return ParameterOp::NonEmptySpecial;
-                }
-            } else if (after_hash.is_ascii_digit()
-                && chars
-                    .get(1..)
-                    .is_some_and(|rest| rest.iter().all(char::is_ascii_digit)))
-                || (matches!(after_hash, '@' | '*' | '$' | '?' | '!' | '-') && chars.len() == 2)
-            {
-                return ParameterOp::NonEmptySpecial;
-            }
-        }
+    if let Some(op) = classify_length(&chars, acc) {
+        return op;
     }
 
     let mut is_indirect = false;
@@ -495,26 +520,8 @@ pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
         return ParameterOp::Alternate(word);
     }
     if rest.starts_with('/') {
-        let mut pat_pos = pos.saturating_add(1);
-        if matches!(chars.get(pat_pos), Some('/' | '#' | '%')) {
-            pat_pos = pat_pos.saturating_add(1);
-        }
-        while let Some(&ch) = chars.get(pat_pos) {
-            if ch == '/' {
-                let rep_idx = pat_pos.saturating_add(1);
-                return match indexed.get(rep_idx) {
-                    Some(&(rep_byte, _)) => {
-                        ParameterOp::Replace(inner.get(rep_byte..).unwrap_or_default())
-                    }
-                    None => ParameterOp::Replace(""),
-                };
-            }
-            let Some(next_pos) = advance_raw_atom(&chars, pat_pos, acc) else {
-                return ParameterOp::Unknown;
-            };
-            pat_pos = next_pos;
-        }
-        return ParameterOp::Replace("");
+        return replacement_word(inner, &indexed, &chars, pos, acc)
+            .map_or(ParameterOp::Unknown, ParameterOp::Replace);
     }
     if rest.starts_with(['#', '%', ':', '^', ',', '@', '*']) {
         return ParameterOp::Emptyable;

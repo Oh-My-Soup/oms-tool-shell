@@ -350,33 +350,36 @@ impl Scanner<'_> {
     fn close_parameter(&mut self, stage_length: usize, needs_collapse: bool) {
         self.stack.pop();
         if needs_collapse && self.hiding_frames == 0 {
-            if let Some(ScanFrame::Parameter(parent)) = self.stack.last_mut() {
-                parent.needs_collapse = true;
-            } else {
-                let first_inner = self
-                    .hidden_parameters
-                    .partition_point(|hidden| hidden.offset < stage_length);
-                let inner_hidden = self.hidden_parameters.split_off(first_inner);
-                if let Some(body) = self.stage.get(stage_length..) {
-                    if let Some(raw) = rebuild_with_hidden_parameters(
-                        body,
-                        stage_length,
-                        &inner_hidden,
-                        '}',
-                        self.acc,
-                    ) {
-                        self.hidden_parameters.push(HiddenParameter {
-                            offset: stage_length,
-                            raw,
-                        });
-                    }
-                }
-                // The words of the stage must not depend on quotes or word separators in here.
-                self.stage.truncate(stage_length);
-                self.stage.push_str("${");
-            }
+            self.collapse_parameter(stage_length);
         }
         self.take(1);
+    }
+
+    /// Replace the content of the expansion that just closed, because the words of the stage must
+    /// not depend on quotes or word separators in it. Inside another expansion, only that one is
+    /// replaced.
+    fn collapse_parameter(&mut self, stage_length: usize) {
+        if let Some(ScanFrame::Parameter(parent)) = self.stack.last_mut() {
+            parent.needs_collapse = true;
+            return;
+        }
+
+        let first_inner = self
+            .hidden_parameters
+            .partition_point(|hidden| hidden.offset < stage_length);
+        let inner_hidden = self.hidden_parameters.split_off(first_inner);
+        if let Some(body) = self.stage.get(stage_length..) {
+            if let Some(raw) =
+                rebuild_with_hidden_parameters(body, stage_length, &inner_hidden, '}', self.acc)
+            {
+                self.hidden_parameters.push(HiddenParameter {
+                    offset: stage_length,
+                    raw,
+                });
+            }
+        }
+        self.stage.truncate(stage_length);
+        self.stage.push_str("${");
     }
 
     fn note_quotes_in_parameter(&mut self) {
@@ -494,32 +497,38 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                 }
                 idx = idx.saturating_add(1);
             }
-            Some(ContinuationFrame::Ansi) => {
-                if let ('\\', Some(escaped)) = (ch, next) {
+            Some(ContinuationFrame::Ansi) => match (ch, next) {
+                ('\\', Some(escaped)) => {
                     out.push(ch);
                     out.push(escaped);
                     idx = idx.saturating_add(2);
-                } else {
+                }
+                ('\'', _) => {
+                    stack.pop();
                     out.push(ch);
-                    if ch == '\'' {
-                        stack.pop();
-                    }
                     idx = idx.saturating_add(1);
                 }
-            }
-            Some(ContinuationFrame::Backtick) => {
-                if let ('\\', Some(escaped)) = (ch, next) {
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            },
+            Some(ContinuationFrame::Backtick) => match (ch, next) {
+                ('\\', Some(escaped)) => {
                     out.push(ch);
                     out.push(escaped);
                     idx = idx.saturating_add(2);
-                } else {
+                }
+                ('`', _) => {
+                    stack.pop();
                     out.push(ch);
-                    if ch == '`' {
-                        stack.pop();
-                    }
                     idx = idx.saturating_add(1);
                 }
-            }
+                _ => {
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
+            },
             Some(ContinuationFrame::Double) => match (ch, next) {
                 ('\\', Some('\n')) => idx = idx.saturating_add(2),
                 ('\\', Some(escaped)) => {
@@ -626,12 +635,13 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }
+                (')', _) if *depth > 0 => {
+                    *depth = depth.saturating_sub(1);
+                    out.push(ch);
+                    idx = idx.saturating_add(1);
+                }
                 (')', _) => {
-                    if *depth > 0 {
-                        *depth = depth.saturating_sub(1);
-                    } else {
-                        stack.pop();
-                    }
+                    stack.pop();
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }

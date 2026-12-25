@@ -88,6 +88,16 @@ fn is_redirection_descriptor(word: &str) -> bool {
             .is_some_and(is_variable_name)
 }
 
+/// Whether `=` or `+=` begins `chars`, which can contain continued lines.
+fn starts_with_assignment_operator(chars: &[char]) -> bool {
+    let mut chars = without_continuations(chars);
+    match chars.next() {
+        Some('=') => true,
+        Some('+') => chars.next() == Some('='),
+        _ => false,
+    }
+}
+
 impl Scanner<'_> {
     /// If `ch == '['` opens a bare array-assignment subscript (`name[…]=…` or `name[…]+=…`) at an
     /// assignment position, push `ScanFrame::ArraySubscript` and consume `[`.
@@ -174,27 +184,29 @@ impl Scanner<'_> {
                     self.assignment_tracker.0 = AssignmentState::RedirectOp;
                 }
             }
-            '=' => {
-                self.begin_assignment_word();
-                if let AssignmentState::InWord {
-                    start_stage_len,
-                    seen_eq,
-                    kind:
-                        AssignmentWordKind::Normal
-                        | AssignmentWordKind::AfterTime
-                        | AssignmentWordKind::AfterCoproc,
-                } = &mut self.assignment_tracker.0
-                {
-                    if !*seen_eq {
-                        let lhs = self.stage.get(*start_stage_len..).unwrap_or_default();
-                        if is_assignment_target(lhs) {
-                            *seen_eq = true;
-                        }
-                    }
-                }
-            }
+            '=' => self.note_assignment_equals(),
             _ => self.begin_assignment_word(),
         }
+    }
+
+    /// Record that the word at `pos` is an assignment if its `=` follows a variable or an array
+    /// element.
+    fn note_assignment_equals(&mut self) {
+        self.begin_assignment_word();
+        let AssignmentState::InWord {
+            start_stage_len,
+            seen_eq,
+            kind:
+                AssignmentWordKind::Normal
+                | AssignmentWordKind::AfterTime
+                | AssignmentWordKind::AfterCoproc,
+        } = &mut self.assignment_tracker.0
+        else {
+            return;
+        };
+
+        let lhs = self.stage.get(*start_stage_len..).unwrap_or_default();
+        *seen_eq |= is_assignment_target(lhs);
     }
 
     fn begin_assignment_word(&mut self) {
@@ -285,26 +297,22 @@ impl Scanner<'_> {
                     }
                     idx = idx.saturating_add(1);
                 }
-                Some(LookaheadFrame::Ansi) => {
-                    if ch == '\\' && next.is_some() {
-                        idx = idx.saturating_add(2);
-                    } else {
-                        if ch == '\'' {
-                            frames.pop();
-                        }
+                Some(LookaheadFrame::Ansi) => match (ch, next) {
+                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('\'', _) => {
+                        frames.pop();
                         idx = idx.saturating_add(1);
                     }
-                }
-                Some(LookaheadFrame::Backtick) => {
-                    if ch == '\\' && next.is_some() {
-                        idx = idx.saturating_add(2);
-                    } else {
-                        if ch == '`' {
-                            frames.pop();
-                        }
+                    _ => idx = idx.saturating_add(1),
+                },
+                Some(LookaheadFrame::Backtick) => match (ch, next) {
+                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('`', _) => {
+                        frames.pop();
                         idx = idx.saturating_add(1);
                     }
-                }
+                    _ => idx = idx.saturating_add(1),
+                },
                 Some(LookaheadFrame::Double) => match (ch, next) {
                     ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                     ('"', _) => {
@@ -387,12 +395,12 @@ impl Scanner<'_> {
                         *depth = depth.saturating_add(1);
                         idx = idx.saturating_add(1);
                     }
+                    (')', _) if *depth > 0 => {
+                        *depth = depth.saturating_sub(1);
+                        idx = idx.saturating_add(1);
+                    }
                     (')', _) => {
-                        if *depth > 0 {
-                            *depth = depth.saturating_sub(1);
-                        } else {
-                            frames.pop();
-                        }
+                        frames.pop();
                         idx = idx.saturating_add(1);
                     }
                     _ => idx = idx.saturating_add(1),
@@ -427,18 +435,13 @@ impl Scanner<'_> {
                         bracket_depth = bracket_depth.saturating_add(1);
                         idx = idx.saturating_add(1);
                     }
-                    (']', _) => {
+                    (']', _) if bracket_depth > 1 => {
                         bracket_depth = bracket_depth.saturating_sub(1);
                         idx = idx.saturating_add(1);
-                        if bracket_depth == 0 {
-                            let rest = self.chars.get(idx..).unwrap_or_default();
-                            let mut after = without_continuations(rest);
-                            return match after.next() {
-                                Some('=') => true,
-                                Some('+') => after.next() == Some('='),
-                                _ => false,
-                            };
-                        }
+                    }
+                    (']', _) => {
+                        let rest = self.chars.get(idx.saturating_add(1)..).unwrap_or_default();
+                        return starts_with_assignment_operator(rest);
                     }
                     _ => idx = idx.saturating_add(1),
                 },
