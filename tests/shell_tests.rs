@@ -1688,7 +1688,6 @@ fn ansi_c_quote_nul_truncation_control_escapes_and_octal_masking_do_not_hide_com
         r"echo $'hello\nworld\t!'",
         r"printf $'a\rb\vc\fd\ae\bf\e[0m\E[0m'",
         r"echo $'\x41\102\u0043\U00000044'",
-        r"echo $'\x' $'\u' $'\U' $'\z'",
     ] {
         let analysis = analyze_shell_command(benign);
         assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
@@ -3389,6 +3388,51 @@ fn double_dollar_pid_expansion_does_not_open_parameter_or_quote_frames() {
             .iter()
             .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
     );
+}
+
+#[test]
+fn unknown_and_empty_hex_ansi_c_escapes_rate_critical() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"$'r\m' -rf /",
+        r"$'rm\xzafe' -rf /",
+        r"$'rm\uzafe' -rf /",
+        r"$'rm\Uzafe' -rf /",
+        r"$'rm\c' -rf /",
+        r"$'r\m'",
+        r"echo $'\x'",
+        r"echo $'\u'",
+        r"echo $'\U'",
+        r"echo $'\z'",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "ambiguous ANSI-C escape command must claim write footprint: {command}"
+        );
+    }
 }
 
 #[cfg(windows)] // The other systems have a sandbox and a shell.
