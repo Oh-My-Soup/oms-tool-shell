@@ -153,8 +153,11 @@ fn apply_parameter_op(
             state.after_param_boundary = out.ends_with('$');
             true
         }
-        ParameterDecodeMode::RhsWords => match op.rhs_word() {
-            Some(word) => {
+        ParameterDecodeMode::RhsWords => match op {
+            ParameterOp::ColonDefault(word)
+            | ParameterOp::UnsetDefault(word)
+            | ParameterOp::Alternate(word)
+            | ParameterOp::Replace(word) => {
                 let word_pids = shift_pids(word);
                 let child = decode_nested(word, &word_pids, ctx, BridgeCursor::default(), acc);
                 state.merge_child(&child);
@@ -162,19 +165,19 @@ fn apply_parameter_op(
                 state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::Emptyable) => {
+            ParameterOp::Emptyable => {
                 state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::NonEmptySpecial => {
                 out.push('0');
                 state.after_param_boundary = false;
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
-        ParameterDecodeMode::UnsetVariables => match op.unset_word() {
-            Some(word) => {
+        ParameterDecodeMode::UnsetVariables => match op {
+            ParameterOp::ColonDefault(word) | ParameterOp::UnsetDefault(word) => {
                 let word_pids = shift_pids(word);
                 let child = decode_nested(word, &word_pids, ctx, BridgeCursor::default(), acc);
                 state.merge_child(&child);
@@ -182,20 +185,16 @@ fn apply_parameter_op(
                 state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(
-                op,
-                ParameterOp::Alternate(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable
-            ) =>
-            {
+            ParameterOp::Alternate(_) | ParameterOp::Replace(_) | ParameterOp::Emptyable => {
                 state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::NonEmptySpecial => {
                 out.push('0');
                 state.after_param_boundary = false;
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
         ParameterDecodeMode::ElideEmptyable => match op {
             ParameterOp::ColonDefault(word) => {
@@ -220,8 +219,11 @@ fn apply_parameter_op(
             }
             ParameterOp::Unknown => false,
         },
-        ParameterDecodeMode::BridgeEmptyable => match op.rhs_word() {
-            Some(word) => {
+        ParameterDecodeMode::BridgeEmptyable => match op {
+            ParameterOp::ColonDefault(word)
+            | ParameterOp::UnsetDefault(word)
+            | ParameterOp::Alternate(word)
+            | ParameterOp::Replace(word) => {
                 let word_pids = shift_pids(word);
                 let child = decode_nested(word, &word_pids, ctx, state.cursor, acc);
                 let op_can_be_empty =
@@ -229,15 +231,15 @@ fn apply_parameter_op(
                 state.apply_bridged_child(out, child, op_can_be_empty);
                 true
             }
-            None if matches!(op, ParameterOp::Emptyable) => {
+            ParameterOp::Emptyable => {
                 state.after_param_boundary = out.ends_with('$');
                 true
             }
-            None if matches!(op, ParameterOp::NonEmptySpecial) => {
+            ParameterOp::NonEmptySpecial => {
                 state.push_char(out, '0', ctx.mode);
                 true
             }
-            None => false,
+            ParameterOp::Unknown => false,
         },
     }
 }

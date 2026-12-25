@@ -219,6 +219,9 @@ pub(super) fn analyze_recursive(
                         if expanded.diagnostics.hit_depth_limit {
                             acc.reach_limit(TOO_LONG);
                         }
+                        if expanded.has_unknown_parameter {
+                            acc.reach_limit(UNCLEAR_END);
+                        }
                     }
                     let Some(expanded_stage) = expanded.stage else {
                         continue;

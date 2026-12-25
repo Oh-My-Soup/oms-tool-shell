@@ -40,29 +40,6 @@ pub(in crate::policy::tokenizer) enum ParameterOp<'a> {
     Unknown,
 }
 
-impl<'a> ParameterOp<'a> {
-    pub(super) const fn rhs_word(self) -> Option<&'a str> {
-        match self {
-            Self::ColonDefault(word)
-            | Self::UnsetDefault(word)
-            | Self::Alternate(word)
-            | Self::Replace(word) => Some(word),
-            Self::NonEmptySpecial | Self::Emptyable | Self::Unknown => None,
-        }
-    }
-
-    pub(super) const fn unset_word(self) -> Option<&'a str> {
-        match self {
-            Self::ColonDefault(word) | Self::UnsetDefault(word) => Some(word),
-            Self::Alternate(_)
-            | Self::Replace(_)
-            | Self::NonEmptySpecial
-            | Self::Emptyable
-            | Self::Unknown => None,
-        }
-    }
-}
-
 /// Find the index in `chars` of the `}` matching the `${` that ends just before `start`, charging
 /// each scanned character against `acc`.
 pub(in crate::policy::tokenizer) fn find_matching_brace(
