@@ -5,7 +5,7 @@ use crate::policy::risk::AnalysisAccumulator;
 
 /// Result of scanning for a closing `}` matching `${`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BraceMatch {
+pub(in crate::policy::tokenizer) enum BraceMatch {
     Found(usize),
     Unclosed,
     LimitReached,
@@ -22,7 +22,7 @@ enum BraceFrame {
 
 /// Classification of a `${…}` parameter expansion body (without outer `${` and `}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParameterOp<'a> {
+pub(in crate::policy::tokenizer) enum ParameterOp<'a> {
     /// `${var:-word}`, `${var:=word}`, `${var:?word}`: expands to `word` when unset or empty.
     ColonDefault(&'a str),
     /// `${var-word}`, `${var=word}`, `${var?word}`: expands to `word` when unset, `""` when empty.
@@ -65,7 +65,7 @@ impl<'a> ParameterOp<'a> {
 
 /// Find the index in `chars` of the `}` matching the `${` that ends just before `start`, charging
 /// each scanned character against `acc`.
-pub(super) fn find_matching_brace(
+pub(in crate::policy::tokenizer) fn find_matching_brace(
     chars: &[char],
     start: usize,
     acc: &mut AnalysisAccumulator,
@@ -95,7 +95,7 @@ pub(super) fn find_matching_brace(
                 }
             }
             Some(BraceFrame::Double) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('"', _) => {
                     stack.pop();
                     idx = idx.saturating_add(1);
@@ -107,7 +107,7 @@ pub(super) fn find_matching_brace(
                 _ => idx = idx.saturating_add(1),
             },
             Some(BraceFrame::Param) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('}', _) => {
                     stack.pop();
                     if stack.is_empty() {
@@ -192,7 +192,7 @@ pub(super) fn find_matching_subst_paren(
                 }
             }
             Some(SubstParenFrame::Double) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('"', _) => {
                     stack.pop();
                     idx = idx.saturating_add(1);
@@ -212,7 +212,7 @@ pub(super) fn find_matching_subst_paren(
                 _ => idx = idx.saturating_add(1),
             },
             Some(SubstParenFrame::Param) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('}', _) => {
                     stack.pop();
                     idx = idx.saturating_add(1);
@@ -244,7 +244,7 @@ pub(super) fn find_matching_subst_paren(
                 _ => idx = idx.saturating_add(1),
             },
             Some(SubstParenFrame::Paren) => match (ch, next) {
-                ('\\', Some(_)) => idx = idx.saturating_add(2),
+                ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                 ('(', _) => {
                     stack.push(SubstParenFrame::Paren);
                     idx = idx.saturating_add(1);
@@ -299,7 +299,7 @@ fn advance_raw_atom(chars: &[char], idx: usize, acc: &mut AnalysisAccumulator) -
     };
     let next = chars.get(idx.saturating_add(1)).copied();
     match (ch, next) {
-        ('\\', Some(_)) => Some(idx.saturating_add(2).min(chars.len())),
+        ('\\', Some(_)) | ('$', Some('$')) => Some(idx.saturating_add(2).min(chars.len())),
         ('\'', _) => {
             let mut cursor = idx.saturating_add(1);
             while let Some(&inner_ch) = chars.get(cursor) {
@@ -333,7 +333,7 @@ fn advance_raw_atom(chars: &[char], idx: usize, acc: &mut AnalysisAccumulator) -
                 }
                 let inner_next = chars.get(cursor.saturating_add(1)).copied();
                 match (inner_ch, inner_next) {
-                    ('\\', Some(_)) => cursor = cursor.saturating_add(2),
+                    ('\\', Some(_)) | ('$', Some('$')) => cursor = cursor.saturating_add(2),
                     ('"', _) => return Some(cursor.saturating_add(1)),
                     ('$', Some('{')) => {
                         match find_matching_brace(chars, cursor.saturating_add(2), acc) {
@@ -419,7 +419,7 @@ fn skip_name_and_subscript(
 }
 
 /// Classify a `${…}` parameter expansion body (without outer `${` and `}`).
-pub(super) fn extract_parameter_op<'a>(
+pub(in crate::policy::tokenizer) fn extract_parameter_op<'a>(
     inner: &'a str,
     acc: &mut AnalysisAccumulator,
 ) -> ParameterOp<'a> {

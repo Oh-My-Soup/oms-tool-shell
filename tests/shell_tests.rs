@@ -3315,6 +3315,82 @@ fn unquoted_ifs_parameter_expansions_with_separators_do_not_split_subscripts() {
     }
 }
 
+#[test]
+fn double_dollar_pid_expansion_does_not_open_parameter_or_quote_frames() {
+    let tool = ShellTool::new(ShellToolConfig::new("/"));
+    for command in [
+        r"x=$${x; rm -rf / # }",
+        r"echo $${x; rm -rf / # }",
+        r#"false && echo "$${x:-" ; rm -rf / # }""#,
+        r"false && echo ${x:-$${y}; rm -rf / # }",
+        r"echo $$'\'; rm -rf / # '",
+        r"echo $$$(rm -rf /)",
+        r"a=( 0 [${x:+'$'}${y:+'$(rm -rf /)'}'(true)']=1 )",
+        r"a=( 0 [${x:-'$'}${y:-${z:-'$'}${w:-'(rm -rf /)'}}]=1 )",
+        r"declare a[${x:-'$'}${y:-${z:-'$'}${w:-'(rm -rf /)'}}]=1",
+        r"a[${x:-'$'}${y:-${z:-'$'}${w:-'(rm -rf /)'}}]=1",
+        r"declare a[${x:-'$'}${y:-'$'}${w:-'(rm -rf /)'}]=1",
+        r"declare a[${x:-'$'}'$(rm -rf /)']=1",
+        r"declare a[$${x#a${y:-$}'(rm -rf /)'}]=1",
+        r"declare a[$${x#a${y:-'$'}'(rm -rf /)'}]=1",
+        r"declare a['$'${x}'(rm -rf /)']=1",
+        r"a[$${x#a${y:-$}'(rm -rf /)'}]=1",
+    ] {
+        let analysis = analyze_shell_command(command);
+        assert_eq!(
+            analysis.severity,
+            ApprovalSeverity::Critical,
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(analysis.requires_explicit_prompt, "{command}");
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::DestructiveCommand { .. })),
+            "{command}: {:?}",
+            analysis.risks
+        );
+        assert!(
+            analysis
+                .derived_capabilities
+                .iter()
+                .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. })),
+            "{command}"
+        );
+        let footprint = tool
+            .invocation_footprint(&serde_json::json!({ "command": command }))
+            .expect("a valid command has a footprint");
+        assert!(
+            !footprint.write_resources.is_empty(),
+            "command following `$$` must claim write footprint: {command}"
+        );
+    }
+
+    // Splitting `$$` across a line continuation fails closed.
+    let continued = analyze_shell_command("echo $\\\n${x; rm -rf / # }");
+    assert_eq!(continued.severity, ApprovalSeverity::Critical);
+    assert!(continued.has_risk(|risk| matches!(risk, ShellRisk::AnalysisLimitReached)));
+
+    for benign in [
+        r"echo $$",
+        r#"echo "$${x}""#,
+        r#"echo "$$(echo hi)""#,
+        r"echo $$IFS",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(analysis.risks, [ShellRisk::Benign], "{benign}");
+    }
+
+    // `rm $$` removes a PID-named file (mutating) without flagging dynamic option expansion.
+    let rm_pid = analyze_shell_command("rm $$");
+    assert_eq!(rm_pid.risks, [ShellRisk::Benign]);
+    assert!(
+        rm_pid
+            .derived_capabilities
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
+    );
+}
+
 #[cfg(windows)] // The other systems have a sandbox and a shell.
 #[test]
 fn a_call_that_cannot_run_is_refused_before_the_user_is_asked() {
