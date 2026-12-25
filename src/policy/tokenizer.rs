@@ -5,6 +5,7 @@ mod parameter_split;
 
 use std::{iter::Peekable, mem, slice};
 
+use self::parameter_decode::{BraceMatch, find_matching_brace};
 pub(super) use self::{
     parameter_decode::{
         BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
@@ -63,6 +64,9 @@ pub(super) struct TokenizedStage {
     pub(super) ends_with_paren: bool,
     /// Files that the stage opens for writing, and descriptors that it copies.
     pub(super) output_files: Vec<ShellToken>,
+    /// Words such as `{name[1]}` in `{name[1]}>file`, which are not among the tokens. The shell
+    /// evaluates the subscript.
+    pub(super) named_descriptors: Vec<ShellToken>,
     /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
     /// reads `a &>file b` as `a & >file b`, so another command begins there.
     pub(super) ampersand_positions: Vec<usize>,
@@ -109,7 +113,7 @@ fn starts_var_expansion(chars: &[char], idx: usize) -> bool {
 /// Replace unquoted `$IFS` / `${IFS}` (including collapsed `${IFS…}` parameter expansions) with
 /// ASCII spaces so obfuscated commands like `rm${IFS}-rf${IFS}/` and `rm${IFS:- }-rf${IFS:- }/`
 /// can be recursively re-classified as `rm -rf /`.
-pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
+pub(super) fn expand_unquoted_ifs(stage: &PipelineStage, acc: &mut AnalysisAccumulator) -> String {
     let chars: Vec<char> = stage.text.chars().collect();
     let len = chars.len();
     let mut byte_offsets = Vec::with_capacity(len.saturating_add(1));
@@ -196,13 +200,10 @@ pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
         if starts_ifs_expansion(&chars, i) {
             out.push(' ');
             if chars.get(i + 1) == Some(&'{') {
-                i += 2;
-                while chars.get(i).is_some_and(|next| *next != '}') {
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
+                i = match find_matching_brace(&chars, i + 2, acc) {
+                    BraceMatch::Found(close) => close + 1,
+                    BraceMatch::Unclosed | BraceMatch::LimitReached => len,
+                };
             } else {
                 i += 4; // `$IFS`
             }
@@ -277,6 +278,27 @@ enum RedirectTarget {
     Other,
 }
 
+/// Tracks whether the current word matches Bash's unquoted `{name[…]}` named-fd syntax where
+/// quotes and expansions are permitted inside `[…]` (`{a["0"]}>`, `{a['0']}>`, `{a[$x]}>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BraceFdState {
+    #[default]
+    Start,
+    /// Saw unquoted `{` at byte 0 of the word; reading `name`.
+    Name,
+    /// Inside unquoted `[…]` subscript after `{name`; `bracket_depth >= 1`.
+    Subscript {
+        bracket_depth: usize,
+        param_depth: usize,
+    },
+    /// Saw matching unquoted `]` closing the subscript; expecting unquoted `}`.
+    AfterSubscript,
+    /// Saw unquoted `}` closing `{name[…]}` at the end of the word.
+    Complete,
+    /// Word cannot be a `{name[…]}` array named-fd descriptor.
+    Invalid,
+}
+
 /// Whether the current word ended an ANSI-C quote (`$'…'`) with a decoded NUL byte, so any
 /// further text in the same word is ambiguous across shells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -298,6 +320,7 @@ struct Tokenizer<'a> {
     is_quoted: bool,
     /// Whether an unquoted `{` is open in the word.
     in_braces: bool,
+    brace_fd: BraceFdState,
     ansi_nul_tail: AnsiNulTail,
     quote: Option<Quote>,
     substitution_depth: usize,
@@ -415,6 +438,9 @@ impl Tokenizer<'_> {
             ('$', Some('"')) => {}
             // A substitution is part of the word around it.
             ('$' | '<' | '>', Some('(')) => {
+                if !matches!(self.brace_fd, BraceFdState::Subscript { .. }) {
+                    self.brace_fd = BraceFdState::Invalid;
+                }
                 self.word.has_var_expansion = true;
                 self.word.has_unquoted_expansion = true;
                 self.substitution_depth += 1;
@@ -429,6 +455,9 @@ impl Tokenizer<'_> {
     }
 
     fn read_plain(&mut self, chars: &[char], i: usize, ch: char, next: Option<char>) {
+        if self.substitution_depth == 0 {
+            self.advance_brace_fd_plain(ch);
+        }
         if starts_ifs_expansion(chars, i) {
             self.word.has_unquoted_ifs = true;
             self.word.has_var_expansion = true;
@@ -445,6 +474,65 @@ impl Tokenizer<'_> {
             _ => {}
         }
         self.push(ch);
+    }
+
+    fn advance_brace_fd_plain(&mut self, ch: char) {
+        self.brace_fd = match (self.brace_fd, ch) {
+            (BraceFdState::Start, '{') => BraceFdState::Name,
+            (BraceFdState::Name, '[')
+                if self
+                    .word
+                    .text
+                    .strip_prefix('{')
+                    .is_some_and(is_variable_name) =>
+            {
+                BraceFdState::Subscript {
+                    bracket_depth: 1,
+                    param_depth: 0,
+                }
+            }
+            (BraceFdState::Name, ch) if ch.is_ascii_alphanumeric() || ch == '_' => {
+                BraceFdState::Name
+            }
+            (
+                BraceFdState::Subscript {
+                    bracket_depth,
+                    param_depth,
+                },
+                '{',
+            ) if self.word.text.ends_with('$') => BraceFdState::Subscript {
+                bracket_depth,
+                param_depth: param_depth.saturating_add(1),
+            },
+            (
+                BraceFdState::Subscript {
+                    bracket_depth,
+                    param_depth,
+                },
+                ch,
+            ) if param_depth > 0 => BraceFdState::Subscript {
+                bracket_depth,
+                param_depth: if ch == '}' {
+                    param_depth.saturating_sub(1)
+                } else {
+                    param_depth
+                },
+            },
+            (BraceFdState::Subscript { bracket_depth, .. }, '[') => BraceFdState::Subscript {
+                bracket_depth: bracket_depth.saturating_add(1),
+                param_depth: 0,
+            },
+            (BraceFdState::Subscript { bracket_depth, .. }, ']') if bracket_depth > 1 => {
+                BraceFdState::Subscript {
+                    bracket_depth: bracket_depth.saturating_sub(1),
+                    param_depth: 0,
+                }
+            }
+            (BraceFdState::Subscript { .. }, ']') => BraceFdState::AfterSubscript,
+            (state @ BraceFdState::Subscript { .. }, _) => state,
+            (BraceFdState::AfterSubscript, '}') => BraceFdState::Complete,
+            _ => BraceFdState::Invalid,
+        };
     }
 
     fn read_paren(&mut self, ch: char) {
@@ -481,16 +569,17 @@ impl Tokenizer<'_> {
 
     /// Read the operator that `rest` begins with. The next word is its target.
     fn read_redirect(&mut self, rest: &[char]) -> usize {
-        // `2>` and `{fd}>` name the descriptor of the redirection.
+        // `2>`, `{fd}>`, and `{a[0]}>` (including quoted/expanded subscripts like `{a["0"]}>`)
+        // name the descriptor of the redirection.
         let text = self.word.text.as_str();
-        let is_descriptor = !self.is_quoted
-            && self.array != Some(ArrayPart::End)
-            && (text.chars().all(|ch| ch.is_ascii_digit())
-                || text
-                    .strip_prefix('{')
-                    .and_then(|name| name.strip_suffix('}'))
-                    .is_some_and(is_variable_name));
+        let is_descriptor = self.array != Some(ArrayPart::End)
+            && ((!self.is_quoted && is_redirect_fd_word(text))
+                || self.brace_fd == BraceFdState::Complete);
         if is_descriptor {
+            let word = mem::take(&mut self.word);
+            if word.text.contains('[') {
+                self.stage.named_descriptors.push(word);
+            }
             self.drop_word();
         } else {
             self.end_word();
@@ -531,6 +620,9 @@ impl Tokenizer<'_> {
     }
 
     fn push_quoted_text(&mut self) {
+        if !matches!(self.brace_fd, BraceFdState::Subscript { .. }) {
+            self.brace_fd = BraceFdState::Invalid;
+        }
         self.in_word = true;
         self.is_quoted = true;
     }
@@ -540,6 +632,7 @@ impl Tokenizer<'_> {
         self.in_word = false;
         self.is_quoted = false;
         self.in_braces = false;
+        self.brace_fd = BraceFdState::Start;
         self.ansi_nul_tail = AnsiNulTail::None;
     }
 
@@ -578,6 +671,29 @@ impl Tokenizer<'_> {
     }
 }
 
+/// Whether `word` is an unquoted redirection file descriptor (`2`, `{fd}`, or `{arr[idx]}`).
+fn is_redirect_fd_word(word: &str) -> bool {
+    if word.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    let Some(inner) = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if is_variable_name(inner) {
+        return true;
+    }
+    let name_end = inner
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = inner.get(..name_end).unwrap_or_default();
+    let rest = inner.get(name_end..).unwrap_or_default();
+    is_variable_name(name) && rest.starts_with('[') && rest.ends_with(']')
+}
+
 /// Result of decoding one escape sequence inside `$'…'`.
 enum AnsiEscape {
     Char(char),
@@ -612,15 +728,15 @@ fn split_ansi_quote(rest: &[char]) -> (&[char], usize) {
 }
 
 /// Result of decoding one `$'…'` ANSI-C quote body.
-pub(super) struct AnsiQuoteResult {
-    pub(super) consumed: usize,
-    pub(super) has_ambiguous: bool,
+pub(crate) struct AnsiQuoteResult {
+    pub(crate) consumed: usize,
+    pub(crate) has_ambiguous: bool,
     /// Whether decoding stopped at a NUL byte with no further characters inside `$'…'`.
-    pub(super) ended_with_nul: bool,
+    pub(crate) ended_with_nul: bool,
 }
 
 /// Decode the text of `$'…'` up to the closing quote (or first decoded NUL byte).
-fn read_ansi_quote(rest: &[char], text: &mut String) -> AnsiQuoteResult {
+pub(crate) fn read_ansi_quote(rest: &[char], text: &mut String) -> AnsiQuoteResult {
     let (body, consumed) = split_ansi_quote(rest);
     let mut chars = body.iter().peekable();
     let mut has_ambiguous = false;
@@ -800,119 +916,4 @@ fn read_ansi_escape(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ansi_c_escapes_match_bash_decoding() {
-        for (input, expected_text, expected_ambiguous) in [
-            (
-                r#"$'\a\b\e\E\f\n\r\t\v\\\'\"\?'"#,
-                "\x07\x08\x1b\x1b\x0c\n\r\t\x0b\\'\"?",
-                false,
-            ),
-            (r"$'\cA\ca\c?\c\\\c\\x'", "\x01\x01\x7f\x1c\x1cx", false),
-            (r"$'\c\''", "\x1c'", true),
-            (r"$'rm\c\x00safe'", "rm\x1cx00safe", true),
-            (r"$'rm\c-@safe'", "rm\r@safe", true),
-            (r"$'rm\C-@safe'", r"rm\C-@safe", true),
-            (r"$'rm\C@safe'", r"rm\C@safe", true),
-            (r"$'rm\M-a'", r"rm\M-a", true),
-            (r"$'\c2\c-'", "\x12\r", true),
-            (r"$'\x\u\U\z\c'", r"\x\u\U\z\c", true),
-            (r"$'r\m'", r"r\m", true),
-            (r"$'rm\xzafe'", r"rm\xzafe", true),
-            (r"$'rm\uzafe'", r"rm\uzafe", true),
-            (r"$'rm\Uzafe'", r"rm\Uzafe", true),
-            (r"$'rm\c'", r"rm\c", true),
-            (r"$'\562\555'", "rm", true),
-            (r"$'rm\x00safe'", "rm", true),
-            (r"$'rm\0safe'", "rm", true),
-            (r"$'rm\400safe'", "rm", true),
-            (r"$'rm\c@safe'", "rm", true),
-            (r"$'rm\c safe'", "rm", true),
-            (r"$'r\x00junk'm", "rm", true),
-            (r"$'\0'", "", false),
-            (r"$'\000'", "", false),
-            (r"$'\x00'", "", false),
-            (r"$'\u0000'", "", false),
-            (r"$'\U00000000'", "", false),
-            (r"$'\c@'", "", false),
-            (r"$'\400'", "", true),
-            (r"$'\0'rm", "rm", true),
-            (r"$'rm\0'safe", "rmsafe", true),
-            (r"rm$'\0'safe", "rmsafe", true),
-        ] {
-            let stage = tokenize_command(input);
-            assert_eq!(stage.tokens.len(), 1, "{input}");
-            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
-            assert_eq!(
-                stage.has_ambiguous_ansi_escape, expected_ambiguous,
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn ansi_c_braced_hex_escapes_match_bash_decoding() {
-        for (input, expected_text) in [
-            (r"$'\x{72}\x{6d}'", "rm"),
-            (r"$'rm\x{00}safe'", "rm"),
-            (r"$'rm\x{100}safe'", "rm"),
-            (r"$'rm\x{}safe'", "rm"),
-            (r"$'rm\x{safe'", "rm"),
-            (r"$'\x{100000000000000000072}\x{6d}'", "rm"),
-            (r"$'\x{100000000000000000000}safe'", ""),
-            (r"$'rm\x{100000000000000000000}safe'", "rm"),
-            (r"$'\x{2d}rf'", "-rf"),
-            (r"$'\x{72g}a'", "rg}a"),
-            (r"$'\x{72\x{6d}'", "rm"),
-            (r"$'r\x{00}junk'm", "rm"),
-        ] {
-            let stage = tokenize_command(input);
-            assert_eq!(stage.tokens.len(), 1, "{input}");
-            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
-            assert!(stage.has_ambiguous_ansi_escape, "{input}");
-        }
-    }
-
-    #[test]
-    fn ansi_c_high_unicode_escapes_match_bash_empty_decoding() {
-        for (input, expected_text) in [
-            (r"$'r\UFFFFFFFFm'", "rm"),
-            (r"$'r\U80000000m'", "rm"),
-            (r"$'t\UFFFFFFFFouch'", "touch"),
-            (r"$'r\uD800m'", "r\u{FFFD}m"),
-            (r"$'r\uDFFFm'", "r\u{FFFD}m"),
-            (r"$'r\U00110000m'", "r\u{FFFD}m"),
-            (r"$'r\U7FFFFFFFm'", "r\u{FFFD}m"),
-        ] {
-            let stage = tokenize_command(input);
-            assert_eq!(stage.tokens.len(), 1, "{input}");
-            assert_eq!(stage.tokens[0].text, expected_text, "{input}");
-            assert!(stage.has_ambiguous_ansi_escape, "{input}");
-        }
-    }
-
-    #[test]
-    fn parameter_expansion_decoding_unquotes_single_double_and_ansi_c_words() {
-        let mut acc = AnalysisAccumulator::default();
-        for (raw, expected_decoded, expected_ambiguous) in [
-            (r"${x:-'$(rm -rf /)'}", "x:-$(rm -rf /)", false),
-            (r"${x:-'`rm -rf /`'}", "x:-`rm -rf /`", false),
-            (r"${x:-$'a[$(rm -rf /)]'}", "x:-a[$(rm -rf /)]", false),
-            (r"${x:-$'a[\x24(rm -rf /)]'}", "x:-a[$(rm -rf /)]", false),
-            (
-                r"${x:-$'a[\UFFFFFFFF$(rm -rf /)]'}",
-                "x:-a[$(rm -rf /)]",
-                true,
-            ),
-            (r#"${x:-"\$(rm -rf /)"}"#, "x:-$(rm -rf /)", false),
-            (r"${x:-'default'}", "x:-default", false),
-        ] {
-            let (decoded, ambiguous) = decode_parameter_expansion(raw, &mut acc);
-            assert_eq!(decoded, expected_decoded, "{raw}");
-            assert_eq!(ambiguous, expected_ambiguous, "{raw}");
-        }
-    }
-}
+mod tests;

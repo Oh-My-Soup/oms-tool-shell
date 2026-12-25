@@ -79,13 +79,28 @@ fn is_assignment_target(lhs: &str) -> bool {
     is_variable_name(name)
 }
 
-/// Whether `word` is a redirection file descriptor (`2` or `{fd}`) immediately before `<` or `>`.
+/// Whether `word` is a redirection file descriptor (`2`, `{fd}`, or `{a[0]}`) immediately before
+/// `<` or `>`.
 fn is_redirection_descriptor(word: &str) -> bool {
-    (!word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()))
-        || word
-            .strip_prefix('{')
-            .and_then(|rest| rest.strip_suffix('}'))
-            .is_some_and(is_variable_name)
+    if !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let Some(inner) = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if is_variable_name(inner) {
+        return true;
+    }
+    let name_end = inner
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let name = inner.get(..name_end).unwrap_or_default();
+    let rest = inner.get(name_end..).unwrap_or_default();
+    is_variable_name(name) && rest.starts_with('[') && rest.ends_with(']')
 }
 
 /// Whether `=` or `+=` begins `chars`, which can contain continued lines.
@@ -135,7 +150,7 @@ impl Scanner<'_> {
         if self.is_in_array {
             return;
         }
-        let next = self.peek(1);
+        let next = self.peek_after_continuations(1);
         match ch {
             ' ' | '\t' => self.finish_assignment_word(),
             '#' if self.is_word_start => self.finish_assignment_word(),
@@ -143,7 +158,10 @@ impl Scanner<'_> {
             '&' if next != Some('>') => {}
             '(' | ')' => self.assignment_tracker.reset(),
             '<' | '>' if next == Some('(') => self.begin_assignment_word(),
-            '<' if next == Some('<') && self.peek(2) != Some('<') && !self.is_in_arithmetic() => {
+            '<' if next == Some('<')
+                && !self.is_here_string_start()
+                && !self.is_in_arithmetic() =>
+            {
                 // `open_here_document` consumes `<<[-]` and its delimiter directly.
                 if let AssignmentState::InWord {
                     start_stage_len,
@@ -463,14 +481,14 @@ impl Scanner<'_> {
         }
         match ch {
             '\'' | '"' => self.open_quote(ch),
-            '$' if self.peek(1) == Some('\'') => self.open_ansi_quote(),
-            '$' if self.peek(1) == Some('[') => {
+            '$' if self.peek_after_continuations(1) == Some('\'') => self.open_ansi_quote(),
+            '$' if self.peek_after_continuations(1) == Some('[') => {
                 self.scan.has_unclear_end = true;
-                self.take(2);
+                self.take_continued_pair();
             }
-            '<' | '>' if self.peek(1) == Some('(') => {
+            '<' | '>' if self.peek_after_continuations(1) == Some('(') => {
                 self.scan.has_unclear_end = true;
-                self.open_substitution(2);
+                self.open_substitution();
             }
             ' ' | '\t' => {
                 self.is_word_start = true;
