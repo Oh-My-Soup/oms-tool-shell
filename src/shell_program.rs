@@ -37,9 +37,27 @@ pub(crate) fn find(configured: Option<&Path>, workspace: &Path) -> Result<PathBu
 /// its name.
 const MAX_WINDOWS_COMMAND_LENGTH: usize = 32_000;
 
+/// Longest single argument that Linux passes to a program, without the closing NUL byte.
+const MAX_LINUX_ARGUMENT_BYTES: usize = 128 * 1024 - 1;
+
 /// Refuse a command that this system cannot pass to a program.
 pub(crate) fn check_length(command: &str) -> Result<(), String> {
+    if cfg!(target_os = "linux") {
+        return check_linux_length(command);
+    }
+
     check_length_on(command, cfg!(windows))
+}
+
+fn check_linux_length(command: &str) -> Result<(), String> {
+    let length = command.len();
+    if length > MAX_LINUX_ARGUMENT_BYTES {
+        return Err(format!(
+            "the command has {length} bytes, but Linux passes at most {MAX_LINUX_ARGUMENT_BYTES} to a program. Write it to a script file and run that."
+        ));
+    }
+
+    Ok(())
 }
 
 fn check_length_on(command: &str, windows: bool) -> Result<(), String> {
@@ -112,6 +130,27 @@ mod tests {
         let longer = format!("{longest}x");
         assert!(check_length_on(&longer, true).is_err());
         assert_eq!(check_length_on(&longer, false), Ok(()));
+    }
+
+    #[test]
+    fn a_command_that_linux_cannot_pass_on_is_refused() {
+        let longest = "x".repeat(MAX_LINUX_ARGUMENT_BYTES);
+        assert_eq!(check_linux_length(&longest), Ok(()));
+        assert!(check_linux_length(&format!("{longest}x")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_longest_command_starts_on_linux() {
+        let run = |length: usize| {
+            let command = format!("exit 7{}", " ".repeat(length - "exit 7".len()));
+            std::process::Command::new("/bin/sh")
+                .args(ShellInvocation::new(&command).args)
+                .status()
+        };
+        let longest = run(MAX_LINUX_ARGUMENT_BYTES).unwrap();
+        assert_eq!(longest.code(), Some(7));
+        assert!(run(MAX_LINUX_ARGUMENT_BYTES + 1).is_err());
     }
 
     #[cfg(unix)] // Windows has no shell of its own.

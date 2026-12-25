@@ -2,19 +2,24 @@
 
 mod assignments;
 
-pub(super) use self::assignments::inspect_raw_array_subscript;
+use std::slice;
+
 use self::assignments::{
-    inspect_array_elements, inspect_assignment_token, inspect_subscript_slice,
-    inspect_subscript_token, inspect_value_slice, try_inspect_complex_array_assignment,
+    inspect_array_elements, inspect_assignment_token, inspect_declared_assignments,
+    inspect_env_assignments, inspect_subscript_slice, inspect_value_slice,
+    try_inspect_complex_array_assignment,
+};
+pub(super) use self::assignments::{
+    raw_subscript_texts, subscript_slice_texts, subscript_token_texts,
 };
 use super::{
-    analysis::analyze_recursive,
+    analysis::{analyze_expansions, analyze_recursive},
     destructive::{inspect_destructive_command, inspect_output_file, is_mutating_command},
     git_command::{embedded_commands, has_hidden_setting},
     host_system::HostSystem,
     inline_code::{
-        ShellCodeArg, find_inline_code, find_shell_c_payload, find_su_command_payload,
-        short_flag_cluster,
+        ShellCodeArg, find_inline_code, find_shell_c_payload, script_commands, short_flag_cluster,
+        su_commands, trap_command,
     },
     launcher::{
         begins_with_named_group, env_split_string, find_program, is_foreign_shell,
@@ -59,7 +64,7 @@ pub(super) fn analyze_simple_command(
             },
             "detected unquoted `$IFS`/`${IFS}` word-splitting obfuscation",
         );
-        let expanded = expand_unquoted_ifs(raw_stage);
+        let expanded = expand_unquoted_ifs(raw_stage, acc);
         if expanded != raw_stage.text {
             analyze_recursive(&expanded, PayloadSource::Input, depth + 1, acc);
         }
@@ -70,6 +75,7 @@ pub(super) fn analyze_simple_command(
         // `>&'$(command)'` runs the command in spite of the quotes.
         inspect_subscript_slice(file, 0, file.text.len(), depth, acc);
     }
+    inspect_subscripts(&tokenized.named_descriptors, depth, acc);
     for input in &tokenized.here_strings {
         analyze_recursive(&input.text, PayloadSource::Input, depth + 1, acc);
         inspect_value_slice(input, 0, input.text.len(), None, depth, acc);
@@ -152,7 +158,7 @@ fn analyze_words(
             );
         }
         // The first operand of a `[[` on the line before.
-        inspect_subscript_token(shell_token, depth, acc);
+        inspect_subscripts(slice::from_ref(shell_token), depth, acc);
         // `[` is a program of its own.
         acc.has_case |= token == "case";
         let is_case_pattern = can_be_pattern && args.is_empty();
@@ -190,7 +196,7 @@ fn analyze_words(
             );
             // `su user -c 'command'`, `su -lc 'command'`, `su me --command='command'`
             if matches!(bin, "su" | "runuser") {
-                if let Some(code) = find_su_command_payload(args) {
+                for code in su_commands(args) {
                     analyze_recursive(code, PayloadSource::Commands, depth + 1, acc);
                 }
             }
@@ -214,11 +220,7 @@ fn analyze_words(
                 "detected `env` launcher wrapper",
             );
             let variables = shell_tokens.get(idx + 1..next_idx).unwrap_or_default();
-            for var_token in variables {
-                if let Some((name, value)) = split_assignment(&var_token.text) {
-                    inspect_assignment_token(var_token, name, value, depth, acc);
-                }
-            }
+            inspect_env_assignments(variables, depth, acc);
             idx = next_idx;
             continue;
         }
@@ -381,13 +383,13 @@ fn inspect_command_text(
             }
         }
         "trap" => {
-            if let Some(code) = args.iter().find(|arg| !arg.starts_with('-')) {
+            if let Some(code) = trap_command(args) {
                 analyze(code, acc);
             }
         }
         "script" => {
-            if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
-                analyze(code, acc);
+            for code in script_commands(args) {
+                analyze(&code, acc);
             }
         }
         // They join their arguments and run the text in a shell, on this or another computer.
@@ -421,39 +423,52 @@ fn inspect_command_text(
                     "detected a Git setting from the environment, which can name a command",
                 );
             }
-            for code in embedded_commands(args) {
-                analyze_recursive(&code, PayloadSource::Input, depth + 1, acc);
+            for (code, source) in embedded_commands(args) {
+                analyze_recursive(&code, source, depth + 1, acc);
             }
             return false;
         }
-        // They run the command in a subscript such as `a[$(command)]`, even if quotes protect it.
-        "[" | "[[" | "declare" | "export" | "let" | "local" | "mapfile" | "printf" | "read"
-        | "readarray" | "readonly" | "test" | "typeset" | "unset" | "wait" => {
-            for arg in shell_args {
-                inspect_subscript_token(arg, depth, acc);
-            }
+        _ if evaluates_subscripts(bin) => {
+            inspect_subscripts(shell_args, depth, acc);
             if matches!(bin, "declare" | "export" | "local" | "readonly" | "typeset") {
-                for (arg_idx, arg) in shell_args.iter().enumerate() {
-                    if let Some((name, value)) = split_assignment(&arg.text) {
-                        inspect_assignment_token(arg, name, value, depth, acc);
-                        if value.is_empty()
-                            && shell_args
-                                .get(arg_idx.saturating_add(1))
-                                .is_some_and(|next| next.paren == ParenOperator::ArrayOpen)
-                        {
-                            let elements = shell_args
-                                .get(arg_idx.saturating_add(2)..)
-                                .unwrap_or_default();
-                            inspect_array_elements(elements, depth, acc);
-                        }
-                    }
-                }
+                inspect_declared_assignments(shell_args, depth, acc);
             }
             return false;
         }
         _ => return false,
     }
     true
+}
+
+/// Whether the builtin runs the command in a subscript such as `a[$(command)]` among its arguments,
+/// even if quotes protect it.
+pub(super) fn evaluates_subscripts(bin: &str) -> bool {
+    matches!(
+        bin,
+        "[" | "[["
+            | "declare"
+            | "export"
+            | "let"
+            | "local"
+            | "mapfile"
+            | "printf"
+            | "read"
+            | "readarray"
+            | "readonly"
+            | "test"
+            | "typeset"
+            | "unset"
+            | "wait"
+    )
+}
+
+/// Analyze the substitutions in the subscripts of the words.
+fn inspect_subscripts(words: &[ShellToken], depth: usize, acc: &mut AnalysisAccumulator) {
+    for word in words {
+        for text in subscript_token_texts(word, acc) {
+            analyze_expansions(&text, depth + 1, acc);
+        }
+    }
 }
 
 /// Report an alias that hides `rm` or `dd` behind another name. Their arguments come when the alias

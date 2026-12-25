@@ -30,8 +30,8 @@ const MAX_PATTERN_WALK_DEPTH: usize = 6;
 pub enum BashPatternApproval {
     /// Refuse matching commands unconditionally before process spawn.
     Deny,
-    /// Require an explicit interactive approval prompt for matching commands (refused fail-closed
-    /// when `automatic_approval` is enabled).
+    /// Refuse matching commands before process spawn as well, and tell the user to run them. A tool
+    /// cannot ask about a single command, so it cannot run one that needs a confirmation.
     Prompt,
 }
 
@@ -100,7 +100,7 @@ impl BashPatternPolicy {
             return BashPatternDecision::Unmatched;
         }
 
-        let (segments, depth_exceeded) = extract_restriction_segments(command);
+        let (segments, is_incomplete) = extract_restriction_segments(command);
 
         // 1. `deny` rules ALWAYS take precedence across the full command and every simple command.
         if let Some((pattern, segment)) = find_restriction_match(
@@ -115,7 +115,7 @@ impl BashPatternPolicy {
             };
         }
 
-        if depth_exceeded {
+        if is_incomplete {
             if rules
                 .iter()
                 .any(|rule| rule.approval == BashPatternApproval::Deny)
@@ -136,8 +136,7 @@ impl BashPatternPolicy {
             }
         }
 
-        // 2. `prompt` rules elevate the command for interactive confirmation (and fail closed
-        //    under `automatic_approval`).
+        // 2. `prompt` rules, whose commands the user has to run.
         if let Some((pattern, segment)) = find_restriction_match(
             &normalized_full,
             &segments,
@@ -163,7 +162,7 @@ pub enum BashPatternDecision {
         rule_pattern: String,
         matched_segment: String,
     },
-    /// Command matched a `prompt` rule and requires explicit interactive approval.
+    /// Command matched a `prompt` rule, so only the user may run it.
     Prompt {
         rule_pattern: String,
         matched_segment: String,
@@ -270,7 +269,7 @@ fn extract_restriction_segments(command: &str) -> (Vec<String>, bool) {
         ControlFlow::Continue(())
     });
 
-    (segments, outcome.depth_exceeded)
+    (segments, outcome.is_incomplete)
 }
 
 fn find_restriction_match(

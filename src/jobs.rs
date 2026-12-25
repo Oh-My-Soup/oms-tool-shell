@@ -2,6 +2,7 @@
 //! live bounded stdout/stderr streaming (`ToolProgress` compatible), spill artifacts
 //! (`OutputSink`), and `PipeStreams` (`proc://<id>/streams`) snapshots.
 
+mod exit_drain;
 mod probes;
 mod runner;
 mod types;
@@ -26,9 +27,12 @@ use self::runner::{
     finish_foreground, service_artifact_id, spawn_named_service_task,
     spawn_promoted_background_task, spawn_stream_reader, wait_readers,
 };
-pub(crate) use self::types::{
-    ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, StreamingProcessOutcome,
-    WaitJobState,
+pub(crate) use self::{
+    exit_drain::{DrainStep, ExitDrain},
+    types::{
+        ForegroundOrBackground, ManagedProcess, ProcessLaunchSpec, StreamingProcessOutcome,
+        WaitJobState,
+    },
 };
 pub use self::{
     probes::{
@@ -43,7 +47,7 @@ pub use self::{
 use crate::{
     output_sink::{OutputSinkConfig, OutputSummary},
     pipe_streams::{PipeStreams, PipeStreamsSnapshot},
-    session::{CapturedSessionState, SessionStateCapture},
+    session::SessionStateCapture,
 };
 
 /// Scoped key isolating jobs and named services by typed `(SessionId, BranchId, job_id)`.
@@ -398,17 +402,8 @@ impl ShellJobController {
         name: &str,
     ) -> Result<(), SdkError> {
         validate_service_name(name)?;
-        self.ensure_capacity()?;
         let key = JobKey::new(session_id, branch_id, name);
-        if lock_jobs(&self.jobs)
-            .get(&key)
-            .is_some_and(|existing| existing.snapshot.status.is_active())
-        {
-            return Err(SdkError::InvalidArgument(format!(
-                "named service `{name}` is already running"
-            )));
-        }
-        Ok(())
+        self.check_can_start(&lock_jobs(&self.jobs), &key)
     }
 
     /// Execute `process` with live streaming capture, `OutputSink` middle-elision/spill,
@@ -422,8 +417,7 @@ impl ShellJobController {
         mut cancel: CancelSignal,
         progress: Option<ProgressReporter>,
     ) -> Result<ForegroundOrBackground, SdkError> {
-        let instance_id = self.next_job_seq.fetch_add(1, Ordering::Relaxed);
-        let job_id = format!("job-{instance_id}");
+        let (instance_id, job_id) = self.next_job_id(spec.session_id, spec.branch_id);
         if spec.sink_config.artifact_id.is_none() {
             spec.sink_config.artifact_id = Some(job_id.clone());
         }
@@ -457,7 +451,6 @@ impl ShellJobController {
         let overall_deadline = started_instant + spec.timeout;
         let auto_bg_deadline = spec
             .auto_background_after
-            .or(self.config.default_auto_background_after)
             .filter(|window| *window < spec.timeout)
             .map(|window| started_instant + window);
 
@@ -537,11 +530,6 @@ impl ShellJobController {
 
         match stop_reason {
             LoopStop::PromoteToBackground => {
-                if let Err(err) = self.ensure_capacity() {
-                    drop(process.kill_and_reap().await);
-                    abort_readers(stdout_reader, stderr_reader);
-                    return Err(err);
-                }
                 let key = JobKey::new(spec.session_id, spec.branch_id, job_id.clone());
                 let (job_cancel_tx, job_cancel_rx) = watch::channel(false);
                 let live_preview = buffers.combined.preview();
@@ -562,22 +550,25 @@ impl ShellJobController {
                     output_summary: None,
                     artifact: None,
                     started_at_ms,
+                    output_incomplete: false,
                     ended_at_ms: None,
                     last_event_seq: 0,
                 };
-                self.insert_job(
-                    key.clone(),
-                    JobRecord {
-                        instance_id,
-                        snapshot: snapshot.clone(),
-                        streams: handles.streams.clone(),
-                        cancel_tx: Some(job_cancel_tx),
-                        sink_preview: Arc::clone(&preview),
-                        readiness_notify: Arc::new(Notify::new()),
-                        initial_readiness_awaited_by_start: false,
-                        reported_event_seq: 0,
-                    },
-                );
+                let record = JobRecord {
+                    instance_id,
+                    snapshot: snapshot.clone(),
+                    streams: handles.streams.clone(),
+                    cancel_tx: Some(job_cancel_tx),
+                    sink_preview: Arc::clone(&preview),
+                    readiness_notify: Arc::new(Notify::new()),
+                    initial_readiness_awaited_by_start: false,
+                    reported_event_seq: 0,
+                };
+                if let Err(err) = self.insert_job(key.clone(), record) {
+                    drop(process.kill_and_reap().await);
+                    abort_readers(stdout_reader, stderr_reader);
+                    return Err(err);
+                }
 
                 // Pass `Weak<Self>` (NOT strong `Arc`) so dropping `ShellJobController` triggers
                 // `Drop` and cancels active background tasks cleanly! Also move `state_capture`
@@ -639,12 +630,7 @@ impl ShellJobController {
                 }
                 // Read any captured persistent session state BEFORE `process` (and its sandbox
                 // `TempDir`) or `state_capture` (`TempPath`) is dropped!
-                let captured_state = state_capture.as_ref().and_then(|capture| {
-                    capture.read_bounded().map(|raw| CapturedSessionState {
-                        raw,
-                        nonce: capture.nonce().to_owned(),
-                    })
-                });
+                let captured_state = state_capture.as_ref().and_then(SessionStateCapture::read);
                 drop(process);
                 drop(state_capture);
                 buffers.finish_redactors(&handles);
@@ -782,24 +768,27 @@ impl ShellJobController {
             output_summary: None,
             artifact: None,
             started_at_ms: self.clock.now_unix_ms(),
+            output_incomplete: false,
             ended_at_ms: None,
             last_event_seq: 0,
         };
 
         let wait_for_readiness = readiness.is_some();
-        self.insert_job(
-            key.clone(),
-            JobRecord {
-                instance_id,
-                snapshot: initial_snapshot.clone(),
-                streams: handles.streams.clone(),
-                cancel_tx: Some(service_cancel_tx),
-                sink_preview: Arc::clone(&preview),
-                readiness_notify: Arc::clone(&readiness_notify),
-                initial_readiness_awaited_by_start: wait_for_readiness,
-                reported_event_seq: 0,
-            },
-        );
+        let record = JobRecord {
+            instance_id,
+            snapshot: initial_snapshot.clone(),
+            streams: handles.streams.clone(),
+            cancel_tx: Some(service_cancel_tx),
+            sink_preview: Arc::clone(&preview),
+            readiness_notify: Arc::clone(&readiness_notify),
+            initial_readiness_awaited_by_start: wait_for_readiness,
+            reported_event_seq: 0,
+        };
+        if let Err(err) = self.insert_job(key.clone(), record) {
+            drop(process.kill_and_reap().await);
+            abort_readers(stdout_reader, stderr_reader);
+            return Err(err);
+        }
         // Pass `Weak<Self>` (NOT strong `Arc`) so dropping `ShellJobController` tears down
         // active named services (even those without `max_lifetime`) without reference cycles!
         spawn_named_service_task(
@@ -852,9 +841,27 @@ impl ShellJobController {
             .unwrap_or(initial_snapshot))
     }
 
-    fn ensure_capacity(&self) -> Result<(), SdkError> {
-        let guard = lock_jobs(&self.jobs);
-        let active_count = guard
+    /// Number and name for a command that may go on as a job. A service can already have such a
+    /// name, and tracking the job must not replace it.
+    fn next_job_id(&self, session_id: SessionId, branch_id: BranchId) -> (u64, String) {
+        loop {
+            let instance_id = self.next_job_seq.fetch_add(1, Ordering::Relaxed);
+            let job_id = format!("job-{instance_id}");
+            let key = JobKey::new(session_id, branch_id, job_id.clone());
+            if !lock_jobs(&self.jobs).contains_key(&key) {
+                return (instance_id, job_id);
+            }
+        }
+    }
+
+    /// Whether a job can start under `key`: there is room for one more, and no running job has the
+    /// same key.
+    fn check_can_start(
+        &self,
+        jobs: &BTreeMap<JobKey, JobRecord>,
+        key: &JobKey,
+    ) -> Result<(), SdkError> {
+        let active_count = jobs
             .values()
             .filter(|rec| rec.snapshot.status.is_active())
             .count();
@@ -864,15 +871,30 @@ impl ShellJobController {
                 self.config.max_concurrent_jobs
             )));
         }
+
+        let is_running = jobs
+            .get(key)
+            .is_some_and(|existing| existing.snapshot.status.is_active());
+        if is_running {
+            return Err(SdkError::InvalidArgument(format!(
+                "named service `{}` is already running",
+                key.job
+            )));
+        }
+
         Ok(())
     }
 
-    fn insert_job(&self, key: JobKey, record: JobRecord) {
+    /// Track a started job. Checks again whether it can start, because another call may have
+    /// started one since the check before the spawn.
+    fn insert_job(&self, key: JobKey, record: JobRecord) -> Result<(), SdkError> {
         let mut guard = lock_jobs(&self.jobs);
+        self.check_can_start(&guard, &key)?;
         guard.insert(key, record);
         self.evict_excess_completed(&mut guard);
         drop(guard);
         self.bump_change();
+        Ok(())
     }
 
     pub(super) fn set_readiness(
@@ -908,6 +930,7 @@ impl ShellJobController {
         key: &JobKey,
         instance_id: u64,
         status: JobStatus,
+        output_incomplete: bool,
         summary: OutputSummary,
         artifact: Option<ToolArtifact>,
     ) {
@@ -915,6 +938,7 @@ impl ShellJobController {
         if let Some(record) = guard.get_mut(key) {
             if record.instance_id == instance_id {
                 record.snapshot.status = status;
+                record.snapshot.output_incomplete = output_incomplete;
                 record.snapshot.ended_at_ms = Some(self.clock.now_unix_ms());
                 record.snapshot.last_event_seq = self.next_event_seq();
                 record
@@ -988,4 +1012,77 @@ fn lock_jobs(
 
 pub(super) fn lock_str(mutex: &Mutex<String>) -> MutexGuard<'_, String> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running_service(name: &str) -> (JobKey, JobRecord) {
+        let (session, branch) = (SessionId::initial(), BranchId::initial());
+        let streams = PipeStreams::new(name, 1024);
+        let snapshot = ShellJobSnapshot {
+            job_id: name.to_owned(),
+            session_id: session,
+            branch_id: branch,
+            kind: JobKind::NamedService {
+                name: name.to_owned(),
+            },
+            command: "serve".to_owned(),
+            cwd: PathBuf::new(),
+            pid: None,
+            status: JobStatus::Running,
+            readiness: ServiceReadinessStatus::NotConfigured,
+            streams_uri: streams.uri(),
+            artifact_uri: None,
+            output_preview: String::new(),
+            output_summary: None,
+            artifact: None,
+            started_at_ms: 0,
+            output_incomplete: false,
+            ended_at_ms: None,
+            last_event_seq: 0,
+        };
+        let record = JobRecord {
+            instance_id: 1,
+            snapshot,
+            streams,
+            cancel_tx: None,
+            sink_preview: Arc::new(Mutex::new(String::new())),
+            readiness_notify: Arc::new(Notify::new()),
+            initial_readiness_awaited_by_start: false,
+            reported_event_seq: 0,
+        };
+        (JobKey::new(session, branch, name), record)
+    }
+
+    /// Two calls can both pass the check before the spawn, so tracking the job must decide.
+    #[test]
+    fn a_job_that_lost_the_race_to_start_is_not_tracked() {
+        let controller = ShellJobController::new(JobControllerConfig {
+            max_concurrent_jobs: 2,
+            ..JobControllerConfig::default()
+        });
+        let insert = |name: &str| {
+            let (key, record) = running_service(name);
+            controller.insert_job(key, record)
+        };
+
+        assert!(insert("api").is_ok());
+        assert!(insert("api").is_err(), "the name is in use");
+        assert!(insert("db").is_ok());
+        assert!(insert("cache").is_err(), "there is no room for a third job");
+    }
+
+    #[test]
+    fn a_command_never_gets_the_name_of_a_service() {
+        let controller = ShellJobController::new(JobControllerConfig::default());
+        let (session, branch) = (SessionId::initial(), BranchId::initial());
+        let (first, _) = controller.next_job_id(session, branch);
+        let taken = format!("job-{}", first.saturating_add(1));
+        let (key, record) = running_service(&taken);
+        assert!(controller.insert_job(key, record).is_ok());
+
+        assert_ne!(controller.next_job_id(session, branch).1, taken);
+    }
 }

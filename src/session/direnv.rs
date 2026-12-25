@@ -14,7 +14,9 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt, fs, io,
+    fmt, fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -314,9 +316,7 @@ pub fn parse_declarative_envrc(
                     )));
                 }
                 set.remove(token);
-                if unset_set.len() < MAX_DIRENV_VARS {
-                    unset_set.insert(token.to_owned());
-                }
+                unset_set.insert(token.to_owned());
             }
             continue;
         }
@@ -385,6 +385,8 @@ fn parse_declarative_value(
         return Ok(inner.to_owned());
     }
     if let Some(after_open) = trimmed.strip_prefix('"') {
+        // The shell keeps a backslash before a letter. Only the `.env` format has such escapes.
+        let has_letter_escapes = source_file.file_name().is_some_and(|name| name == ".env");
         let mut out = String::with_capacity(after_open.len());
         let mut chars = after_open.chars().peekable();
         let mut closed = false;
@@ -402,10 +404,10 @@ fn parse_declarative_value(
                         )));
                     };
                     match next {
-                        'n' => out.push('\n'),
-                        't' => out.push('\t'),
-                        'r' => out.push('\r'),
-                        '\\' | '"' | '$' => out.push(next),
+                        'n' if has_letter_escapes => out.push('\n'),
+                        't' if has_letter_escapes => out.push('\t'),
+                        'r' if has_letter_escapes => out.push('\r'),
+                        '\\' | '"' | '$' | '`' => out.push(next),
                         other => {
                             out.push('\\');
                             out.push(other);
@@ -562,7 +564,7 @@ impl DirenvPreflight {
         caller_timeout: Option<Duration>,
         base_env: &[(String, String)],
     ) -> Result<Option<DirenvExportDiff>, SdkError> {
-        self.load_for_authority(cwd, caller_timeout, base_env, false)
+        self.load_for_authority(cwd, caller_timeout, base_env, false, std::future::pending())
             .await
     }
 
@@ -572,8 +574,12 @@ impl DirenvPreflight {
         caller_timeout: Option<Duration>,
         base_env: &[(String, String)],
         sandboxed: bool,
+        cancelled: impl Future<Output = ()>,
     ) -> Result<Option<DirenvExportDiff>, SdkError> {
-        if self.config.mode == DirenvMode::Off {
+        // Without any trust, a file that cannot be read must not stop the command either.
+        if self.config.mode == DirenvMode::Off
+            || self.config.trust_policy == DirenvTrustPolicy::DenyAll
+        {
             return Ok(None);
         }
         let (_, canon_root, maybe_rel) =
@@ -652,7 +658,16 @@ impl DirenvPreflight {
             }
         };
 
-        let use_external_cli = allow_external_cli && self.config.direnv_program.is_some();
+        // `direnv` only takes a directory and loads the `.envrc` it finds from there upward. For a
+        // trusted file with another name, such as `.env` or the target of a link, it would run a
+        // file that nobody trusted, so such a file is only read as declarations.
+        let is_file_direnv_loads = envrc_path.file_name().is_some_and(|name| name == ".envrc");
+        let external_program = self
+            .config
+            .direnv_program
+            .as_deref()
+            .filter(|_| allow_external_cli && is_file_direnv_loads);
+        let use_external_cli = external_program.is_some();
         if !use_external_cli {
             if let Some(cached) = lock_cache(&self.cache).get(&envrc_path).cloned() {
                 if cached.fingerprint == fingerprint {
@@ -666,19 +681,25 @@ impl DirenvPreflight {
             _ => self.config.timeout,
         };
 
-        let mut diff =
-            if let (true, Some(direnv_bin)) = (allow_external_cli, &self.config.direnv_program) {
-                validate_external_direnv_program(direnv_bin, &self.workspace_root)?;
-                run_external_direnv(direnv_bin, &envrc_path, effective_timeout, base_env).await?
-            } else {
-                let text = String::from_utf8(raw_bytes).map_err(|err| {
-                    SdkError::InvalidArgument(format!(
-                        "direnv file `{}` is not valid UTF-8: {err}",
-                        envrc_path.display()
-                    ))
-                })?;
-                parse_declarative_envrc(&text, envrc_path.clone())?
-            };
+        let mut diff = if let Some(direnv_bin) = external_program {
+            validate_external_direnv_program(direnv_bin, &self.workspace_root)?;
+            run_external_direnv(
+                direnv_bin,
+                &envrc_path,
+                effective_timeout,
+                base_env,
+                cancelled,
+            )
+            .await?
+        } else {
+            let text = String::from_utf8(raw_bytes).map_err(|err| {
+                SdkError::InvalidArgument(format!(
+                    "direnv file `{}` is not valid UTF-8: {err}",
+                    envrc_path.display()
+                ))
+            })?;
+            parse_declarative_envrc(&text, envrc_path.clone())?
+        };
 
         // Fail-closed allowlist filter (`CS-34`): first drop names not explicitly listed in
         // `DirenvConfig::allowed_env_vars`, then refuse any surviving restricted/code-loading
@@ -775,6 +796,7 @@ async fn run_external_direnv(
     envrc_path: &Path,
     timeout: Duration,
     base_env: &[(String, String)],
+    cancelled: impl Future<Output = ()>,
 ) -> Result<DirenvExportDiff, SdkError> {
     let dir = envrc_path.parent().unwrap_or_else(|| Path::new("."));
     let child = spawn_clean_env(
@@ -786,7 +808,7 @@ async fn run_external_direnv(
     )
     .map_err(|err| SdkError::Internal(format!("failed spawning direnv: {err}")))?;
 
-    let captured = capture_output(child, timeout, 256 * 1024, std::future::pending::<()>())
+    let captured = capture_output(child, timeout, 256 * 1024, cancelled)
         .await
         .map_err(|err| SdkError::Internal(format!("direnv export failed: {err}")))?;
 
@@ -816,6 +838,9 @@ async fn run_external_direnv(
 }
 
 /// Parse JSON output produced by `direnv export json`.
+///
+/// Keeps every variable, also the restricted ones, because the caller must be able to refuse a
+/// restricted variable that the allowlist names. The size of the output already limits the number.
 fn parse_direnv_export_json(
     json_text: &str,
     source_file: PathBuf,
@@ -844,18 +869,15 @@ fn parse_direnv_export_json(
         }
         match value {
             serde_json::Value::String(text) => {
-                if !is_sandbox_protected_env_var(key)
-                    && !is_code_loading_env_var(key)
-                    && !text.contains('\0')
-                    && set.len() < MAX_DIRENV_VARS
-                {
-                    set.insert(key.clone(), text.clone());
+                if text.contains('\0') {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "NUL byte in variable `{key}` in direnv export"
+                    )));
                 }
+                set.insert(key.clone(), text.clone());
             }
             serde_json::Value::Null => {
-                if !is_sandbox_protected_env_var(key) && unset.len() < MAX_DIRENV_VARS {
-                    unset.push(key.clone());
-                }
+                unset.push(key.clone());
             }
             _ => {
                 return Err(SdkError::InvalidArgument(format!(

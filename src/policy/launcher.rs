@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 
 use super::{
-    host_system::HostSystem, inline_code::shell_reads_program_from_stdin, tokenizer::ShellToken,
+    destructive::path_parts,
+    host_system::HostSystem,
+    inline_code::{join_words, shell_reads_program_from_stdin},
+    tokenizer::ShellToken,
 };
 
 pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
@@ -78,26 +81,27 @@ pub(super) fn split_assignment_with_eq(token: &str) -> Option<(&str, usize, &str
     if !rest.starts_with('[') {
         return None;
     }
+    let after_bracket = subscript_end(rest)?;
+    let tail = rest.get(after_bracket..).unwrap_or_default();
+    let tail_offset = name_end.saturating_add(after_bracket);
+    if let Some(value) = tail.strip_prefix('=') {
+        return Some((name, tail_offset, value));
+    }
+
+    let value = tail.strip_prefix("+=")?;
+    Some((name, tail_offset.saturating_add(1), value))
+}
+
+/// Byte offset behind the `]` that closes the `[` at the start of `text`.
+fn subscript_end(text: &str) -> Option<usize> {
     let mut depth = 0usize;
-    for (rel_offset, ch) in rest.char_indices() {
+    for (offset, ch) in text.char_indices() {
         match ch {
             '[' => depth = depth.saturating_add(1),
             ']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    let after_bracket = rel_offset.saturating_add(1);
-                    let tail = rest.get(after_bracket..).unwrap_or_default();
-                    if let Some(value) = tail.strip_prefix('=') {
-                        return Some((name, name_end.saturating_add(after_bracket), value));
-                    }
-                    if let Some(value) = tail.strip_prefix("+=") {
-                        return Some((
-                            name,
-                            name_end.saturating_add(after_bracket).saturating_add(1),
-                            value,
-                        ));
-                    }
-                    return None;
+                    return Some(offset.saturating_add(1));
                 }
             }
             _ => {}
@@ -202,8 +206,7 @@ pub(super) fn find_interpreter(
         }
         let bin = system.program_name(word);
         // `. /dev/stdin` runs what the pipe delivers.
-        let sources_stdin = matches!(bin.as_ref(), "." | "source")
-            && args.first().is_some_and(|file| is_stdin_path(file));
+        let sources_stdin = matches!(bin.as_ref(), "." | "source") && sources_stdin(args);
         if sources_stdin || is_pipe_interpreter(&bin, system) {
             return Some((bin.into_owned(), args.to_vec()));
         }
@@ -233,15 +236,29 @@ pub(super) fn find_program(words: &[String], system: HostSystem) -> Option<Cow<'
     }
 }
 
-/// Whether `path` names the process's standard input stream.
+/// Whether `path` names the standard input of the process. A here-document can also be another
+/// descriptor, as in `bash /dev/fd/3 3<<EOF`.
 pub(super) fn is_stdin_path(path: &str) -> bool {
-    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+    matches!(
+        path_parts(path).as_slice(),
+        ["", "dev", "stdin"]
+            | ["", "dev", "fd", _]
+            | ["", "proc", _, "fd", _]
+            | ["", "proc", _, "task", _, "fd", _]
+    )
+}
+
+/// Whether `.` or `source` with these arguments reads the standard input.
+pub(super) fn sources_stdin(args: &[String]) -> bool {
+    args.iter()
+        .find(|arg| *arg != "--")
+        .is_some_and(|file| is_stdin_path(file))
 }
 
 /// Whether an interpreter with these arguments reads its program from the standard input.
 pub(super) fn reads_program_from_stdin(bin: &str, args: &[String]) -> bool {
     if matches!(bin, "." | "source") {
-        return args.first().is_some_and(|file| is_stdin_path(file));
+        return sources_stdin(args);
     }
     if is_posix_shell(bin) {
         return shell_reads_program_from_stdin(args);
@@ -534,7 +551,8 @@ pub(super) fn skip_launcher_prefix(
     (idx < tokens.len()).then_some(idx)
 }
 
-/// The command line of `env -S 'command'`, with the arguments that follow it.
+/// The command line of `env -S 'command'`, with the arguments that follow it. Each of those stays
+/// one word.
 pub(super) fn env_split_string(args: &[String]) -> Option<String> {
     let options = LauncherOptions::of("env")?;
     let is_long_name = |name: &str| name.len() > 2 && "--split-string".starts_with(name);
@@ -552,9 +570,15 @@ pub(super) fn env_split_string(args: &[String]) -> Option<String> {
                 .map(|(_, attached)| attached),
         };
         if let Some(attached) = attached {
-            let rest = args.iter().skip(idx).map(String::as_str);
-            let words: Vec<&str> = [attached].into_iter().chain(rest).collect();
-            return Some(words.join(" "));
+            let mut rest = args.iter().skip(idx).map(String::as_str);
+            let code = if attached.is_empty() {
+                rest.next()?
+            } else {
+                attached
+            };
+            // `env` reads `\_` as a space.
+            let code = code.replace("\\_", " ");
+            return Some(join_words([code.as_str()].into_iter().chain(rest)));
         }
         idx += usize::from(options.takes_next(arg));
     }

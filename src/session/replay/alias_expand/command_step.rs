@@ -73,6 +73,8 @@ impl AliasExpander<'_, '_> {
             return Ok(());
         }
 
+        reject_quoted_coproc_word(ch, cmd)?;
+
         if self.try_step_command_operator(ch, cmd)? {
             return Ok(());
         }
@@ -158,6 +160,11 @@ impl AliasExpander<'_, '_> {
                 state.word_pos = WordPos::Mid;
             }
             return Ok(());
+        }
+
+        self.reject_alias_at_compound_opener(&word, cmd)?;
+        if let Some(next) = next_after.filter(|_| !is_assignment_word(&word)) {
+            reject_quoted_coproc_word(next, cmd)?;
         }
 
         // Handle Bash compound array assignment prefixes (`FOO=(a) gp`, `FOO+=(a) gp`,
@@ -342,6 +349,8 @@ impl AliasExpander<'_, '_> {
                         return Ok(true);
                     }
                 }
+                self.reject_extended_glob(cmd)?;
+
                 if !in_case_pattern
                     && (cmd.head_pos == CmdHeadPos::Head
                         || cmd.for_header == ForHeaderState::ExpectVar
@@ -513,7 +522,7 @@ impl AliasExpander<'_, '_> {
                     self.ctx_stack.push(ExpandCtx::AnsiSingleQuote);
                     return Ok(true);
                 }
-                if matches!(after_dollar, Some('(' | '{')) {
+                if matches!(after_dollar, Some('(' | '{' | '[')) {
                     self.note_word_fragment_consumed();
                     self.step_dollar_expansion(false)?;
                     return Ok(true);
@@ -653,17 +662,14 @@ impl AliasExpander<'_, '_> {
                     self.set_cmd_head(CmdHeadPos::Head);
                     return Ok(());
                 }
-                if is_safe_posix_ident(word) {
-                    if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
-                        state.set_head(CmdHeadPos::MidCommand);
-                        state.coproc_state = CoprocState::AfterName;
-                        if is_declaration_builtin(word) {
-                            state.decl_state = DeclState::Active;
-                        }
+                // Bash accepts any word here as the name of the coprocess.
+                if let Some(ExpandCtx::Command(state)) = self.ctx_stack.last_mut() {
+                    state.set_head(CmdHeadPos::MidCommand);
+                    state.coproc_state = CoprocState::AfterName;
+                    if is_declaration_builtin(word) {
+                        state.decl_state = DeclState::Active;
                     }
-                    return Ok(());
                 }
-                self.set_cmd_head(CmdHeadPos::MidCommand);
                 return Ok(());
             }
             CoprocState::None => {}
@@ -833,6 +839,66 @@ impl AliasExpander<'_, '_> {
         }
     }
 
+    /// Refuse an alias where Bash expects the body of a function or of a named coprocess. It
+    /// expands the alias there, so the alias can hold the `{` that the following words depend on.
+    fn reject_alias_at_compound_opener(
+        &self,
+        word: &str,
+        cmd: CommandState,
+    ) -> Result<(), SdkError> {
+        if cmd.word_pos != WordPos::Start {
+            return Ok(());
+        }
+
+        let after_coproc_name = cmd.coproc_state == CoprocState::AfterName;
+        let expects_opener =
+            after_coproc_name || matches!(cmd.fn_header, FnHeaderState::ExpectBody { .. });
+        if expects_opener && self.aliases.contains_key(word) {
+            return Err(SdkError::CapabilityDenied(format!(
+                "persisted shell alias `{word}` in place of a function or coprocess body is disallowed"
+            )));
+        }
+
+        if after_coproc_name && is_assignment_word(word) {
+            return Err(SdkError::CapabilityDenied(
+                "an assignment after a `coproc` name is disallowed while persistent shell aliases are active"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Refuse the `(` of an extended glob, such as `@(a|b)`. Whether it is one depends on a shell
+    /// option, and its `)` would end a `case` pattern or a substitution too early.
+    fn reject_extended_glob(&self, cmd: CommandState) -> Result<(), SdkError> {
+        if cmd.word_pos != WordPos::Mid {
+            return Ok(());
+        }
+
+        let is_extended_glob = match self.out.chars().next_back() {
+            Some('?' | '*' | '+' | '@') => true,
+            Some('!') => !self.negates_command(cmd),
+            _ => false,
+        };
+        if is_extended_glob {
+            return Err(SdkError::CapabilityDenied(
+                "extended glob patterns such as `@(...)` are disallowed while persistent shell aliases are active"
+                    .to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Whether the `!` at the end of the output is a word of its own before a command.
+    fn negates_command(&self, cmd: CommandState) -> bool {
+        let is_word = self.out.strip_suffix('!').is_some_and(|before| {
+            before.is_empty() || before.ends_with([' ', '\t', '\n', ';', '&', '|', '('])
+        });
+        is_word && cmd.head_pos == CmdHeadPos::Head && cmd.redir_state == RedirState::None
+    }
+
     fn skip_stream_blanks(&self, mut offset: usize) -> usize {
         loop {
             if self.peek_stream(offset) == Some('\\')
@@ -903,6 +969,22 @@ impl AliasExpander<'_, '_> {
         }
         (word, raw)
     }
+}
+
+/// Refuse a coprocess name that is quoted or expanded. Bash expands aliases after such a name as
+/// well, but its end cannot be found by reading bare words.
+fn reject_quoted_coproc_word(ch: char, cmd: CommandState) -> Result<(), SdkError> {
+    let is_name = cmd.coproc_state == CoprocState::AfterKeyword
+        && cmd.redir_state == RedirState::None
+        && !cmd.in_assignment_rhs;
+    if is_name && matches!(ch, '\'' | '"' | '\\' | '$' | '`') {
+        return Err(SdkError::CapabilityDenied(
+            "a quoted or expanded word after `coproc` is disallowed while persistent shell aliases are active"
+                .to_owned(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn is_declaration_builtin(word: &str) -> bool {

@@ -119,7 +119,7 @@ pub(super) fn parse_state_snapshot(raw: &str, nonce: &str) -> Option<ParsedState
     let alias_lines = lines.get(alias_idx.saturating_add(1)..funcs_idx)?;
     let funcs_lines = lines.get(funcs_idx.saturating_add(1)..footer_idx)?;
 
-    let cwd = cwd_lines.join("\n").trim().to_owned();
+    let cwd = cwd_lines.join("\n");
     let env = parse_export_p_lines(env_lines);
     let aliases = parse_alias_lines(alias_lines);
     let functions = parse_declare_f_lines(funcs_lines);
@@ -137,19 +137,26 @@ pub(super) fn parse_state_snapshot(raw: &str, nonce: &str) -> Option<ParsedState
     })
 }
 
+/// The `NAME=value` of an `export -p` line. Bash writes the other attributes of the variable next to
+/// the `x`, as in `declare -rx NAME=value`.
+fn exported_assignment(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("export ") {
+        return Some(rest.trim_start());
+    }
+
+    let options = line
+        .strip_prefix("declare -")
+        .or_else(|| line.strip_prefix("typeset -"))?;
+    let (flags, rest) = options.split_once(' ')?;
+    flags.contains('x').then(|| rest.trim_start())
+}
+
 /// Parse `export -p` output (supporting dash, bash, zsh, and multiline single-quoted values).
 fn parse_export_p_lines(lines: &[&str]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut iter = lines.iter().copied().peekable();
     while let Some(line) = iter.next() {
-        let trimmed = line.trim_start();
-        let rest = if let Some(after) = trimmed.strip_prefix("export ") {
-            after.trim_start()
-        } else if let Some(after) = trimmed.strip_prefix("declare -x ") {
-            after.trim_start()
-        } else if let Some(after) = trimmed.strip_prefix("typeset -x ") {
-            after.trim_start()
-        } else {
+        let Some(rest) = exported_assignment(line.trim_start()) else {
             continue;
         };
         let Some((name, raw_val)) = rest.split_once('=') else {
@@ -227,28 +234,10 @@ pub(super) fn extract_posix_function_definitions(script: &str) -> Vec<(String, S
     extract_posix_functions(script)
 }
 
-pub(super) fn extract_unset_function_names(script: &str) -> Vec<String> {
-    let mut removed = Vec::new();
-    for line in script.lines() {
-        let mut tokens = line.split_whitespace();
-        while let Some(tok) = tokens.next() {
-            if tok == "unset" && tokens.next() == Some("-f") {
-                for name in tokens.by_ref() {
-                    let clean = name.trim_end_matches(';');
-                    if is_safe_posix_ident(clean) {
-                        removed.push(clean.to_owned());
-                    }
-                    if name.ends_with(';') {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    removed
-}
-
 fn is_balanced_shell_quoted_value(val: &str) -> bool {
+    if let Some(body) = val.strip_prefix("$'") {
+        return has_closing_ansi_quote(body);
+    }
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -272,8 +261,65 @@ fn is_balanced_shell_quoted_value(val: &str) -> bool {
     !in_single && !in_double
 }
 
+fn has_closing_ansi_quote(body: &str) -> bool {
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => return true,
+            '\\' => drop(chars.next()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Decode the body of a `$'...'` value as bash writes it: control characters, and outside of a
+/// UTF-8 locale every byte of other characters, are escaped, most of them as three octal digits.
+fn decode_ansi_quoted_value(body: &str) -> String {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body.as_bytes();
+    loop {
+        rest = match rest {
+            [] | [b'\'', ..] => break,
+            [
+                b'\\',
+                high @ b'0'..=b'3',
+                mid @ b'0'..=b'7',
+                low @ b'0'..=b'7',
+                after @ ..,
+            ] => {
+                out.push(((high & 7) << 6) | ((mid & 7) << 3) | (low & 7));
+                after
+            }
+            [b'\\', escape, after @ ..] => {
+                out.push(match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'E' => 0x1b,
+                    other => *other,
+                });
+                after
+            }
+            [byte, after @ ..] => {
+                out.push(*byte);
+                after
+            }
+        };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn unquote_shell_export_value(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Some(body) = trimmed.strip_prefix("$'") {
+        return decode_ansi_quoted_value(body);
+    }
+
     let mut out = String::with_capacity(trimmed.len());
     let mut in_single = false;
     let mut in_double = false;
@@ -356,6 +402,40 @@ mod tests {
             "{cwd_m}\n/tmp\n{env_m}\n{alias_m}\nalias pwn='evil'\n{alias_m}\n{funcs_m}\n{footer_m}\n"
         );
         assert!(parse_state_snapshot(&spoofed, &nonce).is_none());
+    }
+
+    #[test]
+    fn exported_variables_with_other_attributes_are_kept() {
+        let env = parse_export_p_lines(&[
+            "declare -x PLAIN=\"a\"",
+            "declare -rx READONLY=\"b\"",
+            "declare -ix INTEGER=\"3\"",
+            "declare -r LOCAL=\"c\"",
+        ]);
+        let names: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(names, ["INTEGER", "PLAIN", "READONLY"]);
+    }
+
+    #[test]
+    fn values_that_bash_escapes_are_decoded() {
+        let env = parse_export_p_lines(&[
+            r"declare -x LINES=$'one\ntwo'",
+            r"declare -x QUOTE=$'it\'s\tx\\n'",
+            r"declare -x OCTAL=$'\303\251 \E[1m \001'",
+            r#"declare -x LAST="z""#,
+        ]);
+        let expected = [
+            ("LAST", "z"),
+            ("LINES", "one\ntwo"),
+            ("OCTAL", "\u{e9} \u{1b}[1m \u{1}"),
+            ("QUOTE", "it's\tx\\n"),
+        ];
+        assert_eq!(
+            env.iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

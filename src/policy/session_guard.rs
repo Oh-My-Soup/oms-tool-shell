@@ -33,7 +33,8 @@ const DISALLOWED_ALIAS_RHS_BUILTINS: &[&str] = &[
 
 /// Inspect `command` for persistent-session EXIT-trap or builtin-shadowing tampering (`CS-34`).
 ///
-/// Returns `Some(reason)` when the command must be refused fail-closed before process spawn.
+/// Returns `Some(reason)` when the command must be refused fail-closed before process spawn. That
+/// alone does not make it safe, see [`is_read_with_certainty`].
 pub(crate) fn detect_persistent_session_hijack(command: &str) -> Option<String> {
     let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
     if let Some(reason) = inspect_command_with_budget(command, MAX_GUARD_DEPTH, &mut acc) {
@@ -58,6 +59,21 @@ pub(crate) fn detect_persistent_session_hijack(command: &str) -> Option<String> 
         }
     }
     None
+}
+
+/// Whether the guards see all of `command`. If not, a part of it that some shell runs, for example
+/// behind a quote that another shell ends later, could switch off the capture of the session.
+pub(crate) fn is_read_with_certainty(command: &str) -> bool {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: true,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+    let outcome = walk_simple_commands(command, options, &mut acc, |_| ControlFlow::Continue(()));
+    !outcome.is_incomplete
 }
 
 /// Extract statically-defined `alias name=body` pairs from `command` so Call-1 persistent-session
@@ -98,6 +114,70 @@ pub(crate) fn extract_inline_aliases(command: &str) -> BTreeMap<String, String> 
     });
 
     aliases
+}
+
+/// Texts that the shell parses once more when `eval` or a trap runs them. It expands aliases in
+/// them at that time, so expanding the aliases of `command` alone does not find them.
+pub(crate) fn evaluated_texts(command: &str) -> Vec<String> {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let mut texts = Vec::new();
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: true,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        let args = without_double_dash(cmd.arg_tokens());
+        match cmd.program_name().as_deref() {
+            Some("eval") => {
+                let words: Vec<&str> = args.iter().map(|arg| arg.text.as_str()).collect();
+                texts.push(words.join(" "));
+            }
+            Some("trap") => texts.extend(args.first().map(|action| action.text.clone())),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+
+    texts
+}
+
+/// Names of the functions that `command` removes with `unset -f`.
+pub(crate) fn unset_function_names(command: &str) -> Vec<String> {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let mut names = Vec::new();
+    let options = WalkOptions {
+        max_depth: MAX_GUARD_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: false,
+        descend_alias_bodies: false,
+        unwrap_launchers: true,
+    };
+
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        if cmd.program_name().as_deref() != Some("unset") {
+            return ControlFlow::Continue(());
+        }
+
+        if let Some((option, operands)) = cmd.arg_tokens().split_first() {
+            if option.text == "-f" {
+                names.extend(operands.iter().map(|name| name.text.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+
+    names
+}
+
+fn without_double_dash(args: &[ShellToken]) -> &[ShellToken] {
+    match args {
+        [first, rest @ ..] if first.text == "--" => rest,
+        _ => args,
+    }
 }
 
 fn inspect_command_with_budget(
@@ -203,10 +283,7 @@ fn inspect_walked_command(cmd: &WalkedCommand<'_>, max_depth: usize) -> Option<S
             inspect_decl_builtin_args(shell_args)
         }
         "eval" => {
-            let eval_tokens = match shell_args.first() {
-                Some(first) if first.text == "--" => shell_args.get(1..).unwrap_or_default(),
-                _ => shell_args,
-            };
+            let eval_tokens = without_double_dash(shell_args);
             if eval_tokens.iter().any(|tok| {
                 tok.has_var_expansion
                     || tok.has_unquoted_expansion
@@ -222,6 +299,8 @@ fn inspect_walked_command(cmd: &WalkedCommand<'_>, max_depth: usize) -> Option<S
             }
             None
         }
+        "trap" => inspect_trap_args(without_double_dash(shell_args)),
+        "." | "source" => inspect_source_args(without_double_dash(shell_args)),
         _ => None,
     }
 }
@@ -247,6 +326,40 @@ fn inspect_enable_args(shell_args: &[ShellToken]) -> Option<String> {
         }
     }
     None
+}
+
+/// Refuse to ignore or reset the trap on exit, which saves the state of the session. A trap with
+/// commands of its own is allowed, because scripts often clean up that way: the state of that call
+/// is then not saved, as after `exec`.
+fn inspect_trap_args(operands: &[ShellToken]) -> Option<String> {
+    let (first, rest) = operands.split_first()?;
+    let resets_all = rest.is_empty() || first.text.bytes().all(|byte| byte.is_ascii_digit());
+    let conditions = match first.text.as_str() {
+        "" | "-" => rest,
+        _ if resets_all => operands,
+        _ => return None,
+    };
+
+    conditions
+        .iter()
+        .any(|condition| is_exit_condition(&condition.text))
+        .then(|| {
+            "ignoring or resetting the EXIT trap is disallowed in persistent session mode"
+                .to_owned()
+        })
+}
+
+fn is_exit_condition(condition: &str) -> bool {
+    let upper = condition.to_ascii_uppercase();
+    matches!(upper.strip_prefix("SIG").unwrap_or(&upper), "EXIT" | "0")
+}
+
+/// Refuse to source the output of a command, which cannot be checked before it runs.
+fn inspect_source_args(operands: &[ShellToken]) -> Option<String> {
+    let file = operands.first()?;
+    file.text.starts_with("<(").then(|| {
+        "sourcing the output of a command is disallowed in persistent session mode".to_owned()
+    })
 }
 
 fn inspect_alias_args(shell_args: &[ShellToken], remaining_depth: usize) -> Option<String> {
@@ -400,7 +513,9 @@ fn inspect_decl_builtin_args(shell_args: &[ShellToken]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DISALLOWED_ALIAS_RHS_BUILTINS, detect_persistent_session_hijack};
+    use super::{
+        DISALLOWED_ALIAS_RHS_BUILTINS, detect_persistent_session_hijack, is_read_with_certainty,
+    };
 
     #[test]
     fn disallowed_alias_rhs_builtins_table_is_strictly_sorted() {
@@ -460,6 +575,61 @@ mod tests {
             assert!(
                 detect_persistent_session_hijack(blocked).is_some(),
                 "must reject persistent session hijack: {blocked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_to_switch_off_the_exit_trap_or_to_source_command_output() {
+        for blocked in [
+            "trap '' EXIT",
+            "trap \"\" 0",
+            "trap -- '' INT SIGEXIT",
+            "trap - exit",
+            "trap EXIT",
+            "builtin trap '' EXIT",
+            "source <(echo 'enable -n builtin')",
+            ". <(echo 'enable -n builtin')",
+            "source -- <(echo 'enable -n builtin')",
+        ] {
+            assert!(
+                detect_persistent_session_hijack(blocked).is_some(),
+                "must reject: {blocked:?}"
+            );
+        }
+        for allowed in [
+            "trap 'rm -f \"$tmp\"' EXIT",
+            "trap -p EXIT",
+            "trap '' INT TERM",
+            "trap - INT",
+            "source ./venv/bin/activate",
+            "diff <(sort a) <(sort b)",
+        ] {
+            assert_eq!(
+                detect_persistent_session_hijack(allowed),
+                None,
+                "must allow: {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn knows_what_a_shell_could_read_differently() {
+        // For `dash` the here-document ends at `$EOF`, and it runs the next line.
+        for unclear in [
+            "cat <<$'EOF'\n'\n$EOF\ntrap - EXIT\n: <<EOF\n'\nEOF",
+            "echo 'no end",
+        ] {
+            assert!(!is_read_with_certainty(unclear), "{unclear:?}");
+        }
+        for clear in ["echo $'it\\'s'", "cat <<'EOF'\nit's\nEOF"] {
+            assert!(is_read_with_certainty(clear), "{clear:?}");
+        }
+        // Both readings are inspected.
+        for blocked in [": $'\\'\ntrap - EXIT\n: '", "echo $'\\''; trap - EXIT # '"] {
+            assert!(
+                detect_persistent_session_hijack(blocked).is_some(),
+                "must reject: {blocked:?}"
             );
         }
     }

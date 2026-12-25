@@ -18,8 +18,8 @@ use oms_sdk::{
     Tool, ToolExecutionContext,
 };
 use oms_tool_shell::{
-    ActivePtySession, PtyEvent, PtyExecutionConfig, PtyInputWaitConfig, SHELL_TOOL_ID,
-    ShellSandbox, ShellTool, ShellToolConfig,
+    ActivePtySession, DirenvConfig, OutputRedactor, PtyEvent, PtyExecutionConfig,
+    PtyInputWaitConfig, SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
 };
 use serde_json::json;
 
@@ -362,4 +362,237 @@ async fn pty_cancellation_and_drop_kill_process_group_descendants_cleanly() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+const SECRET: &[u8] = b"SECRET_KEY_999";
+
+/// Replaces [`SECRET`] and holds back an end that could be the start of it.
+#[derive(Default)]
+struct SecretRedactor {
+    pending: Vec<u8>,
+}
+
+impl SecretRedactor {
+    fn take_checked(&mut self, is_end: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !self.pending.is_empty() {
+            if self.pending.starts_with(SECRET) {
+                out.extend_from_slice(b"[REDACTED]");
+                self.pending.drain(..SECRET.len());
+                continue;
+            }
+            if !is_end && SECRET.starts_with(&self.pending) {
+                break;
+            }
+            out.push(self.pending.remove(0));
+        }
+        out
+    }
+}
+
+impl OutputRedactor for SecretRedactor {
+    fn new_stream(&self) -> Box<dyn OutputRedactor> {
+        Box::new(Self::default())
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        self.take_checked(false)
+    }
+
+    fn finish(mut self: Box<Self>) -> Vec<u8> {
+        self.take_checked(true)
+    }
+}
+
+#[tokio::test]
+async fn pty_output_is_redacted_everywhere_before_anyone_sees_it() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let shell = ShellToolConfig::new(workspace.path())
+        .check_shell()
+        .expect("shell");
+    let mut config = PtyExecutionConfig {
+        timeout: Duration::from_secs(20),
+        input_wait: PtyInputWaitConfig {
+            quiet_threshold: Duration::from_millis(600),
+            poll_interval: Duration::from_millis(25),
+            consecutive_polls: 2,
+            user_present_window: Duration::from_secs(5),
+        },
+        ..PtyExecutionConfig::default()
+    };
+    config.output_sink.redactor = Some(Arc::new(SecretRedactor::default()));
+    let script = "printf 'split=SECRET_K'; sleep 0.1; printf 'EY_999\\n'; \
+                  printf 'bold=SECRET_\\033[1mKEY_999\\033[0m\\n'; \
+                  printf 'Use SECRET_KEY_999? '; IFS= read -r answer; printf 'end SECRET'";
+    let args = ["-c".to_owned(), script.to_owned()];
+    let mut session =
+        ActivePtySession::spawn(&shell, &args, workspace.path(), &[], config).expect("spawn PTY");
+    let control = session.control();
+    let mut events = session.take_events().expect("events receiver");
+    let progress_sink = RecordingProgress::new();
+    let progress = ProgressReporter::new(
+        LogicalCallId::new(90),
+        Arc::clone(&progress_sink) as Arc<dyn ProgressSink>,
+    );
+
+    let answer = async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !control.is_waiting_for_input() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        control.send_text("yes\n").expect("send answer");
+    };
+    let (outcome, ()) = tokio::join!(
+        session.wait_with_progress(CancelSignal::never(), Some(&progress)),
+        answer
+    );
+    let outcome = outcome.expect("PTY outcome");
+
+    let mut seen = vec![
+        outcome.summary.output.clone(),
+        outcome.input_wait_notices.join("\n"),
+    ];
+    for (update, chunk) in progress_sink.snapshot() {
+        seen.push(format!("{update:?} {}", String::from_utf8_lossy(&chunk)));
+    }
+    while let Ok(event) = events.try_recv() {
+        if let PtyEvent::Output(chunk) = &event {
+            let raw = String::from_utf8_lossy(&chunk.raw);
+            assert!(!raw.contains("SECRET_KEY_999"), "secret leaked: {raw}");
+        }
+        seen.push(format!("{event:?}"));
+    }
+    for text in &seen {
+        assert!(
+            !text.contains("SECRET_K") && !text.contains("EY_999"),
+            "secret leaked: {text}"
+        );
+    }
+    assert!(outcome.input_wait_notices[0].contains("Use [REDACTED]?"));
+    assert!(outcome.summary.output.contains("split=[REDACTED]"));
+    assert!(outcome.summary.output.contains("bold=[REDACTED]"));
+    assert!(
+        outcome.summary.output.contains("end SECRET"),
+        "what the redactor held back must not get lost: {}",
+        outcome.summary.output
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn a_pty_command_that_direnv_makes_too_long_is_refused_with_a_reason() {
+    if no_shell() {
+        return;
+    }
+    let longest = if cfg!(windows) {
+        32_000
+    } else {
+        128 * 1024 - 1
+    };
+    let workspace = tempfile::tempdir().expect("tempdir");
+    std::fs::write(workspace.path().join(".envrc"), "unset OLD_VAR\n").expect("write .envrc");
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_pty(true)
+            .with_direnv(DirenvConfig::workspace_declarative().with_allowed_env_vars(["OLD_VAR"])),
+    );
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::noop(LogicalCallId::new(91)),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+
+    let command = format!("{:x<30000}", "true #") + &"x".repeat(longest - 30_000);
+    let args = json!({ "command": command, "pty": true, "timeout_ms": 10_000 });
+    let result = tool.execute(make_invocation(91, args), ctx).await;
+    assert!(
+        matches!(&result, Err(SdkError::InvalidArgument(msg)) if msg.contains("at most")),
+        "{result:?}"
+    );
+}
+
+fn quiet_ctx(call_id: u64, cancel: CancelSignal) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel,
+        earlier_settled: EarlierSettled::default(),
+    }
+}
+
+#[tokio::test]
+async fn a_pty_command_shares_the_persistent_session() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(workspace.path().join("sub")).expect("mkdir");
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_persistent_session(true)
+            .with_pty(true),
+    );
+    let run = async |call_id: u64, args: serde_json::Value| {
+        let ctx = quiet_ctx(call_id, CancelSignal::never());
+        let output = tool.execute(make_invocation(call_id, args), ctx).await;
+        let output = output.expect("command runs");
+        output.details_json["stdout"]
+            .as_str()
+            .expect("stdout")
+            .to_owned()
+    };
+
+    run(92, json!({ "command": "greet() { echo \"hi $1\"; }" })).await;
+    let shown = run(
+        93,
+        json!({ "command": "greet pty; cd sub; export FROM_PTY=kept", "pty": true }),
+    )
+    .await;
+    assert!(shown.contains("hi pty"), "{shown}");
+
+    let after = run(94, json!({ "command": "echo \"${PWD##*/} $FROM_PTY\"" })).await;
+    assert_eq!(after.trim(), "sub kept");
+}
+
+/// Cancels the call as soon as it reports that it is about to start the command.
+struct CancelOnProgress(tokio::sync::watch::Sender<bool>);
+
+#[async_trait::async_trait]
+impl ProgressSink for CancelOnProgress {
+    async fn report(&self, _: ToolProgressUpdate, _: Vec<u8>) -> Result<(), SdkError> {
+        self.0.send_replace(true);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_pty_command_cancelled_during_preparation_never_starts() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_pty(true),
+    );
+    let mut starts = tool.subscribe_pty_starts();
+    let (cancel_tx, cancel) = CancelSignal::channel();
+    let mut ctx = quiet_ctx(95, cancel);
+    ctx.progress = ProgressReporter::new(
+        LogicalCallId::new(95),
+        Arc::new(CancelOnProgress(cancel_tx)),
+    );
+
+    let args = json!({ "command": "echo started", "pty": true });
+    let result = tool.execute(make_invocation(95, args), ctx).await;
+    assert!(matches!(result, Err(SdkError::Cancelled(_))), "{result:?}");
+    assert!(starts.try_recv().is_err(), "the command was started");
 }

@@ -10,12 +10,18 @@ use oms_sdk::sanitize_terminal_text;
 use super::checks::CallAuthority;
 use crate::{
     jobs::{ShellJobSnapshot, StreamingProcessOutcome},
+    output_sink::truncate_head_utf8,
     policy::{
         ApplyPatchDetection, BashPatternDecision, ShellCommandAnalysis, WorktreeRewriteOutcome,
     },
     pty::PtyRunOutcome,
     session::StateUpdateReport,
 };
+
+/// Longest text in `details_json`, as JSON. The output is in the text block in full, up to
+/// [`super::MAX_OUTPUT_BYTES_CAP`]. The details repeat it several times, and all of it together
+/// must fit into one RPC frame of 1 MiB.
+const MAX_DETAIL_TEXT_BYTES: usize = 64 * 1024;
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -119,7 +125,10 @@ fn sandbox_hint(
     ))
 }
 
-pub(super) fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
+pub(super) fn finalize_outcome(
+    captured: &CapturedOutput,
+    max_output_bytes: usize,
+) -> ProcessOutcome {
     let (exit_code, timed_out, cancelled, output_incomplete) = match captured.end {
         CaptureEnd::Exited {
             status,
@@ -128,22 +137,83 @@ pub(super) fn finalize_outcome(captured: &CapturedOutput) -> ProcessOutcome {
         CaptureEnd::TimedOut => (None, true, false, false),
         CaptureEnd::Cancelled => (None, false, true, false),
     };
+    let mut stdout = plain_text(without_cut_character(
+        &captured.stdout,
+        captured.stdout_seen_bytes,
+    ));
+    let mut stderr = plain_text(without_cut_character(
+        &captured.stderr,
+        captured.stderr_seen_bytes,
+    ));
+    // Bytes that are not UTF-8 become longer as text.
+    let cut_stdout = cut_text(&mut stdout, max_output_bytes);
+    let cut_stderr = cut_text(&mut stderr, max_output_bytes.saturating_sub(stdout.len()));
     ProcessOutcome {
         exit_code,
         timed_out,
         cancelled,
-        stdout: plain_text(without_cut_character(
-            &captured.stdout,
-            captured.stdout_seen_bytes,
-        )),
-        stderr: plain_text(without_cut_character(
-            &captured.stderr,
-            captured.stderr_seen_bytes,
-        )),
+        stdout,
+        stderr,
         stdout_bytes: captured.stdout_seen_bytes,
         stderr_bytes: captured.stderr_seen_bytes,
-        truncated: captured.truncated,
+        truncated: captured.truncated || cut_stdout || cut_stderr,
         output_incomplete,
+    }
+}
+
+fn cut_text(text: &mut String, max_bytes: usize) -> bool {
+    let kept = truncate_head_utf8(text, max_bytes).len();
+    let is_cut = kept < text.len();
+    text.truncate(kept);
+    is_cut
+}
+
+/// Cut every text in `value` to [`MAX_DETAIL_TEXT_BYTES`]. Returns whether one was longer.
+fn shorten_texts(value: &mut serde_json::Value) -> bool {
+    let mut is_shortened = false;
+    match value {
+        serde_json::Value::String(text) => is_shortened = shorten_text(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                is_shortened |= shorten_texts(item);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for field in fields.values_mut() {
+                is_shortened |= shorten_texts(field);
+            }
+        }
+        _ => {}
+    }
+    is_shortened
+}
+
+fn shorten_text(text: &mut String) -> bool {
+    let mut json_bytes = 0usize;
+    let cut = text.char_indices().find_map(|(position, ch)| {
+        let size = match ch {
+            '"' | '\\' | '\n' | '\t' => 2,
+            _ if ch.is_ascii_control() => 6,
+            _ => ch.len_utf8(),
+        };
+        json_bytes = json_bytes.saturating_add(size);
+        (json_bytes > MAX_DETAIL_TEXT_BYTES).then_some(position)
+    });
+    let Some(position) = cut else {
+        return false;
+    };
+
+    text.truncate(position);
+    true
+}
+
+/// Add what the checks and the session found, and keep the details small enough to send.
+fn complete_details(details: &mut serde_json::Value, extra: &ExtraOutputContext) {
+    append_extra_details(details, extra);
+    if shorten_texts(details) {
+        if let Some(fields) = details.as_object_mut() {
+            fields.insert("details_shortened".to_owned(), true.into());
+        }
     }
 }
 
@@ -195,7 +265,7 @@ fn append_advisory_lines(rendered: &mut String, extra: &ExtraOutputContext) {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str("[session replay limit omitted aliases: ");
+            rendered.push_str("[session replay omitted aliases: ");
             rendered.push_str(&report.omitted_aliases.join(", "));
             rendered.push(']');
         }
@@ -203,7 +273,7 @@ fn append_advisory_lines(rendered: &mut String, extra: &ExtraOutputContext) {
             if !rendered.is_empty() && !rendered.ends_with('\n') {
                 rendered.push('\n');
             }
-            rendered.push_str("[session replay limit omitted functions: ");
+            rendered.push_str("[session replay omitted functions: ");
             rendered.push_str(&report.omitted_functions.join(", "));
             rendered.push(']');
         }
@@ -305,7 +375,7 @@ pub(super) fn build_classic_output(
         "requires_explicit_prompt": analysis.requires_explicit_prompt,
         "reasons": analysis.reasons,
     });
-    append_extra_details(&mut details_json, extra);
+    complete_details(&mut details_json, extra);
 
     ToolOutput {
         content_blocks: vec![ContentBlock::Text { text: rendered }],
@@ -411,7 +481,7 @@ pub(super) fn build_streaming_output(
         "streams_uri": outcome.streams_snapshot.uri,
         "streams": outcome.streams_snapshot,
     });
-    append_extra_details(&mut details_json, extra);
+    complete_details(&mut details_json, extra);
 
     let artifacts: Vec<ToolArtifact> = outcome.artifact.iter().cloned().collect();
     ToolOutput {
@@ -460,7 +530,7 @@ pub(super) fn build_background_promoted_output(
         "requires_explicit_prompt": analysis.requires_explicit_prompt,
         "reasons": analysis.reasons,
     });
-    append_extra_details(&mut details_json, extra);
+    complete_details(&mut details_json, extra);
 
     ToolOutput {
         content_blocks: vec![ContentBlock::Text { text: rendered }],
@@ -515,7 +585,7 @@ pub(super) fn build_service_started_output(
         "requires_explicit_prompt": analysis.requires_explicit_prompt,
         "reasons": analysis.reasons,
     });
-    append_extra_details(&mut details_json, extra);
+    complete_details(&mut details_json, extra);
 
     let artifacts: Vec<ToolArtifact> = snapshot.artifact.iter().cloned().collect();
     ToolOutput {
@@ -598,7 +668,7 @@ pub(super) fn build_pty_output(
         "output_summary": outcome.summary,
         "artifact_uri": outcome.summary.artifact_uri,
     });
-    append_extra_details(&mut details_json, extra);
+    complete_details(&mut details_json, extra);
 
     let artifacts: Vec<ToolArtifact> = outcome.artifact.iter().cloned().collect();
     ToolOutput {

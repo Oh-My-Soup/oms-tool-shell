@@ -13,12 +13,12 @@ use super::{
         AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, TOO_LONG,
         UNCLEAR_END,
     },
-    simple_command::{analyze_simple_command, inspect_raw_array_subscript},
+    simple_command::{analyze_simple_command, raw_subscript_texts},
     structure_scan::{
         PayloadSource, PipelineStage, ShellScan, scan_expansions, scan_shell_structure,
     },
     tokenizer::{
-        ParameterSplitMode, ShellToken, TokenizedStage, expand_unquoted_parameter_defaults,
+        ExpandedParameterStage, ParameterSplitMode, ShellToken, expand_unquoted_parameter_defaults,
         tokenize_stage,
     },
 };
@@ -184,9 +184,7 @@ pub(super) fn analyze_recursive(
     }
 
     analyze_payloads(&scan, depth, acc);
-    for subscript in &scan.array_subscripts {
-        inspect_raw_array_subscript(subscript, depth, acc);
-    }
+    inspect_array_subscripts(&scan, depth, acc);
 
     // Whether a loop or group that began earlier gets its input from a pipe.
     let mut is_group_fed = false;
@@ -199,42 +197,8 @@ pub(super) fn analyze_recursive(
                 is_group_fed,
                 depth,
             };
-            let tokenized = tokenize_stage(stage);
-            inspect_stage(stage, &tokenized, ctx, acc);
-            is_group_fed |= ctx.is_fed && starts_group(&tokenized.tokens);
-
-            if stage.text.contains("${") {
-                let mut seen_stages: Vec<PipelineStage> = Vec::new();
-                for split_mode in [
-                    ParameterSplitMode::AllWords,
-                    ParameterSplitMode::UnsetVariables,
-                    ParameterSplitMode::EmptySetVariables,
-                    ParameterSplitMode::SetVariables,
-                ] {
-                    let expanded = expand_unquoted_parameter_defaults(stage, split_mode, acc);
-                    if source == PayloadSource::Commands {
-                        if expanded.diagnostics.has_ambiguous_ansi {
-                            acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
-                        }
-                        if expanded.diagnostics.hit_depth_limit {
-                            acc.reach_limit(TOO_LONG);
-                        }
-                        if expanded.has_unknown_parameter {
-                            acc.reach_limit(UNCLEAR_END);
-                        }
-                    }
-                    let Some(expanded_stage) = expanded.stage else {
-                        continue;
-                    };
-                    if expanded_stage == *stage || seen_stages.contains(&expanded_stage) {
-                        continue;
-                    }
-                    let expanded_tokenized = tokenize_stage(&expanded_stage);
-                    inspect_stage(&expanded_stage, &expanded_tokenized, ctx, acc);
-                    is_group_fed |= ctx.is_fed && starts_group(&expanded_tokenized.tokens);
-                    seen_stages.push(expanded_stage);
-                }
-            }
+            is_group_fed |= inspect_stage(stage, ctx, acc);
+            is_group_fed |= inspect_split_stages(stage, ctx, acc);
         }
     }
 }
@@ -248,16 +212,13 @@ struct StageContext {
     depth: usize,
 }
 
-fn inspect_stage(
-    stage: &PipelineStage,
-    tokenized: &TokenizedStage,
-    ctx: StageContext,
-    acc: &mut AnalysisAccumulator,
-) {
+/// Analyze one stage. Returns whether it begins a loop or group that gets its input from a pipe.
+fn inspect_stage(stage: &PipelineStage, ctx: StageContext, acc: &mut AnalysisAccumulator) -> bool {
+    let tokenized = tokenize_stage(stage);
     if tokenized.has_ambiguous_ansi_escape && ctx.source == PayloadSource::Commands {
         acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
     }
-    analyze_simple_command(stage, tokenized, ctx.is_piped, ctx.depth, acc);
+    analyze_simple_command(stage, &tokenized, ctx.is_piped, ctx.depth, acc);
 
     // Detect pipe-to-shell / pipe-to-interpreter.
     if ctx.is_fed || ctx.is_group_fed {
@@ -267,6 +228,60 @@ fn inspect_stage(
                 acc.add_risk(ShellRisk::PipeToShell { target }, reason);
             }
         }
+    }
+
+    ctx.is_fed && starts_group(&tokenized.tokens)
+}
+
+/// Analyze each form that a stage can take once the shell splits its unquoted `${…}` words. Returns
+/// whether one of them begins a loop or group that gets its input from a pipe.
+fn inspect_split_stages(
+    stage: &PipelineStage,
+    ctx: StageContext,
+    acc: &mut AnalysisAccumulator,
+) -> bool {
+    if !stage.text.contains("${") {
+        return false;
+    }
+
+    let mut is_group_fed = false;
+    let mut seen_stages: Vec<PipelineStage> = Vec::new();
+    for split_mode in [
+        ParameterSplitMode::AllWords,
+        ParameterSplitMode::UnsetVariables,
+        ParameterSplitMode::EmptySetVariables,
+        ParameterSplitMode::SetVariables,
+    ] {
+        let expanded = expand_unquoted_parameter_defaults(stage, split_mode, acc);
+        if ctx.source == PayloadSource::Commands {
+            report_expansion_limits(&expanded, acc);
+        }
+
+        let Some(expanded_stage) = expanded.stage else {
+            continue;
+        };
+        if expanded_stage == *stage || seen_stages.contains(&expanded_stage) {
+            continue;
+        }
+
+        is_group_fed |= inspect_stage(&expanded_stage, ctx, acc);
+        seen_stages.push(expanded_stage);
+    }
+    is_group_fed
+}
+
+/// Report the parts of a stage that its expansion could not resolve.
+fn report_expansion_limits(expanded: &ExpandedParameterStage, acc: &mut AnalysisAccumulator) {
+    if expanded.diagnostics.has_ambiguous_ansi {
+        acc.reach_limit(AMBIGUOUS_ANSI_ESCAPE);
+    }
+
+    if expanded.diagnostics.hit_depth_limit {
+        acc.reach_limit(TOO_LONG);
+    }
+
+    if expanded.has_unknown_parameter {
+        acc.reach_limit(UNCLEAR_END);
     }
 }
 
@@ -279,8 +294,15 @@ pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAcc
         }
         report_substitution(&scan, acc);
         analyze_payloads(&scan, depth, acc);
-        for subscript in &scan.array_subscripts {
-            inspect_raw_array_subscript(subscript, depth, acc);
+        inspect_array_subscripts(&scan, depth, acc);
+    }
+}
+
+/// Analyze the substitutions in array subscripts and arithmetic, where quotes do not protect them.
+fn inspect_array_subscripts(scan: &ShellScan, depth: usize, acc: &mut AnalysisAccumulator) {
+    for subscript in &scan.array_subscripts {
+        for text in raw_subscript_texts(subscript, acc) {
+            analyze_expansions(&text, depth + 1, acc);
         }
     }
 }

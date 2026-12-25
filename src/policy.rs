@@ -48,6 +48,9 @@ pub use self::{
 };
 pub(crate) use self::{
     control_chars::detect_blocked_control_chars,
-    session_guard::{detect_persistent_session_hijack, extract_inline_aliases},
+    session_guard::{
+        detect_persistent_session_hijack, evaluated_texts, extract_inline_aliases,
+        is_read_with_certainty, unset_function_names,
+    },
     tokenizer::read_ansi_quote,
 };

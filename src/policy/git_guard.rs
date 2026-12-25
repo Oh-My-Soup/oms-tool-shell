@@ -81,7 +81,7 @@ impl GitGuardPolicy {
 
     /// Inspect `command` (optionally using `working_dir` to detect single-argument
     /// `git checkout <existing-path>` discards) and return [`GitGuardDecision::Blocked`] if any
-    /// destructive Git command is detected or if nesting/launcher limits are exceeded.
+    /// destructive Git command is detected or if part of the command cannot be read with certainty.
     pub fn evaluate(&self, command: &str, working_dir: Option<&Path>) -> GitGuardDecision {
         if self.mode == GitGuardMode::Off {
             return GitGuardDecision::Allow;
@@ -110,14 +110,16 @@ impl GitGuardPolicy {
         if let Some(found) = violation {
             return GitGuardDecision::Blocked(found);
         }
-        if outcome.depth_exceeded {
+        if outcome.is_incomplete {
             return GitGuardDecision::Blocked(GitGuardViolation {
                 kind: GitGuardViolationKind::NestingLimitExceeded,
                 command_segment: command.trim().to_owned(),
                 reason: format!(
-                    "command nesting depth exceeded git guard safety limit ({MAX_GIT_GUARD_DEPTH})"
+                    "git guard could not read all of the command, because it is nested deeper than {MAX_GIT_GUARD_DEPTH} levels, too long, or has a quote, substitution or here-document without a clear end"
                 ),
-                suggestion: "simplify nested shell wrappers or command substitutions".to_owned(),
+                suggestion:
+                    "simplify nested shell wrappers or command substitutions, and close all quotes"
+                        .to_owned(),
             });
         }
         GitGuardDecision::Allow
@@ -177,7 +179,8 @@ impl GitGuardPolicy {
             "rebase" | "merge" | "pull" | "cherry-pick" | "revert"
                 if self.mode == GitGuardMode::StrictSharedCheckout =>
             {
-                let continues_or_aborts = rest.iter().any(|arg| {
+                // Behind another option, it can be the value, as in `git merge -m --abort topic`.
+                let continues_or_aborts = rest.first().is_some_and(|arg| {
                     matches!(arg.as_str(), "--continue" | "--abort" | "--skip" | "--quit")
                 });
                 if continues_or_aborts {
@@ -236,23 +239,18 @@ impl GitGuardPolicy {
                 {
                     has_destructive_push_flag = true;
                 } else if let Some(cluster) = short_flag_cluster(arg) {
+                    // The rest of the argument, or else the next one, is the value of `-o`.
                     let flags = cluster.split('o').next().unwrap_or_default();
-                    if flags.contains('f') {
-                        has_hard_force = true;
-                    }
-                    if flags.contains('d') {
-                        has_destructive_push_flag = true;
-                    }
+                    has_hard_force |= flags.contains('f');
+                    has_destructive_push_flag |= flags.contains('d');
+                    skip_next_value = cluster.len() == flags.len() + 1;
                 }
+
                 // Options that consume the following token as a value when not using `=`.
-                if matches!(
+                skip_next_value |= matches!(
                     arg.as_str(),
-                    "--repo" | "--receive-pack" | "--exec" | "--push-option" | "-o"
-                ) || short_flag_cluster(arg)
-                    .is_some_and(|cluster| cluster.ends_with('o') && !cluster.contains('='))
-                {
-                    skip_next_value = true;
-                }
+                    "--repo" | "--receive-pack" | "--exec" | "--push-option"
+                );
                 continue;
             }
             // Any positional argument starting with `+` (force refspec) or `:` (delete refspec,
@@ -349,9 +347,10 @@ impl GitGuardPolicy {
         raw_segment: &str,
         working_dir: Option<&Path>,
     ) -> Option<GitGuardViolation> {
-        let has_force = has_short_flag(args, 'f', &['b', 'B', 't'])
+        // `-t` takes no value from the next argument, so `-t -f` has both options.
+        let has_force = has_short_flag(args, 'f', &['b', 'B'])
             || args.iter().any(|arg| is_long_option(arg, "--force"));
-        let has_force_branch = has_short_flag(args, 'B', &['b', 't']);
+        let has_force_branch = has_short_flag(args, 'B', &['b']);
         if has_force_branch {
             return Some(GitGuardViolation {
                 kind: GitGuardViolationKind::ForceDeleteBranch,
@@ -363,11 +362,17 @@ impl GitGuardPolicy {
             });
         }
 
-        let creates_branch = has_short_flag(args, 'b', &['B', 't'])
+        let creates_branch = has_short_flag(args, 'b', &['B'])
             || args.iter().any(|arg| is_long_option(arg, "--orphan"));
-        let mut discards_paths = args
-            .iter()
-            .any(|arg| arg == "--" || arg == "." || is_long_option(arg, "--pathspec-from-file"));
+        // `--ours` and `--theirs` only work with paths.
+        let mut discards_paths = has_short_flag(args, '2', &['b', 'B'])
+            || has_short_flag(args, '3', &['b', 'B'])
+            || args.iter().any(|arg| {
+                matches!(arg.as_str(), "--" | ".")
+                    || is_long_option(arg, "--pathspec-from-file")
+                    || is_long_option(arg, "--ours")
+                    || is_long_option(arg, "--theirs")
+            });
         if !discards_paths && !creates_branch {
             let mut positional_count = 0usize;
             let mut first_positional: Option<&str> = None;
@@ -407,14 +412,13 @@ impl GitGuardPolicy {
                     break;
                 }
             }
-            if !discards_paths && positional_count == 1 {
-                if let (Some(dir), Some(target)) = (working_dir, first_positional) {
-                    // Single-argument `git checkout <existing-path>` discards local edits in that
-                    // path without `--`.
-                    if dir.join(target).symlink_metadata().is_ok() {
-                        discards_paths = true;
-                    }
-                }
+            if let (1, Some(target)) = (positional_count, first_positional) {
+                // Single-argument `git checkout <existing-path>` discards local edits in that path
+                // without `--`. The name of a branch cannot have a wildcard, or begin with a `:` as
+                // `:(glob)*.rs` does.
+                discards_paths |= target.starts_with(':')
+                    || target.contains(['*', '?', '['])
+                    || working_dir.is_some_and(|dir| dir.join(target).symlink_metadata().is_ok());
             }
         }
 
@@ -441,7 +445,7 @@ impl GitGuardPolicy {
     }
 
     fn check_switch(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-        let discards = has_short_flag(args, 'f', &['c', 'C', 't'])
+        let discards = has_short_flag(args, 'f', &['c', 'C'])
             || args.iter().any(|arg| {
                 is_long_option(arg, "--discard-changes") || is_long_option(arg, "--force")
             });
@@ -453,7 +457,7 @@ impl GitGuardPolicy {
                 suggestion: "commit or stash changes before switching branches".to_owned(),
             });
         }
-        let force_create = has_short_flag(args, 'C', &['c', 't'])
+        let force_create = has_short_flag(args, 'C', &['c'])
             || args.iter().any(|arg| is_long_option(arg, "--force-create"));
         if force_create {
             return Some(GitGuardViolation {
@@ -504,8 +508,10 @@ fn check_branch(args: &[String], raw_segment: &str) -> Option<GitGuardViolation>
 }
 
 fn check_restore(args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-    let has_staged =
-        has_short_flag(args, 'S', &['s']) || args.iter().any(|arg| is_long_option(arg, "--staged"));
+    let is_staged = |arg: &String| is_long_option(arg, "--staged");
+    // Behind the `--`, it is the name of a file.
+    let has_staged = has_short_flag(args, 'S', &['s'])
+        || args.iter().take_while(|arg| *arg != "--").any(is_staged);
     let has_worktree = has_short_flag(args, 'W', &['s'])
         || args.iter().any(|arg| is_long_option(arg, "--worktree"));
     // `git restore --staged <file>` only unstages; without `--staged`, or with `--worktree`,

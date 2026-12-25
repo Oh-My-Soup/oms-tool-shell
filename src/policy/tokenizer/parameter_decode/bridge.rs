@@ -29,7 +29,7 @@ impl SubstKind {
 pub(super) enum OpenSubst {
     #[default]
     None,
-    /// Immediately after `$(` — the next character decides whether this is `$((` arithmetic,
+    /// Immediately after `$(`: the next character decides whether this is `$((` arithmetic,
     /// empty `$()`, or a `$(…)` command substitution.
     AfterDollarParen,
     /// Inside `$(…)` with `extra_parens` nested literal `(` open.
@@ -316,15 +316,14 @@ fn build_reopened_candidate(
 ) -> Option<String> {
     let mut distinct: Vec<&BridgeCloser> = Vec::with_capacity(closers.len());
     for closer in closers {
-        if let Some(prev) = distinct.last_mut() {
-            if prev.offset == closer.offset {
+        match distinct.last_mut() {
+            Some(prev) if prev.offset == closer.offset => {
                 if prev.is_reopener && !closer.is_reopener {
                     *prev = closer;
                 }
-                continue;
             }
+            _ => distinct.push(closer),
         }
-        distinct.push(closer);
     }
     if distinct.len() < 2 {
         return None;
