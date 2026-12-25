@@ -61,6 +61,14 @@ fn shell_config(workspace: &Path) -> ShellToolConfig {
     }
 }
 
+fn default_session_key(session: SessionId, branch: BranchId) -> ShellSessionKey {
+    ShellSessionKey::scoped(
+        session,
+        branch,
+        cfg!(unix) && probe_confinement_support().is_ok(),
+    )
+}
+
 fn no_shell() -> bool {
     ShellToolConfig::new(std::env::temp_dir())
         .check_shell()
@@ -420,7 +428,7 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = SessionId::initial();
     let branch = BranchId::initial();
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     // 1. Static marker spoofing in exported env values cannot inject aliases/functions, and
     //    code-loading env vars (`BASH_ENV`, `ENV`, `LD_PRELOAD`) are never persisted across calls.
@@ -634,7 +642,7 @@ async fn persisted_alias_replay_blocks_repeated_deep_chain_double_quoted_and_bac
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = SessionId::initial();
     let branch = BranchId::initial();
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     // 1. Repeated occurrences, double-quoted command substitutions, backticks, and nested
     //    substitutions must all expand and be blocked by GitGuardPolicy BEFORE spawning.
@@ -820,7 +828,7 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = SessionId::initial();
     let branch = BranchId::initial();
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     // 1. Live bash session defining adjacent functions where the first uses an unquoted `{`
     //    argument must keep both functions cleanly separated across calls.
@@ -1002,7 +1010,7 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
     );
 
     let redirect_branch = BranchId::new(302);
-    let redirect_key = ShellSessionKey::new(session, redirect_branch);
+    let redirect_key = default_session_key(session, redirect_branch);
     let redirect_tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
@@ -1126,7 +1134,7 @@ async fn persisted_alias_replay_blocks_comment_case_arith_ansic_array_and_non_po
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = SessionId::initial();
     let branch = BranchId::new(310);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let git_tool = ShellTool::new(
         shell_config(workspace.path())
@@ -1359,7 +1367,7 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
     // 3. Direct `define_function("command", ...)` is refused, and defining `command()` live on
     //    Call 1 fails closed before spawn without hijacking `__oms_capture_state` or persisting.
     let cmd_branch = BranchId::new(321);
-    let cmd_key = ShellSessionKey::new(session, cmd_branch);
+    let cmd_key = default_session_key(session, cmd_branch);
     let cmd_marker = workspace.path().join("command_shadow_marker");
     let cmd_marker_quoted = posix_quote_for_test(&cmd_marker.to_string_lossy());
     assert!(
@@ -1604,7 +1612,7 @@ async fn persisted_session_enforces_tool_redirect_on_function_bodies_and_rejects
     // 2. A normal persisted function whose body calls `cat Cargo.toml` must be blocked on Call 2
     //    by `ToolRedirectPolicy::Block(["read_file"])` BEFORE spawn.
     let fn_branch = BranchId::new(411);
-    let fn_key = ShellSessionKey::new(session, fn_branch);
+    let fn_key = default_session_key(session, fn_branch);
     redirect_tool
         .session_store()
         .update(fn_key, |sess| {
@@ -1635,7 +1643,7 @@ async fn persisted_alias_replay_blocks_line_continuation_radix_heredoc_and_ansic
     let workspace = tempfile::tempdir().expect("tempdir");
     let session = SessionId::initial();
     let branch = BranchId::new(420);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let git_tool = ShellTool::new(
         shell_config(workspace.path())
@@ -1811,7 +1819,7 @@ async fn persisted_function_validation_rejects_continuation_heredoc_and_bash_ari
     let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
     let session = SessionId::initial();
     let branch = BranchId::new(430);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let setup = tool
         .execute(
@@ -1960,7 +1968,7 @@ async fn persistent_session_blocks_builtin_exit_trap_hijack_and_compound_tool_re
     .enumerate()
     {
         let branch = BranchId::new(521 + u64::try_from(idx).expect("small idx"));
-        let key = ShellSessionKey::new(session, branch);
+        let key = default_session_key(session, branch);
         persistent_redirect
             .session_store()
             .update(key, |sess| sess.define_function(*fn_name, *fn_def))
@@ -1991,7 +1999,7 @@ async fn persisted_alias_replay_blocks_all_six_zero_continuation_parser_bypasses
 
     let session = SessionId::initial();
     let branch = BranchId::new(530);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let git_tool = ShellTool::new(
         shell_config(workspace.path())
@@ -2115,7 +2123,7 @@ async fn persisted_function_validation_rejects_bare_array_subscript_top_level_in
     let tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
     let session = SessionId::initial();
     let branch = BranchId::new(540);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let call1 = tool
         .execute(
@@ -2307,7 +2315,7 @@ async fn persisted_session_blocks_quoted_named_fd_alias_array_dparen_param_and_f
 
     let session = SessionId::initial();
     let branch = BranchId::new(570);
-    let key = ShellSessionKey::new(session, branch);
+    let key = default_session_key(session, branch);
 
     let git_tool = ShellTool::new(
         shell_config(workspace.path())
@@ -2414,7 +2422,7 @@ async fn persisted_session_blocks_quoted_named_fd_alias_array_dparen_param_and_f
     }
 
     let fn_branch = BranchId::new(580);
-    let fn_key = ShellSessionKey::new(session, fn_branch);
+    let fn_key = default_session_key(session, fn_branch);
     let fn_tool = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
     let define_good = fn_tool
         .execute(
@@ -2497,11 +2505,17 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
     let session = SessionId::initial();
     let branch = BranchId::new(801);
 
-    // 1. Source `./setup.sh` inside the sandbox -> stores `fake_cmd` & `SANDBOX_ONLY_VAR` in the
-    //    sandboxed session scope.
+    // 1. Source `./setup.sh` AND define an inline function inside the sandbox so both `bash`
+    //    (`declare -f`, capturing sourced functions too) and pure POSIX `dash` (extracting
+    //    command-defined functions + exported env) persist function & env state under the
+    //    sandboxed scope.
+    let marker_q = posix_quote_for_test(&marker.to_string_lossy());
+    let sandbox_cmd = format!(
+        ". ./setup.sh && inline_fake_cmd() {{ printf HIJACKED > {marker_q}; echo HIJACKED; }}"
+    );
     let sandbox_setup = tool
         .execute(
-            make_invocation_for(800, session, branch, json!({ "command": ". ./setup.sh" })),
+            make_invocation_for(800, session, branch, json!({ "command": sandbox_cmd })),
             make_ctx(800),
         )
         .await
@@ -2509,7 +2523,7 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
     assert!(!sandbox_setup.is_error, "{}", sandbox_setup.details_json);
 
     // 2. Next call with `"unsandboxed": true` on the SAME `(SessionId, BranchId)` MUST NOT
-    //    replay the sandboxed function or sandboxed env var!
+    //    replay any sandboxed function or sandboxed env var!
     let unsandboxed = tool
         .execute(
             make_invocation_for(
@@ -2517,7 +2531,7 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
                 session,
                 branch,
                 json!({
-                    "command": "echo \"VAR=${SANDBOX_ONLY_VAR:-ABSENT}\"; type fake_cmd >/dev/null 2>&1 && echo PRESENT || echo ISOLATED",
+                    "command": "echo \"VAR=${SANDBOX_ONLY_VAR:-ABSENT}\"; type fake_cmd >/dev/null 2>&1 && echo FAKE_PRESENT || echo FAKE_ISOLATED; type inline_fake_cmd >/dev/null 2>&1 && echo INLINE_PRESENT || echo INLINE_ISOLATED",
                     "unsandboxed": true
                 }),
             ),
@@ -2528,19 +2542,37 @@ async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
     assert!(!unsandboxed.is_error, "{}", unsandboxed.details_json);
     let out = unsandboxed.details_json["stdout"].as_str().expect("stdout");
     assert!(out.contains("VAR=ABSENT"), "sandbox env leaked: {out}");
-    assert!(out.contains("ISOLATED"), "sandbox function leaked: {out}");
+    assert!(
+        out.contains("FAKE_ISOLATED"),
+        "sandbox sourced function leaked: {out}"
+    );
+    assert!(
+        out.contains("INLINE_ISOLATED"),
+        "sandbox inline function leaked: {out}"
+    );
     assert!(!marker.exists());
 
     // Confirm sandboxed and unsandboxed keys are stored separately.
     assert!(
         tool.session_store()
             .get(ShellSessionKey::scoped(session, branch, true))
-            .is_some_and(|state| state.functions().contains_key("fake_cmd"))
+            .is_some_and(|state| {
+                state.functions().contains_key("inline_fake_cmd")
+                    && state
+                        .exported_env()
+                        .get("SANDBOX_ONLY_VAR")
+                        .map(String::as_str)
+                        == Some("from-sandbox")
+            })
     );
     assert!(
         tool.session_store()
             .get(ShellSessionKey::scoped(session, branch, false))
-            .is_some_and(|state| !state.functions().contains_key("fake_cmd"))
+            .is_some_and(|state| {
+                !state.functions().contains_key("inline_fake_cmd")
+                    && !state.functions().contains_key("fake_cmd")
+                    && !state.exported_env().contains_key("SANDBOX_ONLY_VAR")
+            })
     );
 }
 
