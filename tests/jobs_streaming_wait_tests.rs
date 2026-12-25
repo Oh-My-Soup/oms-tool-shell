@@ -1629,3 +1629,95 @@ async fn wait_response_bounds_combined_output_below_rpc_frame_limit_and_omits_ov
         .expect("lines");
     assert!(!lines.is_empty(), "read_output must return captured lines");
 }
+
+#[tokio::test]
+async fn interleaved_stdout_and_stderr_spill_redacts_split_secret_before_combining() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let secret = b"ghp_Zq81LmN0pQrStUvWxYz4567AbCDEF890";
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_scratch_dir(scratch.path())
+            .with_output_redactor(StreamingTestRedactor::shared(secret))
+            .with_output_shaping(64, 0)
+            .with_stream_progress_chunks(true),
+    );
+
+    let collector = ChunkCollector::new();
+    let call_id = LogicalCallId::new(330);
+    let ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::new(call_id, Arc::clone(&collector) as Arc<dyn ProgressSink>),
+        cancel: CancelSignal::never(),
+        earlier_settled: EarlierSettled::default(),
+    };
+
+    // Emit the first half of the secret on stdout, sleep briefly while emitting a warning on
+    // stderr so the async readers deliver interleaved Stdout -> Stderr -> Stdout chunks, then
+    // emit the second half on stdout plus enough lines to trigger spill-to-disk.
+    let cmd = "i=1; while [ $i -le 12 ]; do printf 'pad-%02d: forcing spill file creation cleanly\\n' $i; i=$((i+1)); done; \
+               printf 'request 197 authorization=ghp_Zq81LmN0pQrStUvWxYz4567AbC'; \
+               sleep 0.05; \
+               printf 'WARN slow request 195\\n' >&2; \
+               sleep 0.05; \
+               printf 'DEF890\\n'";
+
+    let output = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                330,
+                json!({
+                    "command": cmd,
+                    "max_output_bytes": 256
+                }),
+            ),
+            ctx,
+        )
+        .await
+        .expect("interleaved stdout/stderr command succeeds");
+
+    assert!(!output.is_error, "{}", output.details_json);
+    assert_eq!(output.artifacts.len(), 1);
+
+    let spill_path = Path::new(
+        output.details_json["output_summary"]["artifact_path"]
+            .as_str()
+            .expect("artifact_path"),
+    );
+    let disk_text = fs::read_to_string(spill_path).expect("read spill file");
+    let inline = output.details_json["output_summary"]["output"]
+        .as_str()
+        .expect("inline output");
+    let stdout = output.details_json["stdout"].as_str().expect("stdout");
+    let stderr = output.details_json["stderr"].as_str().expect("stderr");
+    let progress_text: String = collector
+        .chunks()
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect();
+
+    for (label, text) in [
+        ("spill_file", disk_text.as_str()),
+        ("inline_output", inline),
+        ("stdout", stdout),
+        ("stderr", stderr),
+        ("progress", progress_text.as_str()),
+    ] {
+        assert!(
+            !text.contains("ghp_Zq81") && !text.contains("4567AbC") && !text.contains("DEF890"),
+            "{label} leaked secret fragment: {text}"
+        );
+    }
+    assert!(
+        disk_text.contains("[REDACTED]") && disk_text.contains("WARN slow request 195"),
+        "spill_file={disk_text}"
+    );
+    assert!(
+        stdout.contains("request 197 authorization=[REDACTED]"),
+        "stdout={stdout}"
+    );
+}

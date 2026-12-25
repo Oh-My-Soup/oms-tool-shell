@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 
-use super::{host_system::HostSystem, tokenizer::ShellToken};
+use super::{
+    host_system::HostSystem, inline_code::shell_reads_program_from_stdin, tokenizer::ShellToken,
+};
 
 pub(super) fn is_grouping_or_shell_prefix_keyword(tok: &str) -> bool {
     matches!(
@@ -201,12 +203,7 @@ pub(super) fn find_interpreter(
         let bin = system.program_name(word);
         // `. /dev/stdin` runs what the pipe delivers.
         let sources_stdin = matches!(bin.as_ref(), "." | "source")
-            && args.first().is_some_and(|file| {
-                matches!(
-                    file.as_str(),
-                    "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
-                )
-            });
+            && args.first().is_some_and(|file| is_stdin_path(file));
         if sources_stdin || is_pipe_interpreter(&bin, system) {
             return Some((bin.into_owned(), args.to_vec()));
         }
@@ -236,10 +233,34 @@ pub(super) fn find_program(words: &[String], system: HostSystem) -> Option<Cow<'
     }
 }
 
+/// Whether `path` names the process's standard input stream.
+pub(super) fn is_stdin_path(path: &str) -> bool {
+    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
 /// Whether an interpreter with these arguments reads its program from the standard input.
-pub(super) fn reads_program_from_stdin(args: &[String]) -> bool {
-    args.iter()
-        .all(|arg| arg.starts_with('-') || arg == "/dev/stdin")
+pub(super) fn reads_program_from_stdin(bin: &str, args: &[String]) -> bool {
+    if matches!(bin, "." | "source") {
+        return args.first().is_some_and(|file| is_stdin_path(file));
+    }
+    if is_posix_shell(bin) {
+        return shell_reads_program_from_stdin(args);
+    }
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx = idx.saturating_add(1);
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        idx = idx.saturating_add(1);
+    }
+    match args.get(idx).map(String::as_str) {
+        None | Some("-") => true,
+        Some(path) => is_stdin_path(path),
+    }
 }
 
 /// Options of a program that starts another one.

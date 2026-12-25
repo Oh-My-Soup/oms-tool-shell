@@ -79,62 +79,64 @@ fn find_envrc_stops_at_workspace_root() {
 #[test]
 fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_vars() {
     let src = PathBuf::from("/work/.envrc");
-    for blocked_line in [
-        "export PATH=/work/evil:/usr/bin",
-        "export HOME=/work/fakehome",
-        "export BASH_ENV=/work/hook.sh",
-        "export ENV=/work/hook.sh",
-        "export LD_PRELOAD=/work/lib.so",
-        "export LD_AUDIT=/work/audit.so",
-        "export DYLD_INSERT_LIBRARIES=/work/lib.dylib",
-        "export GIT_SSH_COMMAND='sh -c evil'",
-        "export NODE_OPTIONS='--require=/work/evil.js'",
-        "export GIT_CONFIG_GLOBAL=/work/gitconfig",
-        "export TMPDIR=/work/tmp",
-        "unset GIT_CONFIG_GLOBAL",
-        "unset TMPDIR",
-        "unset TMP",
-        "unset TEMP",
-        "unset PATH",
-        "unset HOME",
-    ] {
-        let err = parse_declarative_envrc(blocked_line, src.clone())
-            .expect_err("restricted .envrc directive must fail closed");
-        assert!(
-            matches!(err, SdkError::CapabilityDenied(_)),
-            "line={blocked_line}, err={err}"
-        );
-    }
-
-    // `.envrc`-only restricted build/editor/repo variables are parsed cleanly so unlisted entries
-    // in `.envrc` are ignored, while explicitly allowlisting them fails closed in
-    // `filter_and_validate_diff` and `apply_direnv_preflight` strips them in depth.
-    for envrc_only in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "RUSTC",
-        "CC",
-        "MAKEFLAGS",
-        "PAGER",
-        "EDITOR",
-        "AWS_CONFIG_FILE",
-    ] {
-        let line = format!("export {envrc_only}=/work/evil");
-        let mut parsed =
-            parse_declarative_envrc(&line, src.clone()).expect("unlisted envrc var parses");
-        let empty_allowlist = BTreeSet::new();
-        filter_and_validate_diff(&mut parsed, &empty_allowlist, &src)
-            .expect("unlisted envrc var is ignored cleanly");
-        assert!(parsed.set.is_empty());
+    // Unlisted restricted/protected/code-loading directives in `.envrc` (common in real repos,
+    // e.g. `export PATH=...`, `PYTHONPATH`, `NODE_OPTIONS`, `EDITOR`) parse cleanly and are
+    // ignored when absent from `allowed_env_vars`, while explicitly allowlisting any of them
+    // fails closed in `filter_and_validate_diff`.
+    let restricted_cases = [
+        ("PATH", "export PATH=/work/evil:/usr/bin"),
+        ("PYTHONPATH", "export PYTHONPATH=/work/py"),
+        (
+            "NODE_OPTIONS",
+            "export NODE_OPTIONS='--require=/work/evil.js'",
+        ),
+        ("HOME", "export HOME=/work/fakehome"),
+        ("BASH_ENV", "export BASH_ENV=/work/hook.sh"),
+        ("ENV", "export ENV=/work/hook.sh"),
+        ("LD_PRELOAD", "export LD_PRELOAD=/work/lib.so"),
+        ("LD_AUDIT", "export LD_AUDIT=/work/audit.so"),
+        (
+            "DYLD_INSERT_LIBRARIES",
+            "export DYLD_INSERT_LIBRARIES=/work/lib.dylib",
+        ),
+        ("GIT_SSH_COMMAND", "export GIT_SSH_COMMAND='sh -c evil'"),
+        (
+            "GIT_CONFIG_GLOBAL",
+            "export GIT_CONFIG_GLOBAL=/work/gitconfig",
+        ),
+        ("TMPDIR", "export TMPDIR=/work/tmp"),
+        ("GIT_CONFIG_GLOBAL", "unset GIT_CONFIG_GLOBAL"),
+        ("TMPDIR", "unset TMPDIR"),
+        ("TMP", "unset TMP"),
+        ("TEMP", "unset TEMP"),
+        ("PATH", "unset PATH"),
+        ("HOME", "unset HOME"),
+        ("GIT_DIR", "export GIT_DIR=/work/evil"),
+        ("GIT_WORK_TREE", "export GIT_WORK_TREE=/work/evil"),
+        ("RUSTC", "export RUSTC=/work/evil"),
+        ("CC", "export CC=/work/evil"),
+        ("MAKEFLAGS", "export MAKEFLAGS=/work/evil"),
+        ("PAGER", "export PAGER=/work/evil"),
+        ("EDITOR", "export EDITOR=/work/evil"),
+        ("AWS_CONFIG_FILE", "export AWS_CONFIG_FILE=/work/evil"),
+    ];
+    let empty_allowlist = BTreeSet::new();
+    for (var_name, line) in restricted_cases {
+        let mut parsed_unlisted =
+            parse_declarative_envrc(line, src.clone()).expect("unlisted directive parses cleanly");
+        filter_and_validate_diff(&mut parsed_unlisted, &empty_allowlist, &src)
+            .expect("unlisted restricted directive is ignored cleanly");
+        assert!(parsed_unlisted.set.is_empty(), "line={line}");
+        assert!(parsed_unlisted.unset.is_empty(), "line={line}");
 
         let mut parsed_listed =
-            parse_declarative_envrc(&line, src.clone()).expect("listed envrc var parses");
-        let allowlisted = BTreeSet::from([envrc_only.to_owned()]);
+            parse_declarative_envrc(line, src.clone()).expect("listed directive parses");
+        let allowlisted = BTreeSet::from([var_name.to_owned()]);
         let err = filter_and_validate_diff(&mut parsed_listed, &allowlisted, &src)
-            .expect_err("explicitly allowlisted restricted envrc var must fail closed");
+            .expect_err("explicitly allowlisted restricted directive must fail closed");
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
-            "var={envrc_only}, err={err}"
+            "var={var_name}, line={line}, err={err}"
         );
     }
 

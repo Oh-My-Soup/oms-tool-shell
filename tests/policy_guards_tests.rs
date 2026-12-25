@@ -15,7 +15,7 @@ use oms_sdk::{
 use oms_tool_shell::{
     ApplyPatchDetection, ApplyPatchPolicy, BashPatternApproval, BashPatternDecision,
     BashPatternPolicy, BashPatternRule, GitGuardDecision, GitGuardMode, GitGuardPolicy,
-    GitGuardViolationKind, SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
+    GitGuardViolationKind, SHELL_TOOL_ID, ShellRisk, ShellSandbox, ShellTool, ShellToolConfig,
     ToolRedirectDecision, ToolRedirectPolicy, WorktreeRewritePolicy, analyze_shell_command,
     detect_apply_patch,
 };
@@ -1114,5 +1114,195 @@ fn guards_inspect_commands_inside_unquoted_parameter_defaults() {
     assert_eq!(
         git_guard.evaluate(quoted_data, None),
         GitGuardDecision::Allow
+    );
+}
+
+#[test]
+fn heredoc_and_here_string_inspect_shell_options_stdin_paths_piped_groups_privilege_and_dynamic_heads()
+ {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    for cmd in [
+        "bash -euo pipefail <<'EOF'\ngit push --force origin main\nEOF",
+        "bash -oeu pipefail <<'EOF'\ngit push --force origin main\nEOF",
+        "bash -oeuo pipefail errexit <<'EOF'\ngit push --force origin main\nEOF",
+        "bash -oc pipefail 'git push --force origin main'",
+        "bash --rcfile /dev/null <<'EOF'\ngit push --force origin main\nEOF",
+        "bash -o pipefail /dev/fd/0 arg1 <<'EOF'\ngit push --force origin main\nEOF",
+        "bash /dev/stdin arg1 <<'EOF'\ngit push --force origin main\nEOF",
+        "sh - arg1 <<'EOF'\ngit push --force origin main\nEOF",
+        ". /dev/fd/0 arg1 <<'EOF'\ngit push --force origin main\nEOF",
+        "cat <<'EOF' | (cd sub && bash)\ngit push --force origin main\nEOF",
+        "cat <<'EOF' | { cd sub; bash -euo pipefail; }\ngit push --force origin main\nEOF",
+        "cat <<< 'git push --force origin main' | (cd sub && bash)",
+        "sudo -s <<'EOF'\ngit push --force origin main\nEOF",
+        "sudo -i <<'EOF'\ngit push --force origin main\nEOF",
+        "sudo -u root --shell <<'EOF'\ngit push --force origin main\nEOF",
+        "doas -s <<'EOF'\ngit push --force origin main\nEOF",
+        "su - me <<'EOF'\ngit push --force origin main\nEOF",
+        "su <<'EOF'\ngit push --force origin main\nEOF",
+        "su me -- -euo pipefail <<'EOF'\ngit push --force origin main\nEOF",
+        "runuser -l bob <<'EOF'\ngit push --force origin main\nEOF",
+        "runuser -u bob bash <<'EOF'\ngit push --force origin main\nEOF",
+        "$SHELL <<'EOF'\ngit push --force origin main\nEOF",
+        "env $SHELL <<'EOF'\ngit push --force origin main\nEOF",
+        "/bin/?h <<'EOF'\ngit push --force origin main\nEOF",
+        "$(which sh) <<'EOF'\ngit push --force origin main\nEOF",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy must deny shell-fed heredoc/here-string: {cmd:?}"
+        );
+        assert!(
+            matches!(
+                git_guard.evaluate(cmd, None),
+                GitGuardDecision::Blocked(ref violation)
+                    if violation.kind == GitGuardViolationKind::ForcePush
+            ),
+            "GitGuardPolicy must block shell-fed heredoc/here-string: {cmd:?}"
+        );
+    }
+
+    // Non-shell consumers (data writes, piped grep, explicit script filenames) remain allowed.
+    for benign in [
+        "cat > NOTES.md <<'EOF'\ngit push --force origin main\nEOF",
+        "cat <<'EOF' | (cd sub && grep push)\ngit push --force origin main\nEOF",
+        "bash -euo pipefail script.sh <<'EOF'\ngit push --force origin main\nEOF",
+        "su me -- script.sh <<'EOF'\ngit push --force origin main\nEOF",
+    ] {
+        let analysis = analyze_shell_command(benign);
+        assert_eq!(
+            deny_policy.evaluate(benign, &analysis),
+            BashPatternDecision::Unmatched,
+            "benign heredoc consumer must not be denied: {benign:?}"
+        );
+        assert_eq!(
+            git_guard.evaluate(benign, None),
+            GitGuardDecision::Allow,
+            "benign heredoc consumer must not be blocked by git guard: {benign:?}"
+        );
+    }
+}
+
+#[test]
+fn pattern_deny_evaluates_redirect_and_assignment_rules_after_equal_length_prior_command() {
+    let redirect_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "echo * > *.env",
+        BashPatternApproval::Deny,
+    ));
+    for cmd in [
+        "echo KEY=1 > prod.env",
+        "cd sub && echo KEY=1 > prod.env",
+        "ls -la; echo KEY=1 > prod.env",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                redirect_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "redirect deny rule must match command: {cmd:?}"
+        );
+    }
+
+    let assign_policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "AWS_PROFILE=prod *",
+        BashPatternApproval::Deny,
+    ));
+    for cmd in [
+        "AWS_PROFILE=prod terraform apply",
+        "echo hi there; AWS_PROFILE=prod terraform apply",
+        "cd infra && AWS_PROFILE=prod terraform apply",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                assign_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "assignment deny rule must match command: {cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn su_double_dash_forwards_shell_c_payload_to_policy_guards_and_risk_analyzer() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    for cmd in [
+        "su me -- -c 'git push --force origin main'",
+        "su me -- -lc 'git push --force origin main'",
+        "su - me -- -euo pipefail -c 'git push --force origin main'",
+        "su -- me -c 'git push --force origin main'",
+    ] {
+        let analysis = analyze_shell_command(cmd);
+        assert!(
+            matches!(
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
+            ),
+            "BashPatternPolicy must deny su -- -c command: {cmd:?}"
+        );
+        assert!(
+            matches!(
+                git_guard.evaluate(cmd, None),
+                GitGuardDecision::Blocked(ref violation)
+                    if violation.kind == GitGuardViolationKind::ForcePush
+            ),
+            "GitGuardPolicy must block su -- -c command: {cmd:?}"
+        );
+        assert!(
+            analysis.has_risk(|risk| matches!(risk, ShellRisk::PrivilegeEscalation { .. })),
+            "risk analyzer must flag privilege escalation for {cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn guards_fail_closed_when_analysis_budget_is_exhausted_by_nested_parameter_expansions() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let git_guard = GitGuardPolicy::destructive();
+
+    // Build a ~4 KiB nested-eval command (nesting depth 4 < MAX_PATTERN_WALK_DEPTH=6) with three
+    // parameter expansions per level producing distinct split modes so `AnalysisAccumulator`'s
+    // 1 MiB byte budget is exhausted BEFORE reaching the following line.
+    let padding = "a".repeat(3800);
+    let mut script = format!(": {padding}");
+    for _ in 0..4 {
+        let escaped = script.replace('\'', "'\\''");
+        script = format!("eval '{escaped}' '; :' ${{X:-:}} ${{Y-a}} ${{Z:+b}}");
+    }
+    let payload = format!("{script}\nbash -c 'x=$(git push --force origin main)'");
+    assert!(
+        payload.len() < 8 * 1024,
+        "reproducer should stay ~4 KiB, got {} bytes",
+        payload.len()
+    );
+
+    let analysis = analyze_shell_command(&payload);
+    assert!(
+        matches!(
+            deny_policy.evaluate(&payload, &analysis),
+            BashPatternDecision::Deny { ref rule_pattern, .. }
+                if rule_pattern == "<nesting-limit>"
+        ),
+        "BashPatternPolicy must fail closed via <nesting-limit> when byte budget is exhausted"
+    );
+    assert!(
+        matches!(
+            git_guard.evaluate(&payload, None),
+            GitGuardDecision::Blocked(ref violation)
+                if violation.kind == GitGuardViolationKind::NestingLimitExceeded
+        ),
+        "GitGuardPolicy must fail closed via NestingLimitExceeded when byte budget is exhausted"
     );
 }

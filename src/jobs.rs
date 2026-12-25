@@ -41,7 +41,7 @@ pub use self::{
 };
 use crate::{
     output_sink::{OutputSinkConfig, OutputSummary},
-    pipe_streams::{PipeStreamKind, PipeStreams, PipeStreamsSnapshot},
+    pipe_streams::{PipeStreams, PipeStreamsSnapshot},
     session::{CapturedSessionState, SessionStateCapture},
 };
 
@@ -433,13 +433,14 @@ impl ShellJobController {
         }
 
         let pid = process.id();
-        let handles = match self.create_stream_handles(&job_id, &spec.command) {
-            Ok(handles) => handles,
-            Err(err) => {
-                drop(process.kill_and_reap().await);
-                return Err(err);
-            }
-        };
+        let handles =
+            match StreamHandles::create(&job_id, &spec.command, self.config.stream_ring_bytes) {
+                Ok(handles) => handles,
+                Err(err) => {
+                    drop(process.kill_and_reap().await);
+                    return Err(err);
+                }
+            };
 
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunkMsg>(256);
         let stdout_reader = process
@@ -501,13 +502,13 @@ impl ShellJobController {
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
-                            buffers.ingest(&msg, &handles);
+                            let redacted = buffers.ingest(&msg, &handles);
                             if spec.stream_progress {
                                 if let Some(reporter) = &progress {
                                     let prev_emit = last_progress_emit;
                                     if let Err(err) = emit_throttled_progress(
                                         reporter,
-                                        &msg.bytes,
+                                        redacted.as_ref(),
                                         buffers.combined.total_bytes(),
                                         self.config.progress_chunk_max_bytes,
                                         throttle,
@@ -617,6 +618,7 @@ impl ShellJobController {
                 });
                 drop(process);
                 drop(state_capture);
+                buffers.finish_redactors(&handles);
                 if spec.stream_progress && !emitted_progress && buffers.combined.total_bytes() > 0 {
                     if let Some(reporter) = &progress {
                         let preview = buffers.combined.preview();
@@ -706,7 +708,7 @@ impl ShellJobController {
         }
 
         let pid = process.id();
-        let handles = match self.create_stream_handles(&name, &command) {
+        let handles = match StreamHandles::create(&name, &command, self.config.stream_ring_bytes) {
             Ok(handles) => handles,
             Err(err) => {
                 drop(process.kill_and_reap().await);
@@ -819,26 +821,6 @@ impl ShellJobController {
         Ok(self
             .get_job_for(session_id, branch_id, &name)
             .unwrap_or(initial_snapshot))
-    }
-
-    fn create_stream_handles(
-        &self,
-        job_id: &str,
-        command: &str,
-    ) -> Result<StreamHandles, SdkError> {
-        let streams = PipeStreams::new(job_id, self.config.stream_ring_bytes);
-        let stdout_id =
-            streams.register_stream(PipeStreamKind::Stdout, "stdout", command, "stdout")?;
-        let stderr_id =
-            streams.register_stream(PipeStreamKind::Stderr, "stderr", command, "stderr")?;
-        let combined_id =
-            streams.register_stream(PipeStreamKind::Combined, "combined", command, "output")?;
-        Ok(StreamHandles {
-            streams,
-            stdout_id,
-            stderr_id,
-            combined_id,
-        })
     }
 
     fn ensure_capacity(&self) -> Result<(), SdkError> {

@@ -33,14 +33,15 @@ pub(super) fn find_shell_c_payload(args: &[String]) -> Option<ShellCodeArg<'_>> 
         {
             return Some(ShellCodeArg::Code(code));
         }
-        let takes_next = if arg.starts_with("--") {
+        let skip_values = if arg.starts_with("--") {
             has_flag |= matches!(arg.as_str(), "--command" | "--commands");
-            matches!(arg.as_str(), "--rcfile" | "--init-file")
+            usize::from(matches!(arg.as_str(), "--rcfile" | "--init-file"))
         } else {
             has_flag |= short_flag_cluster(arg).is_some_and(|flags| flags.contains('c'));
-            arg.ends_with(['o', 'O'])
+            arg.get(1..)
+                .map_or(0, |flags| flags.matches(['o', 'O']).count())
         };
-        idx += usize::from(takes_next);
+        idx = idx.saturating_add(skip_values);
     }
     has_flag.then(|| {
         args.get(idx)
@@ -48,9 +49,11 @@ pub(super) fn find_shell_c_payload(args: &[String]) -> Option<ShellCodeArg<'_>> 
     })
 }
 
-/// Whether a POSIX shell invocation passes `-s` before `--` or the first operand (reading commands
-/// from standard input even when positional arguments follow, e.g. `bash -s arg1`).
-pub(super) fn has_shell_stdin_flag(args: &[String]) -> bool {
+/// Whether a POSIX shell invocation reads commands from standard input, accounting for
+/// value-taking options (`-o`, `-O`, `--rcfile`, `--init-file`), `-c`/`--command`, `-s`,
+/// `-`, `/dev/stdin`, `/dev/fd/0`, and `/proc/self/fd/0`.
+pub(super) fn shell_reads_program_from_stdin(args: &[String]) -> bool {
+    let mut has_s = false;
     let mut idx = 0usize;
     while let Some(arg) = args
         .get(idx)
@@ -60,22 +63,39 @@ pub(super) fn has_shell_stdin_flag(args: &[String]) -> bool {
         if arg == "--" {
             break;
         }
-        let takes_next = if arg.starts_with("--") {
-            matches!(arg.as_str(), "--rcfile" | "--init-file")
+        if arg.starts_with("--command=")
+            || arg.starts_with("--commands=")
+            || matches!(arg.as_str(), "--command" | "--commands")
+        {
+            return false;
+        }
+        let skip_values = if arg.starts_with("--") {
+            usize::from(matches!(arg.as_str(), "--rcfile" | "--init-file"))
         } else {
-            if short_flag_cluster(arg).is_some_and(|flags| flags.contains('s')) {
-                return true;
+            if let Some(flags) = short_flag_cluster(arg) {
+                if flags.contains('c') {
+                    return false;
+                }
+                has_s |= flags.contains('s');
             }
-            arg.ends_with(['o', 'O'])
+            arg.get(1..)
+                .map_or(0, |flags| flags.matches(['o', 'O']).count())
         };
-        idx = idx.saturating_add(usize::from(takes_next));
+        idx = idx.saturating_add(skip_values);
     }
-    false
+    if has_s {
+        return true;
+    }
+    matches!(
+        args.get(idx).map(String::as_str),
+        None | Some("-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+    )
 }
 
 /// Find the command payload passed to `su` or `runuser` via `-c`, combined short options such as
-/// `-lc`, `--command`, or `--session-command`, even when a target username precedes the option
-/// (for example `su -lc 'git push'` or `su me --command='git push'`).
+/// `-lc`, `--command`, or `--session-command`, even when a target username precedes the option or
+/// `--` forwards shell arguments (for example `su -lc 'git push'`, `su me --command='git push'`,
+/// or `su me -- -c 'git push'`).
 pub(super) fn find_su_command_payload(args: &[String]) -> Option<&str> {
     const SHORT_VALUE_FLAGS: &[char] = &['s', 'g', 'G', 'w', 'u', 'C', 't'];
     const LONG_VALUE_FLAGS: &[&str] = &[
@@ -86,14 +106,30 @@ pub(super) fn find_su_command_payload(args: &[String]) -> Option<&str> {
         "--user",
     ];
     let mut idx = 0usize;
+    let mut seen_user = false;
     while let Some(arg) = args.get(idx) {
         idx = idx.saturating_add(1);
         if arg == "--" {
+            if let Some(rest) = args.get(idx..) {
+                if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(rest) {
+                    return Some(code);
+                }
+                if !seen_user {
+                    if let Some(ShellCodeArg::Code(code)) =
+                        rest.get(1..).and_then(find_shell_c_payload)
+                    {
+                        return Some(code);
+                    }
+                }
+            }
             break;
         }
         if arg == "-" || !arg.starts_with('-') {
             // Positional username or standalone login `-`; GNU su/runuser still parse options
             // appearing after the username until `--`.
+            if arg != "-" {
+                seen_user = true;
+            }
             continue;
         }
         if arg.starts_with("--") {

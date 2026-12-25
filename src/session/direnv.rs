@@ -313,12 +313,6 @@ pub fn parse_declarative_envrc(
                         source_file.display()
                     )));
                 }
-                if is_sandbox_protected_env_var(token) {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "refused unsetting protected variable `{token}` in declarative .envrc at {}:{line_no}",
-                        source_file.display()
-                    )));
-                }
                 set.remove(token);
                 if unset_set.len() < MAX_DIRENV_VARS {
                     unset_set.insert(token.to_owned());
@@ -338,12 +332,6 @@ pub fn parse_declarative_envrc(
         if !is_safe_posix_ident(key) {
             return Err(SdkError::CapabilityDenied(format!(
                 "invalid variable name `{key}` at {}:{line_no}",
-                source_file.display()
-            )));
-        }
-        if is_sandbox_protected_env_var(key) || is_code_loading_env_var(key) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refused setting restricted or code-loading variable `{key}` in declarative .envrc at {}:{line_no}",
                 source_file.display()
             )));
         }
@@ -694,8 +682,8 @@ impl DirenvPreflight {
 
         // Fail-closed allowlist filter (`CS-34`): first drop names not explicitly listed in
         // `DirenvConfig::allowed_env_vars`, then refuse any surviving restricted/code-loading
-        // variable so unlisted `.envrc` variables (e.g. `export EDITOR=vim`) are ignored cleanly
-        // rather than breaking every workspace command.
+        // variable so unlisted `.envrc` entries (e.g. `export PATH=...`, `PYTHONPATH`,
+        // `NODE_OPTIONS`, `EDITOR`) are ignored cleanly rather than breaking workspace commands.
         filter_and_validate_diff(&mut diff, &self.config.allowed_env_vars, &envrc_path)?;
 
         if !use_external_cli {
@@ -731,8 +719,17 @@ fn filter_and_validate_diff(
             source_file.display()
         )));
     }
-    diff.unset
-        .retain(|key| allowed_env_vars.contains(key) && !is_sandbox_protected_env_var(key));
+    diff.unset.retain(|key| allowed_env_vars.contains(key));
+    if let Some(bad) = diff
+        .unset
+        .iter()
+        .find(|key| is_sandbox_protected_env_var(key))
+    {
+        return Err(SdkError::CapabilityDenied(format!(
+            "refused unsetting protected variable `{bad}` from `{}`",
+            source_file.display()
+        )));
+    }
     Ok(())
 }
 

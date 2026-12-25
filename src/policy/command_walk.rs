@@ -9,13 +9,13 @@ use super::{
     git_command,
     host_system::HostSystem,
     inline_code::{
-        ShellCodeArg, find_shell_c_payload, find_su_command_payload, has_shell_stdin_flag,
-        short_flag_cluster,
+        ShellCodeArg, find_shell_c_payload, find_su_command_payload, has_short_flag,
+        is_long_option, shell_reads_program_from_stdin, short_flag_cluster,
     },
     launcher::{
-        begins_with_named_group, env_split_string, find_interpreter,
-        is_grouping_or_shell_prefix_keyword, is_posix_shell, reads_program_from_stdin,
-        skip_launcher_prefix, split_assignment,
+        begins_compound_command, begins_with_named_group, env_split_string,
+        is_grouping_or_shell_prefix_keyword, is_posix_shell, is_stdin_path, skip_launcher_prefix,
+        split_assignment,
     },
     risk::AnalysisAccumulator,
     structure_scan::{PayloadSource, PipelineStage, scan_shell_structure},
@@ -76,6 +76,9 @@ pub(super) struct WalkedCommand<'a> {
     pub(super) part_idx: usize,
     /// Whether this part ended with a grouping `)` (used for POSIX `name()` detection).
     pub(super) has_closing_paren: bool,
+    /// Whether this callback is the first visit for its simple-command slice (before unwrapping
+    /// any launcher prefixes such as `env`, `sudo`, or `timeout`).
+    pub(super) is_first_in_slice: bool,
     /// Current recursion depth (`0` for top-level commands).
     pub(super) depth: usize,
 }
@@ -161,6 +164,9 @@ where
     match walker.walk_command(command, 0) {
         ControlFlow::Continue(()) | ControlFlow::Break(()) => {}
     }
+    if walker.acc.is_budget_exhausted() {
+        walker.outcome.depth_exceeded = true;
+    }
     walker.outcome
 }
 
@@ -175,8 +181,11 @@ struct SliceContext<'a> {
 
 #[derive(Clone, Copy, Default)]
 struct StageStdinRole {
-    /// Whether this stage starts a POSIX shell reading commands from standard input.
+    /// Whether this stage starts a POSIX shell (or dynamic command head) reading from stdin.
     reads_shell_stdin: bool,
+    /// Whether this stage opens a compound command (`(`, `{`, `if`, `while`, ...) whose subsequent
+    /// pipelines inherit stdin when fed by a pipe (e.g. `cat <<'EOF' | (cd sub && bash)`).
+    starts_group: bool,
     /// Whether this stage has only compound-closing tokens (e.g. `}`, `)`, `fi`, `done`, `esac`)
     /// so redirections attached to it feed the enclosing compound command.
     is_compound_closer: bool,
@@ -194,11 +203,15 @@ where
     F: FnMut(WalkedCommand<'_>) -> ControlFlow<()>,
 {
     fn walk_command(&mut self, command: &str, depth: usize) -> ControlFlow<()> {
-        if depth >= self.options.max_depth {
+        if depth >= self.options.max_depth || !self.acc.charge(command.len()) {
             self.outcome.depth_exceeded = true;
             return ControlFlow::Break(());
         }
         let scan = scan_shell_structure(command, self.acc);
+        if self.acc.is_budget_exhausted() {
+            self.outcome.depth_exceeded = true;
+            return ControlFlow::Break(());
+        }
         let mut pipeline_roles: Vec<Vec<StageStdinRole>> = Vec::with_capacity(scan.pipelines.len());
         let mut pending_here_strings: Vec<(usize, usize, String)> = Vec::new();
 
@@ -235,7 +248,7 @@ where
                     ] {
                         let expanded =
                             expand_unquoted_parameter_defaults(stage, split_mode, self.acc);
-                        if expanded.diagnostics.hit_depth_limit {
+                        if expanded.diagnostics.hit_depth_limit || self.acc.is_budget_exhausted() {
                             self.outcome.depth_exceeded = true;
                             return ControlFlow::Break(());
                         }
@@ -251,6 +264,7 @@ where
                             let expanded_role =
                                 classify_stage_stdin(&expanded_tokenized, self.acc.system);
                             role.reads_shell_stdin |= expanded_role.reads_shell_stdin;
+                            role.starts_group |= expanded_role.starts_group;
                             self.walk_tokenized_stage(
                                 expanded_trimmed,
                                 &expanded_tokenized,
@@ -376,6 +390,7 @@ where
                         stage_idx: ctx.stage_idx,
                         part_idx: ctx.part_idx,
                         has_closing_paren: ctx.has_closing_paren,
+                        is_first_in_slice: true,
                         depth: ctx.depth,
                     })?;
                 }
@@ -391,6 +406,7 @@ where
                 stage_idx: ctx.stage_idx,
                 part_idx: ctx.part_idx,
                 has_closing_paren: ctx.has_closing_paren,
+                is_first_in_slice: !yielded_any,
                 depth: ctx.depth,
             })?;
             yielded_any = true;
@@ -620,29 +636,269 @@ fn classify_stage_stdin(tokenized: &TokenizedStage, system: HostSystem) -> Stage
             .tokens
             .iter()
             .all(|tok| matches!(tok.text.as_str(), "}" | ")" | "fi" | "done" | "esac"));
+    let starts_group = tokenized
+        .tokens
+        .iter()
+        .find(|tok| tok.text != "!")
+        .is_some_and(|tok| begins_compound_command(&tok.text));
     let reads_shell_stdin = tokenized
         .tokens
         .split(|tok| tok.paren == ParenOperator::Group && tok.text == ")")
-        .any(|part| slice_reads_shell_from_stdin(part, system));
+        .any(|part| slice_reads_shell_from_stdin(part, system, 0));
     StageStdinRole {
         reads_shell_stdin,
+        starts_group,
         is_compound_closer,
     }
 }
 
-fn slice_reads_shell_from_stdin(tokens: &[ShellToken], system: HostSystem) -> bool {
-    find_interpreter(tokens, system).is_some_and(|(bin, args)| {
-        if matches!(bin.as_str(), "." | "source") {
-            return reads_program_from_stdin(&args);
+fn is_dynamic_command_head(token: &ShellToken) -> bool {
+    token.has_var_expansion
+        || token.has_unquoted_expansion
+        || !token.hidden_parameters.is_empty()
+        || (token.has_pattern && !matches!(token.text.as_str(), "[" | "[["))
+}
+
+fn sudo_or_doas_starts_shell(bin: &str, args: &[String]) -> bool {
+    const SUDO_VALUE_SHORT_FLAGS: &[char] = &[
+        'a', 'C', 'c', 'D', 'g', 'G', 'h', 'p', 'R', 'r', 'T', 't', 'U', 'u', 'w',
+    ];
+    if has_short_flag(args, 's', SUDO_VALUE_SHORT_FLAGS) {
+        return true;
+    }
+    if bin == "sudo" && has_short_flag(args, 'i', SUDO_VALUE_SHORT_FLAGS) {
+        return true;
+    }
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        idx = idx.saturating_add(1);
+        if arg == "--" {
+            break;
         }
-        if !is_posix_shell(&bin) {
+        if !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (opt_name, attached) = match arg.split_once('=') {
+                Some((name, val)) => (name, Some(val)),
+                None => (arg.as_str(), None),
+            };
+            if opt_name.len() >= 4
+                && (is_long_option(opt_name, "--shell")
+                    || (bin == "sudo" && is_long_option(opt_name, "--login")))
+            {
+                return true;
+            }
+            if attached.is_none()
+                && [
+                    "--auth-type",
+                    "--chdir",
+                    "--chroot",
+                    "--close-from",
+                    "--command",
+                    "--command-timeout",
+                    "--group",
+                    "--host",
+                    "--other-user",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--user",
+                ]
+                .iter()
+                .any(|name| is_long_option(opt_name, name))
+            {
+                idx = idx.saturating_add(1);
+            }
+            continue;
+        }
+        if let Some(cluster) = short_flag_cluster(arg) {
+            let prefix = cluster
+                .split(SUDO_VALUE_SHORT_FLAGS)
+                .next()
+                .unwrap_or_default();
+            if cluster.len() == prefix.len().saturating_add(1) {
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    false
+}
+
+enum SuStdinDisposition<'a> {
+    InlineCommand,
+    DirectCommand(usize),
+    ShellArgs(&'a [String]),
+}
+
+fn classify_su_or_runuser<'a>(bin: &str, args: &'a [String]) -> SuStdinDisposition<'a> {
+    const SHORT_VALUE_FLAGS: &[char] = &['s', 'g', 'G', 'w', 'u', 'C', 't'];
+    const LONG_VALUE_FLAGS: &[&str] = &[
+        "--shell",
+        "--group",
+        "--supp-group",
+        "--whitelist-environment",
+        "--user",
+    ];
+    if find_su_command_payload(args).is_some() {
+        return SuStdinDisposition::InlineCommand;
+    }
+    let mut idx = 0usize;
+    let mut has_runuser_u = false;
+    let mut seen_user = false;
+    while let Some(arg) = args.get(idx) {
+        idx = idx.saturating_add(1);
+        if arg == "--" {
+            if has_runuser_u {
+                return if idx < args.len() {
+                    SuStdinDisposition::DirectCommand(idx)
+                } else {
+                    SuStdinDisposition::ShellArgs(&[])
+                };
+            }
+            if seen_user {
+                return SuStdinDisposition::ShellArgs(args.get(idx..).unwrap_or_default());
+            }
+            return SuStdinDisposition::ShellArgs(
+                args.get(idx.saturating_add(1)..).unwrap_or_default(),
+            );
+        }
+        if arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            let (opt_name, attached) = match arg.split_once('=') {
+                Some((name, val)) => (name, Some(val)),
+                None => (arg.as_str(), None),
+            };
+            if bin == "runuser" && is_long_option(opt_name, "--user") {
+                has_runuser_u = true;
+            }
+            if attached.is_none()
+                && LONG_VALUE_FLAGS
+                    .iter()
+                    .any(|name| is_long_option(opt_name, name))
+            {
+                idx = idx.saturating_add(1);
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            let cluster = arg.get(1..).unwrap_or_default();
+            for (byte_pos, flag) in cluster.char_indices() {
+                if bin == "runuser" && flag == 'u' {
+                    has_runuser_u = true;
+                }
+                if SHORT_VALUE_FLAGS.contains(&flag) {
+                    let after_flag = byte_pos.saturating_add(flag.len_utf8());
+                    if after_flag == cluster.len() {
+                        idx = idx.saturating_add(1);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        let arg_pos = idx.saturating_sub(1);
+        if has_runuser_u {
+            return SuStdinDisposition::DirectCommand(arg_pos);
+        }
+        if seen_user {
+            return SuStdinDisposition::ShellArgs(args.get(arg_pos..).unwrap_or_default());
+        }
+        seen_user = true;
+    }
+    SuStdinDisposition::ShellArgs(&[])
+}
+
+fn slice_reads_shell_from_stdin(
+    tokens: &[ShellToken],
+    system: HostSystem,
+    mut launcher_steps: usize,
+) -> bool {
+    let words: Vec<String> = tokens.iter().map(|token| token.text.clone()).collect();
+    let mut idx = 0usize;
+    while let Some((word, args)) = words.get(idx..).and_then(<[String]>::split_first) {
+        if words.get(idx..).is_some_and(begins_with_named_group) {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if split_assignment(word).is_some() || is_grouping_or_shell_prefix_keyword(word) {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        // Dynamic command heads (`$SHELL`, `$(which sh)`, `/bin/?h`) may invoke any shell; fail
+        // closed so attached here-documents and here-strings are always inspected (`CS-34`).
+        if tokens.get(idx).is_some_and(is_dynamic_command_head) {
+            return true;
+        }
+        let bin = system.program_name(word);
+        if matches!(bin.as_ref(), "." | "source") {
+            return args.first().is_some_and(|file| is_stdin_path(file));
+        }
+        if is_posix_shell(bin.as_ref()) {
+            return shell_reads_program_from_stdin(args);
+        }
+        if bin.as_ref() == "eval" {
+            return true;
+        }
+        if bin.as_ref() == "command" && is_command_builtin_query(args) {
             return false;
         }
-        if find_shell_c_payload(&args).is_some() {
+        if matches!(bin.as_ref(), "su" | "runuser") {
+            match classify_su_or_runuser(bin.as_ref(), args) {
+                SuStdinDisposition::InlineCommand => return false,
+                SuStdinDisposition::ShellArgs(shell_args) => {
+                    return shell_reads_program_from_stdin(shell_args);
+                }
+                SuStdinDisposition::DirectCommand(offset) => {
+                    let next_idx = idx.saturating_add(1).saturating_add(offset);
+                    if next_idx >= words.len() {
+                        return true;
+                    }
+                    launcher_steps = launcher_steps.saturating_add(1);
+                    if launcher_steps > MAX_LAUNCHER_STEPS {
+                        return true;
+                    }
+                    idx = next_idx;
+                    continue;
+                }
+            }
+        }
+        if bin.as_ref() == "env" {
+            if let Some(code) = env_split_string(args) {
+                if launcher_steps >= MAX_LAUNCHER_STEPS {
+                    return true;
+                }
+                let split_stage = PipelineStage {
+                    text: code,
+                    hidden_parameters: Vec::new(),
+                };
+                let split_tokens = tokenize_stage(&split_stage).tokens;
+                return slice_reads_shell_from_stdin(
+                    &split_tokens,
+                    system,
+                    launcher_steps.saturating_add(1),
+                );
+            }
+        }
+        if matches!(bin.as_ref(), "parallel" | "xargs") {
             return false;
         }
-        reads_program_from_stdin(&args) || has_shell_stdin_flag(&args)
-    })
+        if let Some(next_idx) = skip_launcher_prefix(bin.as_ref(), &words, idx) {
+            launcher_steps = launcher_steps.saturating_add(1);
+            if launcher_steps > MAX_LAUNCHER_STEPS {
+                return true;
+            }
+            idx = next_idx;
+            continue;
+        }
+        if matches!(bin.as_ref(), "sudo" | "doas") {
+            return sudo_or_doas_starts_shell(bin.as_ref(), args);
+        }
+        return false;
+    }
+    false
 }
 
 /// Whether a here-document or here-string attached to `owner` feeds stdin into a shell.
@@ -662,12 +918,25 @@ fn owner_feeds_shell_stdin(
     if role.reads_shell_stdin {
         return true;
     }
-    // Downstream stage in the same pipeline reading piped output into a shell (e.g. `cat <<'EOF' | sh`).
-    if pipeline
-        .get(stage_idx.saturating_add(1)..)
-        .is_some_and(|tail| tail.iter().any(|stage| stage.reads_shell_stdin))
-    {
-        return true;
+    // Downstream stage in the same pipeline reading piped output into a shell (e.g. `cat <<'EOF' | sh`),
+    // or starting a compound group whose subsequent pipelines read stdin (e.g.
+    // `cat <<'EOF' | (cd sub && bash)`).
+    if let Some(tail) = pipeline.get(stage_idx.saturating_add(1)..) {
+        if tail.iter().any(|stage| stage.reads_shell_stdin) {
+            return true;
+        }
+        if tail.iter().any(|stage| stage.starts_group)
+            && pipeline_roles
+                .get(pipeline_idx.saturating_add(1)..)
+                .is_some_and(|later| {
+                    later
+                        .iter()
+                        .flat_map(|stages| stages.iter())
+                        .any(|stage| stage.reads_shell_stdin)
+                })
+        {
+            return true;
+        }
     }
     // Compound-closing redirection (e.g. `{ bash; } <<'EOF'` or `(sh) <<< '...'`): check whether
     // an earlier stage inside the enclosing group reads commands from stdin.

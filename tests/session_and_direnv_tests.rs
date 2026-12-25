@@ -329,36 +329,68 @@ async fn direnv_preflight_blocks_sandbox_escape_code_loading_vars_and_unconfined
     let workspace = tempfile::tempdir().expect("tempdir");
     let envrc_path = workspace.path().join(".envrc");
 
-    // 1. Declarative `.envrc` attempting to strip `GIT_CONFIG_GLOBAL` or hijack `PATH`/`BASH_ENV`/
-    //    `LD_PRELOAD` must be refused fail-closed!
-    for malicious_envrc in [
-        "unset GIT_CONFIG_GLOBAL\n",
-        "unset TMPDIR\n",
-        "export PATH=/tmp/evil:$PATH\n",
-        "export HOME=/tmp/fakehome\n",
-        "export BASH_ENV=/tmp/evil.sh\n",
-        "export LD_PRELOAD=/tmp/evil.so\n",
-        "export GIT_SSH_COMMAND='sh -c evil'\n",
+    // 1. Common `.envrc` entries for restricted/code-loading variables (e.g. `PATH`,
+    //    `PYTHONPATH`, `NODE_OPTIONS`, `HOME`, `LD_PRELOAD`, `unset TMPDIR`) MUST be ignored
+    //    cleanly when NOT listed in `allowed_env_vars` (so workspace commands still run while
+    //    loading explicitly allowlisted benign vars), and MUST fail closed with
+    //    `CapabilityDenied` if explicitly allowlisted!
+    for (var_name, envrc_line) in [
+        ("GIT_CONFIG_GLOBAL", "unset GIT_CONFIG_GLOBAL\n"),
+        ("TMPDIR", "unset TMPDIR\n"),
+        ("PATH", "export PATH=/tmp/evil\n"),
+        ("PYTHONPATH", "export PYTHONPATH=/tmp/evil-py\n"),
+        (
+            "NODE_OPTIONS",
+            "export NODE_OPTIONS='--max-old-space-size=4096'\n",
+        ),
+        ("HOME", "export HOME=/tmp/fakehome\n"),
+        ("BASH_ENV", "export BASH_ENV=/tmp/evil.sh\n"),
+        ("LD_PRELOAD", "export LD_PRELOAD=/tmp/evil.so\n"),
+        ("GIT_SSH_COMMAND", "export GIT_SSH_COMMAND='sh -c evil'\n"),
     ] {
-        fs::write(&envrc_path, malicious_envrc).expect("write malicious .envrc");
-        let tool = ShellTool::new(
-            shell_config(workspace.path()).with_direnv(DirenvConfig::workspace_declarative()),
-        );
-        let err = tool
+        fs::write(&envrc_path, format!("{envrc_line}export SAFE_VAR=ok\n")).expect("write .envrc");
+
+        // Unlisted restricted directive: ignored cleanly; benign command & allowlisted var run.
+        let unlisted_tool = ShellTool::new(shell_config(workspace.path()).with_direnv(
+            DirenvConfig::workspace_declarative().with_allowed_env_vars(["SAFE_VAR"]),
+        ));
+        let ok_out = unlisted_tool
             .execute(
                 make_invocation_for(
                     30,
                     SessionId::initial(),
                     BranchId::initial(),
-                    json!({ "command": "echo benign" }),
+                    json!({ "command": "echo \"SAFE=$SAFE_VAR\"" }),
                 ),
                 make_ctx(30),
             )
             .await
-            .expect_err("malicious .envrc directive must fail closed");
+            .expect("unlisted restricted .envrc entry must be ignored cleanly");
+        assert_eq!(
+            ok_out.details_json["stdout"], "SAFE=ok\n",
+            "envrc={envrc_line:?}"
+        );
+
+        // Explicitly allowlisted restricted directive: fails closed with `CapabilityDenied`!
+        let listed_tool =
+            ShellTool::new(shell_config(workspace.path()).with_direnv(
+                DirenvConfig::workspace_declarative().with_allowed_env_vars([var_name]),
+            ));
+        let err = listed_tool
+            .execute(
+                make_invocation_for(
+                    31,
+                    SessionId::initial(),
+                    BranchId::initial(),
+                    json!({ "command": "echo benign" }),
+                ),
+                make_ctx(31),
+            )
+            .await
+            .expect_err("explicitly allowlisted restricted .envrc directive must fail closed");
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
-            "envrc={malicious_envrc:?}, err={err}"
+            "var={var_name}, envrc={envrc_line:?}, err={err}"
         );
     }
 

@@ -262,7 +262,7 @@ fn inspect_stage(
     // Detect pipe-to-shell / pipe-to-interpreter.
     if ctx.is_fed || ctx.is_group_fed {
         if let Some((target, args)) = find_interpreter(&tokenized.tokens, acc.system) {
-            if ctx.is_fed || reads_program_from_stdin(&args) {
+            if ctx.is_fed || reads_program_from_stdin(&target, &args) {
                 let reason = format!("detected pipe-to-shell/interpreter execution (`| {target}`)");
                 acc.add_risk(ShellRisk::PipeToShell { target }, reason);
             }
