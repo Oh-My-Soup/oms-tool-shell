@@ -113,6 +113,9 @@ pub struct ShellJobSnapshot {
     pub started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
+    /// Monotonic controller event sequence stamped when this job settles or reaches `Ready`.
+    #[serde(default)]
+    pub last_event_seq: u64,
 }
 
 /// A spawned child process owned by the streaming runner or a background job task.

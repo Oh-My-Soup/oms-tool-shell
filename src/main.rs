@@ -1,5 +1,5 @@
 //! `oms-tool-shell` — Standalone Protobuf stdio RPC server binary for POSIX shell execution
-//! (RFC-0001 v5, §4.4 Slot 3, Phase 2).
+//! (RFC-0001 §4.4 Slot 3).
 
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "command line output")]
@@ -8,7 +8,9 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
 use oms_sdk::{parse_connection_epoch, run_stdio_server};
-use oms_tool_shell::{ShellSandbox, ShellToolConfig, build_rpc_server};
+use oms_tool_shell::{
+    ShellSandbox, ShellToolConfig, WaitToolConfig, build_rpc_server, build_rpc_server_with_wait,
+};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
@@ -16,6 +18,7 @@ struct CliOptions {
     timeout_ms: Option<u64>,
     max_output_bytes: Option<usize>,
     sandbox: ShellSandbox,
+    enable_background_jobs: bool,
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -28,6 +31,7 @@ where
     let mut timeout_ms: Option<u64> = None;
     let mut max_output_bytes: Option<usize> = None;
     let mut sandbox = ShellSandbox::default();
+    let mut enable_background_jobs = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--connection-epoch" {
@@ -79,6 +83,8 @@ where
             sandbox = parse_sandbox(val)?;
         } else if arg == "--confined" {
             sandbox = ShellSandbox::Workspace;
+        } else if arg == "--enable-background-jobs" {
+            enable_background_jobs = true;
         } else {
             return Err(format!("unknown argument `{arg}`"));
         }
@@ -96,6 +102,7 @@ where
         timeout_ms,
         max_output_bytes,
         sandbox,
+        enable_background_jobs,
     })
 }
 
@@ -123,8 +130,10 @@ fn main() -> ExitCode {
         config = config.with_default_max_output_bytes(bytes);
     }
 
-    run_stdio_server(
-        "oms-tool-shell",
-        build_rpc_server(config).serve_stdio(opts.connection_epoch),
-    )
+    let server = if opts.enable_background_jobs {
+        build_rpc_server_with_wait(config, WaitToolConfig::for_rpc())
+    } else {
+        build_rpc_server(config)
+    };
+    run_stdio_server("oms-tool-shell", server.serve_stdio(opts.connection_epoch))
 }

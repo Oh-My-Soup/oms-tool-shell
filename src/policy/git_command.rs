@@ -47,7 +47,7 @@ const VALUE_OPTIONS: &[&str] = &[
 
 /// Split the arguments into the options of `git` itself, with their values, and the subcommand with
 /// its arguments.
-fn split_options(args: &[String]) -> (Vec<(&str, &str)>, &[String]) {
+pub(super) fn split_options(args: &[String]) -> (Vec<(&str, &str)>, &[String]) {
     let mut options = Vec::new();
     let mut rest = args;
     while let Some((arg, after)) = rest.split_first().filter(|(arg, _)| arg.starts_with('-')) {
@@ -157,4 +157,47 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
         commands.push(join_words(words.skip_while(is_option)));
     }
     commands
+}
+
+/// Expand inline `git -c alias.<name>=<subcmd>` definitions (without leading `!`, which Git runs
+/// as a Git subcommand rather than via a shell) into `git <subcmd> ...` command lines so policy
+/// guards inspect aliased destructive Git commands (e.g. `git -c alias.p='push --force' p`).
+pub(super) fn alias_expansions(args: &[String]) -> Vec<String> {
+    let (options, command) = split_options(args);
+    let invoked = command.first().map(String::as_str);
+    let rest_joined = command
+        .get(1..)
+        .filter(|tail| !tail.is_empty())
+        .map(|tail| join_words(tail.iter()));
+    let mut expanded = Vec::new();
+    for &(opt, setting) in &options {
+        if opt != "-c" {
+            continue;
+        }
+        let Some((key, raw_value)) = setting.split_once('=') else {
+            continue;
+        };
+        let Some(alias_name) = key
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("alias."))
+            .and_then(|_| key.get(6..))
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let value = raw_value.trim();
+        if value.is_empty() || value.starts_with('!') {
+            continue;
+        }
+        if invoked.is_some_and(|sub| sub.eq_ignore_ascii_case(alias_name)) {
+            if let Some(tail) = &rest_joined {
+                expanded.push(format!("git {value} {tail}"));
+            } else {
+                expanded.push(format!("git {value}"));
+            }
+        } else {
+            expanded.push(format!("git {value}"));
+        }
+    }
+    expanded
 }

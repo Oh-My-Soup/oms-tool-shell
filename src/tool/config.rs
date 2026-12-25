@@ -1,6 +1,6 @@
 //! Configuration and structured input parsing for [`super::ShellTool`].
 
-use std::{path::PathBuf, time::Duration};
+use std::{fmt, path::PathBuf, time::Duration};
 
 use oms_confinement::{CHILD_LOCALE, default_search_path};
 use oms_platform_pty::PtySize;
@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::{
     jobs::JobControllerConfig,
-    output_sink::DEFAULT_ARTIFACT_MAX_BYTES,
+    output_sink::{DEFAULT_ARTIFACT_MAX_BYTES, OutputRedactor},
     policy::{
         ApplyPatchPolicy, BashPatternPolicy, GitGuardPolicy, ToolRedirectPolicy,
         WorktreeRewritePolicy,
@@ -46,7 +46,7 @@ pub enum ShellExecutionMode {
 }
 
 /// Configuration for [`super::ShellTool`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each boolean is an independent top-level configuration switch"
@@ -71,13 +71,13 @@ pub struct ShellToolConfig {
     /// cannot leave the sandbox, because nobody would see that it asked to.
     pub automatic_approval: bool,
     /// When `true`, persist `cwd` (strictly confined to `workspace_dir`), exported environment
-    /// variables, aliases, and functions across sequential calls per `(SessionId, BranchId)`.
+    /// variables, aliases, and functions across sequential calls per `(SessionId, BranchId, scope)`.
     pub persistent_session: bool,
     /// Explicit bounds applied to persistent shell session state.
     pub session_limits: ShellSessionLimits,
     /// Optional workspace-confined `direnv` `.envrc` preflight configuration.
     pub direnv: DirenvConfig,
-    /// Optional ordered glob approval policy (`allow` / `deny` / `prompt`).
+    /// Optional ordered glob restriction policy (`deny` / `prompt`).
     pub pattern_policy: Option<BashPatternPolicy>,
     /// Configurable guard protecting against destructive Git commands.
     pub git_guard: GitGuardPolicy,
@@ -87,11 +87,20 @@ pub struct ShellToolConfig {
     pub apply_patch_policy: ApplyPatchPolicy,
     /// Clone-first rewrite/suggestion policy for `git worktree add`.
     pub worktree_rewrite: WorktreeRewritePolicy,
+    /// Expose `name`, `ready`, and `auto_background_ms` in the `shell` schema and allow managed
+    /// background jobs/services. Only enable when the host also mounts [`crate::WaitTool`].
+    pub enable_background_jobs: bool,
+    /// Expose `pty`, `pty_cols`, and `pty_rows` in the `shell` schema and allow interactive PTY
+    /// execution. Only enable when the host subscribes to PTY control handles.
+    pub enable_pty: bool,
     /// Optional foreground duration after which long-running commands auto-background into
     /// [`crate::ShellJobController`].
     pub auto_background_after: Option<Duration>,
-    /// Optional session scratch directory where overflowing output spills to `local://<id>.log`.
+    /// Optional session scratch directory where overflowing output spills to `local://<id>.log`
+    /// when [`Self::output_redactor`] is also configured (`CS-55`).
     pub scratch_dir: Option<PathBuf>,
+    /// Secret redactor required before overflowing output is spilled to [`Self::scratch_dir`].
+    pub output_redactor: Option<OutputRedactor>,
     /// Head retention bytes for [`crate::OutputSink`] middle-elision (`0` disables middle-elision).
     pub output_head_bytes: usize,
     /// Optional per-line column cap in UTF-8 bytes (`0` disables per-line capping).
@@ -104,6 +113,30 @@ pub struct ShellToolConfig {
     pub pty_input_wait: PtyInputWaitConfig,
     /// Job controller bounds and defaults.
     pub job_controller: JobControllerConfig,
+}
+
+impl fmt::Debug for ShellToolConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ShellToolConfig")
+            .field("workspace_dir", &self.workspace_dir)
+            .field("shell_program", &self.shell_program)
+            .field("default_timeout_ms", &self.default_timeout_ms)
+            .field("default_max_output_bytes", &self.default_max_output_bytes)
+            .field("sandbox", &self.sandbox)
+            .field("allow_network", &self.allow_network)
+            .field("automatic_approval", &self.automatic_approval)
+            .field("persistent_session", &self.persistent_session)
+            .field("enable_background_jobs", &self.enable_background_jobs)
+            .field("enable_pty", &self.enable_pty)
+            .field("auto_background_after", &self.auto_background_after)
+            .field("scratch_dir", &self.scratch_dir)
+            .field(
+                "output_redactor_configured",
+                &self.output_redactor.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl ShellToolConfig {
@@ -134,8 +167,11 @@ impl ShellToolConfig {
             interceptor: ToolRedirectPolicy::off(),
             apply_patch_policy: ApplyPatchPolicy::Allow,
             worktree_rewrite: WorktreeRewritePolicy::off(),
+            enable_background_jobs: false,
+            enable_pty: false,
             auto_background_after: None,
             scratch_dir: None,
+            output_redactor: None,
             output_head_bytes: 0,
             output_max_columns: 0,
             output_artifact_max_bytes: DEFAULT_ARTIFACT_MAX_BYTES,
@@ -210,9 +246,23 @@ impl ShellToolConfig {
         self
     }
 
-    /// Configure ordered glob approval pattern rules (`allow` / `deny` / `prompt`).
+    /// Configure ordered glob restriction pattern rules (`deny` / `prompt`).
     pub fn with_pattern_policy(mut self, policy: BashPatternPolicy) -> Self {
         self.pattern_policy = Some(policy);
+        self
+    }
+
+    /// Enable or disable managed background jobs and named services (`name`, `ready`,
+    /// `auto_background_ms`). Only enable when the host also mounts [`crate::WaitTool`].
+    pub const fn with_background_jobs(mut self, enabled: bool) -> Self {
+        self.enable_background_jobs = enabled;
+        self
+    }
+
+    /// Enable or disable interactive PTY execution (`pty`, `pty_cols`, `pty_rows`). Only enable
+    /// when the host attaches a PTY controller via [`super::ShellTool::subscribe_pty_starts`].
+    pub const fn with_pty(mut self, enabled: bool) -> Self {
+        self.enable_pty = enabled;
         self
     }
 
@@ -240,18 +290,29 @@ impl ShellToolConfig {
         self
     }
 
-    /// Configure automatic background promotion threshold for long-running commands.
+    /// Configure automatic background promotion threshold for long-running commands and enable
+    /// background job support.
     pub fn with_auto_background_after(mut self, threshold: Duration) -> Self {
+        self.enable_background_jobs = true;
         self.auto_background_after = Some(threshold);
         self.job_controller.default_auto_background_after = Some(threshold);
         self
     }
 
-    /// Configure the session scratch directory for `local://<id>.log` spill artifacts.
+    /// Configure the session scratch directory for redacted `local://<id>.log` spill artifacts.
+    ///
+    /// Spill files are only written when [`Self::with_output_redactor`] is also configured.
     pub fn with_scratch_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         let path = dir.into();
         self.job_controller.scratch_dir = Some(path.clone());
         self.scratch_dir = Some(path);
+        self
+    }
+
+    /// Attach the secret redactor required before overflowing output is written to
+    /// [`Self::scratch_dir`] (`CS-55`).
+    pub fn with_output_redactor(mut self, redactor: OutputRedactor) -> Self {
+        self.output_redactor = Some(redactor);
         self
     }
 

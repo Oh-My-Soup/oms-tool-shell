@@ -1,9 +1,8 @@
 //! Detection of Codex-style `apply_patch` heredoc and quoted shell invocations.
 //!
-//! Mirrors `bash-apply-patch.ts`: recognizes `apply_patch <<'EOF' ... EOF`,
-//! `apply_patch <<-EOF ... EOF`, `apply_patch '...'`, and `apply_patch "..."` so hosts or
-//! tool callers can route patch payloads to a dedicated structured patch applier instead of
-//! executing raw shell text.
+//! Recognizes `apply_patch <<'EOF' ... EOF`, `apply_patch <<-EOF ... EOF`, `apply_patch '...'`,
+//! and `apply_patch "..."` so hosts or tool callers can route patch payloads to a dedicated
+//! structured patch applier instead of executing raw shell text.
 
 use serde::{Deserialize, Serialize};
 

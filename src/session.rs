@@ -7,15 +7,16 @@ pub(crate) mod env_guard;
 mod names;
 pub(crate) mod replay;
 mod snapshot;
+mod store;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use oms_contracts::{BranchId, SessionId};
+use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError};
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ pub use self::{
         apply_direnv_preflight, find_envrc, parse_declarative_envrc,
     },
     names::is_safe_posix_ident,
+    store::ShellSessionStore,
 };
 use self::{
     env_guard::{is_code_loading_env_var, is_ephemeral_env_var, is_sandbox_protected_env_var},
@@ -40,20 +42,45 @@ use self::{
 };
 use crate::policy::detect_blocked_control_chars;
 
-/// Typed session identity key for [`ShellSessionStore`] (`CS-27`, `CS-82`).
+/// Default maximum total UTF-8 byte length of the replayed alias and function preamble
+/// prepended to each shell command (16 KiB — comfortably under Linux's 128 KiB single-argument
+/// limit and Windows' 32,767-character command variable limit).
+pub const DEFAULT_MAX_REPLAY_BYTES: usize = 16 * 1024;
+
+/// Typed session identity key for [`ShellSessionStore`] (`CS-27`).
+///
+/// Sandboxed and unsandboxed calls keep separate states (`sandboxed: bool`) so functions,
+/// aliases, or variables captured inside the sandbox are never replayed outside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ShellSessionKey {
     pub session_id: SessionId,
     pub branch_id: BranchId,
+    #[serde(default = "default_sandboxed_scope")]
+    pub sandboxed: bool,
+}
+
+const fn default_sandboxed_scope() -> bool {
+    true
 }
 
 impl ShellSessionKey {
-    /// Construct a [`ShellSessionKey`] from typed `oms-contracts` IDs.
+    /// Construct a sandboxed [`ShellSessionKey`] from typed `oms-contracts` IDs.
     pub const fn new(session_id: SessionId, branch_id: BranchId) -> Self {
+        Self::scoped(session_id, branch_id, true)
+    }
+
+    /// Construct a [`ShellSessionKey`] explicitly scoped to sandboxed or unsandboxed execution.
+    pub const fn scoped(session_id: SessionId, branch_id: BranchId, sandboxed: bool) -> Self {
         Self {
             session_id,
             branch_id,
+            sandboxed,
         }
+    }
+
+    /// Construct an unsandboxed [`ShellSessionKey`].
+    pub const fn unsandboxed(session_id: SessionId, branch_id: BranchId) -> Self {
+        Self::scoped(session_id, branch_id, false)
     }
 }
 
@@ -70,6 +97,8 @@ pub struct ShellSessionLimits {
     pub max_functions: usize,
     /// Maximum UTF-8 byte length of any single persisted function definition.
     pub max_function_body_bytes: usize,
+    /// Maximum total UTF-8 byte length of the replayed alias and function preamble.
+    pub max_replay_bytes: usize,
     /// Maximum concurrent sessions retained inside a [`ShellSessionStore`].
     pub max_sessions: usize,
 }
@@ -82,6 +111,7 @@ impl Default for ShellSessionLimits {
             max_aliases: 128,
             max_functions: 64,
             max_function_body_bytes: 16 * 1024,
+            max_replay_bytes: DEFAULT_MAX_REPLAY_BYTES,
             max_sessions: 64,
         }
     }
@@ -100,6 +130,13 @@ pub struct StateUpdateReport {
     pub alias_count: usize,
     /// Number of functions currently persisted.
     pub function_count: usize,
+    /// Alias names omitted because storing them exceeded `max_aliases` or `max_replay_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_aliases: Vec<String>,
+    /// Function names omitted because storing them exceeded `max_functions`,
+    /// `max_function_body_bytes`, or `max_replay_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_functions: Vec<String>,
 }
 
 const MAX_STATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -275,7 +312,8 @@ impl ShellSessionState {
         &self.functions
     }
 
-    /// Update the session working directory, strictly confining it inside [`Self::workspace_root`].
+    /// Update the session working directory, strictly confining it inside [`Self::workspace_root`]
+    /// via [`WorkspaceBoundary`].
     ///
     /// Relative paths are resolved against the current `cwd`. Any path or symlink resolving
     /// outside [`Self::workspace_root`] is refused fail-closed with [`SdkError::CapabilityDenied`].
@@ -285,32 +323,35 @@ impl ShellSessionState {
         } else {
             self.cwd.join(target.as_ref())
         };
-        let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+        let boundary = WorkspaceBoundary::new(&self.workspace_root).map_err(|err| {
+            SdkError::InvalidArgument(format!(
+                "invalid workspace root `{}`: {err}",
+                self.workspace_root.display()
+            ))
+        })?;
+        let contained = boundary.resolve(&candidate).map_err(|err| match err {
+            WorkspacePathError::OutsideRoot { .. }
+            | WorkspacePathError::SymlinkEscape { .. }
+            | WorkspacePathError::ParentTraversal
+            | WorkspacePathError::HomeDirectory
+            | WorkspacePathError::Unresolvable {
+                is_symlink: true, ..
+            } => SdkError::CapabilityDenied(format!(
+                "working directory `{}` escapes workspace root `{}`: {err}",
+                target.as_ref().display(),
+                self.workspace_root.display()
+            )),
+            other => SdkError::NotFound(format!(
+                "working directory `{}` could not be resolved: {other}",
+                target.as_ref().display()
+            )),
+        })?;
+        let canon_target = canonicalize(&contained.absolute).map_err(|err| {
             SdkError::NotFound(format!(
                 "working directory `{}` does not exist: {err}",
                 target.as_ref().display()
             ))
         })?;
-        let canon_target = canonicalize(&candidate).map_err(|err| {
-            if meta.file_type().is_symlink() {
-                SdkError::CapabilityDenied(format!(
-                    "working directory `{}` is an unresolvable or escaping symlink: {err}",
-                    target.as_ref().display()
-                ))
-            } else {
-                SdkError::NotFound(format!(
-                    "working directory `{}` could not be resolved: {err}",
-                    target.as_ref().display()
-                ))
-            }
-        })?;
-        if !canon_target.starts_with(&self.workspace_root) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "working directory `{}` escapes workspace root `{}`",
-                target.as_ref().display(),
-                self.workspace_root.display()
-            )));
-        }
         if !canon_target.is_dir() {
             return Err(SdkError::NotFound(format!(
                 "working directory `{}` is not a directory",
@@ -411,6 +452,21 @@ impl ShellSessionState {
                 self.limits.max_aliases
             )));
         }
+        let existing_bytes = self
+            .aliases
+            .get(&key)
+            .map_or(0, |old| rendered_alias_bytes(&key, old));
+        let new_bytes = rendered_alias_bytes(&key, &val);
+        let projected = self
+            .replay_preamble_bytes()
+            .saturating_sub(existing_bytes)
+            .saturating_add(new_bytes);
+        if projected > self.limits.max_replay_bytes {
+            return Err(SdkError::InvalidArgument(format!(
+                "shell alias `{key}` exceeds total replay budget of {} bytes",
+                self.limits.max_replay_bytes
+            )));
+        }
         self.aliases.insert(key, val);
         Ok(())
     }
@@ -441,8 +497,37 @@ impl ShellSessionState {
                 self.limits.max_functions
             )));
         }
+        let existing_bytes = self
+            .functions
+            .get(&key)
+            .map_or(0, |old| rendered_function_bytes(old));
+        let new_bytes = rendered_function_bytes(&body);
+        let projected = self
+            .replay_preamble_bytes()
+            .saturating_sub(existing_bytes)
+            .saturating_add(new_bytes);
+        if projected > self.limits.max_replay_bytes {
+            return Err(SdkError::InvalidArgument(format!(
+                "shell function `{key}` exceeds total replay budget of {} bytes",
+                self.limits.max_replay_bytes
+            )));
+        }
         self.functions.insert(key, body);
         Ok(())
+    }
+
+    fn replay_preamble_bytes(&self) -> usize {
+        let fn_bytes: usize = self
+            .functions
+            .values()
+            .map(|def| rendered_function_bytes(def))
+            .sum();
+        let alias_bytes: usize = self
+            .aliases
+            .iter()
+            .map(|(name, body)| rendered_alias_bytes(name, body))
+            .sum();
+        fn_bytes.saturating_add(alias_bytes)
     }
 
     /// Remove a persisted shell function.
@@ -730,55 +815,87 @@ impl ShellSessionState {
             }
         }
 
-        // 3. Reconcile aliases.
+        // 3. Reconcile aliases within both `max_aliases` and the shared `max_replay_bytes` cap.
+        let mut used_replay_bytes = 0usize;
         self.aliases.clear();
         for (name, body) in parsed.aliases {
-            if self.aliases.len() >= self.limits.max_aliases {
-                break;
-            }
-            if !is_reserved_oms_name(&name)
-                && is_safe_alias_name(&name)
-                && !body.contains('\0')
-                && !contains_line_continuation(&body)
-                && detect_blocked_control_chars(&body).is_none()
+            if is_reserved_oms_name(&name)
+                || !is_safe_alias_name(&name)
+                || body.contains('\0')
+                || contains_line_continuation(&body)
+                || detect_blocked_control_chars(&body).is_some()
             {
-                self.aliases.insert(name, body);
+                continue;
             }
+            let entry_bytes = rendered_alias_bytes(&name, &body);
+            if self.aliases.len() >= self.limits.max_aliases
+                || used_replay_bytes.saturating_add(entry_bytes) > self.limits.max_replay_bytes
+            {
+                report.omitted_aliases.push(name);
+                continue;
+            }
+            used_replay_bytes = used_replay_bytes.saturating_add(entry_bytes);
+            self.aliases.insert(name, body);
         }
 
         // 4. Reconcile shell functions (use live shell dump when available; fall back to
-        //    POSIX-script function extraction for shells like `dash` lacking `declare -f`).
+        //    POSIX-script function extraction for shells like `dash` lacking `declare -f`),
+        //    strictly enforcing `max_functions`, `max_function_body_bytes`, and `max_replay_bytes`.
         if parsed.saw_function_dump {
             self.functions.clear();
             for (name, definition) in parsed.functions {
-                if is_reserved_oms_name(&name)
-                    || is_reserved_shell_name(&name)
-                    || self.functions.len() >= self.limits.max_functions
-                {
+                if is_reserved_oms_name(&name) || is_reserved_shell_name(&name) {
                     continue;
                 }
-                if definition.len() <= self.limits.max_function_body_bytes {
-                    if let Ok(valid) = validate_function_definition(&name, &definition) {
-                        self.functions.insert(name, valid);
+                if definition.len() > self.limits.max_function_body_bytes
+                    || self.functions.len() >= self.limits.max_functions
+                {
+                    report.omitted_functions.push(name);
+                    continue;
+                }
+                if let Ok(valid) = validate_function_definition(&name, &definition) {
+                    let entry_bytes = rendered_function_bytes(&valid);
+                    if used_replay_bytes.saturating_add(entry_bytes) > self.limits.max_replay_bytes
+                    {
+                        report.omitted_functions.push(name);
+                        continue;
                     }
+                    used_replay_bytes = used_replay_bytes.saturating_add(entry_bytes);
+                    self.functions.insert(name, valid);
                 }
             }
         } else {
+            for unset_fn in extract_unset_function_names(executed_command) {
+                self.functions.remove(&unset_fn);
+            }
+            used_replay_bytes = self.replay_preamble_bytes();
             for (name, definition) in extract_posix_function_definitions(executed_command) {
                 if is_reserved_oms_name(&name) || is_reserved_shell_name(&name) {
                     continue;
                 }
-                if definition.len() <= self.limits.max_function_body_bytes
-                    && (self.functions.contains_key(&name)
-                        || self.functions.len() < self.limits.max_functions)
+                if definition.len() > self.limits.max_function_body_bytes
+                    || (!self.functions.contains_key(&name)
+                        && self.functions.len() >= self.limits.max_functions)
                 {
-                    if let Ok(valid) = validate_function_definition(&name, &definition) {
-                        self.functions.insert(name, valid);
-                    }
+                    report.omitted_functions.push(name);
+                    continue;
                 }
-            }
-            for unset_fn in extract_unset_function_names(executed_command) {
-                self.functions.remove(&unset_fn);
+                if let Ok(valid) = validate_function_definition(&name, &definition) {
+                    let prev_bytes = self
+                        .functions
+                        .get(&name)
+                        .map_or(0, |old| rendered_function_bytes(old));
+                    let entry_bytes = rendered_function_bytes(&valid);
+                    let projected = used_replay_bytes
+                        .saturating_sub(prev_bytes)
+                        .saturating_add(entry_bytes);
+                    if projected > self.limits.max_replay_bytes {
+                        report.omitted_functions.push(name);
+                        continue;
+                    }
+                    used_replay_bytes = projected;
+                    self.functions.insert(name, valid);
+                }
             }
         }
 
@@ -791,98 +908,6 @@ impl ShellSessionState {
         report.function_count = self.functions.len();
         report
     }
-}
-
-/// Thread-safe, bounded store of [`ShellSessionState`] instances keyed by [`ShellSessionKey`].
-#[derive(Debug)]
-pub struct ShellSessionStore {
-    workspace_root: PathBuf,
-    limits: ShellSessionLimits,
-    sessions: Mutex<BTreeMap<ShellSessionKey, ShellSessionState>>,
-}
-
-impl ShellSessionStore {
-    /// Construct a new session store rooted at `workspace_root`.
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
-        Self::with_limits(workspace_root, ShellSessionLimits::default())
-    }
-
-    /// Construct a new session store with explicit [`ShellSessionLimits`].
-    pub fn with_limits(workspace_root: impl Into<PathBuf>, limits: ShellSessionLimits) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-            limits,
-            sessions: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Return a cloned snapshot of the session state for `key`, creating one if absent.
-    pub fn get_or_create(&self, key: ShellSessionKey) -> Result<ShellSessionState, SdkError> {
-        let mut guard = lock_sessions(&self.sessions);
-        if let Some(existing) = guard.get(&key) {
-            return Ok(existing.clone());
-        }
-        if guard.len() >= self.limits.max_sessions {
-            // Evict the oldest key deterministically to maintain strict memory bounds.
-            if let Some(oldest_key) = guard.keys().next().copied() {
-                guard.remove(&oldest_key);
-            }
-        }
-        let created = ShellSessionState::with_limits(&self.workspace_root, self.limits)?;
-        guard.insert(key, created.clone());
-        Ok(created)
-    }
-
-    /// Return a cloned snapshot of the session state for `key` if it exists.
-    pub fn get(&self, key: ShellSessionKey) -> Option<ShellSessionState> {
-        lock_sessions(&self.sessions).get(&key).cloned()
-    }
-
-    /// Replace the persisted session state for `key`.
-    pub fn save(&self, key: ShellSessionKey, state: ShellSessionState) {
-        let mut guard = lock_sessions(&self.sessions);
-        if !guard.contains_key(&key) && guard.len() >= self.limits.max_sessions {
-            if let Some(oldest_key) = guard.keys().next().copied() {
-                guard.remove(&oldest_key);
-            }
-        }
-        guard.insert(key, state);
-    }
-
-    /// Mutate the session state for `key` atomically under lock.
-    pub fn update<T>(
-        &self,
-        key: ShellSessionKey,
-        updater: impl FnOnce(&mut ShellSessionState) -> Result<T, SdkError>,
-    ) -> Result<T, SdkError> {
-        let mut guard = lock_sessions(&self.sessions);
-        if !guard.contains_key(&key) {
-            if guard.len() >= self.limits.max_sessions {
-                if let Some(oldest_key) = guard.keys().next().copied() {
-                    guard.remove(&oldest_key);
-                }
-            }
-            let created = ShellSessionState::with_limits(&self.workspace_root, self.limits)?;
-            guard.insert(key, created);
-        }
-        let Some(state) = guard.get_mut(&key) else {
-            return Err(SdkError::Internal(
-                "missing newly created shell session".to_owned(),
-            ));
-        };
-        updater(state)
-    }
-
-    /// Remove and drop the session state for `key`.
-    pub fn remove(&self, key: ShellSessionKey) -> Option<ShellSessionState> {
-        lock_sessions(&self.sessions).remove(&key)
-    }
-}
-
-fn lock_sessions(
-    mutex: &Mutex<BTreeMap<ShellSessionKey, ShellSessionState>>,
-) -> MutexGuard<'_, BTreeMap<ShellSessionKey, ShellSessionState>> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Convert a captured `pwd` line into a native [`PathBuf`], translating MSYS2 (`/c/...`) and
@@ -923,69 +948,21 @@ pub(crate) fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_state_confines_cwd_strictly_inside_workspace_root() {
-        let outer = tempfile::tempdir().expect("outer tempdir");
-        let workspace = outer.path().join("workspace");
-        let sub = workspace.join("sub");
-        let outside = outer.path().join("outside");
-        fs::create_dir_all(&sub).expect("create sub");
-        fs::create_dir_all(&outside).expect("create outside");
-
-        let mut session = ShellSessionState::new(&workspace).expect("session");
-        let canon_sub = session.set_cwd("sub").expect("relative subdir allowed");
-        assert_eq!(session.cwd(), canon_sub.as_path());
-
-        let err = session
-            .set_cwd(&outside)
-            .expect_err("outside path must be refused");
-        assert!(matches!(err, SdkError::CapabilityDenied(_)));
-        assert_eq!(session.cwd(), canon_sub.as_path());
-
-        let parent_err = session
-            .set_cwd("../..")
-            .expect_err("parent traversal escaping workspace must be refused");
-        assert!(matches!(parent_err, SdkError::CapabilityDenied(_)));
-    }
-
-    #[test]
-    fn session_state_debug_redacts_exported_env_values() {
-        let workspace = tempfile::tempdir().expect("tempdir");
-        let mut session = ShellSessionState::new(workspace.path()).expect("session");
-        session
-            .export_env("API_SECRET", "top-secret-token-value")
-            .expect("export env");
-        let rendered = format!("{session:?}");
-        assert!(rendered.contains("API_SECRET"));
-        assert!(rendered.contains("<redacted>"));
-        assert!(!rendered.contains("top-secret-token-value"));
-    }
-
-    #[test]
-    fn captured_cwd_parser_translates_msys_and_cygwin_drive_paths_on_windows() {
-        assert_eq!(
-            parse_captured_cwd_for_platform("/c/Users/dev/project", true),
-            PathBuf::from(r"C:\Users\dev\project")
-        );
-        assert_eq!(
-            parse_captured_cwd_for_platform("/d", true),
-            PathBuf::from(r"D:\")
-        );
-        assert_eq!(
-            parse_captured_cwd_for_platform("/cygdrive/e/work/repo", true),
-            PathBuf::from(r"E:\work\repo")
-        );
-        assert_eq!(
-            parse_captured_cwd_for_platform("C:/Users/dev/project", true),
-            PathBuf::from("C:/Users/dev/project")
-        );
-        assert_eq!(
-            parse_captured_cwd_for_platform("/c/Users/dev/project", false),
-            PathBuf::from("/c/Users/dev/project")
-        );
-    }
+fn rendered_alias_bytes(name: &str, body: &str) -> usize {
+    // `"command alias <name>=<posix_single_quote(body)>\n"`
+    "command alias "
+        .len()
+        .saturating_add(name.len())
+        .saturating_add(1)
+        .saturating_add(posix_single_quote(body).len())
+        .saturating_add(1)
 }
+
+fn rendered_function_bytes(definition: &str) -> usize {
+    definition
+        .len()
+        .saturating_add(usize::from(!definition.ends_with('\n')))
+}
+
+#[cfg(test)]
+mod tests;

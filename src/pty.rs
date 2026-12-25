@@ -85,7 +85,7 @@ impl Default for PtyInputWaitConfig {
 }
 
 /// Configuration for a single interactive PTY execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PtyExecutionConfig {
     /// Initial terminal dimensions (validated via [`PtySize::validate`]).
     pub size: PtySize,

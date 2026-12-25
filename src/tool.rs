@@ -11,6 +11,7 @@ mod output;
 mod spawn;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -20,10 +21,11 @@ use std::{
 use async_trait::async_trait;
 use oms_confinement::capture_output;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ConflictFootprint, LogicalCallId, MountMode,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, BranchId, CapabilitySpec, ConflictFootprint, LogicalCallId, MountMode,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
+use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError};
 use oms_platform_pty::PtySize;
 use oms_platform_user::canonicalize;
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
@@ -36,7 +38,7 @@ pub use self::config::{
 use self::{
     checks::{CheckedCommand, check_command, check_session_replay, default_authority},
     config::ShellInput,
-    description::{COMMAND_ARGUMENT, tool_description},
+    description::{tool_description, tool_input_schema},
     output::{
         ProcessOutcome, build_background_promoted_output, build_classic_output, build_pty_output,
         build_service_started_output, build_streaming_output, finalize_outcome,
@@ -123,6 +125,22 @@ impl ShellTool {
         &self.sessions
     }
 
+    /// Build the [`ShellSessionKey`] used by default calls under this tool's configured sandbox.
+    pub fn default_session_key(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> ShellSessionKey {
+        ShellSessionKey::scoped(
+            session_id,
+            branch_id,
+            matches!(
+                default_authority(&self.config),
+                checks::CallAuthority::Sandboxed { .. }
+            ),
+        )
+    }
+
     /// Access the shared [`ShellJobController`] managing background jobs and named services.
     pub fn job_controller(&self) -> &Arc<ShellJobController> {
         &self.jobs
@@ -156,26 +174,47 @@ impl ShellTool {
                 base.display()
             )));
         }
-        let canon_base = canonicalize(base).map_err(|error| {
+        let abs_base: Cow<'_, Path> = if base.is_absolute() {
+            Cow::Borrowed(base.as_path())
+        } else {
+            Cow::Owned(canonicalize(base).map_err(|error| {
+                SdkError::InvalidArgument(format!(
+                    "failed canonicalizing workspace_dir `{}`: {error}",
+                    base.display()
+                ))
+            })?)
+        };
+        let boundary = WorkspaceBoundary::new(&abs_base).map_err(|error| {
             SdkError::InvalidArgument(format!(
-                "failed canonicalizing workspace_dir `{}`: {error}",
+                "invalid workspace_dir `{}`: {error}",
                 base.display()
             ))
         })?;
+        let canon_base = boundary
+            .canonical_root()
+            .ok_or_else(|| {
+                SdkError::InvalidArgument(format!(
+                    "configured workspace_dir `{}` does not exist",
+                    base.display()
+                ))
+            })?
+            .into_owned();
+
         match working_subdir {
             None => {
                 if let Some(dir) = session_cwd {
-                    let canon_session = canonicalize(dir).map_err(|err| {
+                    let contained = boundary.resolve(dir).map_err(|error| {
+                        SdkError::CapabilityDenied(format!(
+                            "persistent session cwd `{}` escapes workspace_dir: {error}",
+                            dir.display()
+                        ))
+                    })?;
+                    let canon_session = canonicalize(&contained.absolute).map_err(|err| {
                         SdkError::CapabilityDenied(format!(
                             "persistent session cwd `{}` is inaccessible: {err}",
                             dir.display()
                         ))
                     })?;
-                    if !canon_session.starts_with(&canon_base) {
-                        return Err(SdkError::CapabilityDenied(
-                            "persistent session cwd escapes workspace_dir".to_owned(),
-                        ));
-                    }
                     return Ok(canon_session);
                 }
                 Ok(canon_base)
@@ -185,35 +224,32 @@ impl ShellTool {
                 if rel.is_root() {
                     return Ok(canon_base);
                 }
-                let mut candidate = base.clone();
+                let mut rel_path = PathBuf::new();
                 for seg in rel.segments() {
-                    candidate.push(seg);
+                    rel_path.push(seg);
                 }
-                let meta = std::fs::symlink_metadata(&candidate).map_err(|error| {
+                let contained = boundary.resolve(&rel_path).map_err(|error| match error {
+                    WorkspacePathError::SymlinkEscape { .. }
+                    | WorkspacePathError::OutsideRoot { .. }
+                    | WorkspacePathError::ParentTraversal
+                    | WorkspacePathError::HomeDirectory
+                    | WorkspacePathError::Unresolvable {
+                        is_symlink: true, ..
+                    } => SdkError::CapabilityDenied(format!(
+                        "working_subdir `{}` escapes workspace_dir via symlink: {error}",
+                        rel.as_str()
+                    )),
+                    other => SdkError::NotFound(format!(
+                        "working_subdir `{}` does not exist within workspace: {other}",
+                        rel.as_str()
+                    )),
+                })?;
+                let canon_candidate = canonicalize(&contained.absolute).map_err(|error| {
                     SdkError::NotFound(format!(
                         "working_subdir `{}` does not exist within workspace: {error}",
                         rel.as_str()
                     ))
                 })?;
-                let canon_candidate = canonicalize(&candidate).map_err(|error| {
-                    if meta.file_type().is_symlink() {
-                        SdkError::CapabilityDenied(format!(
-                            "working_subdir `{}` is an unresolvable or escaping symlink: {error}",
-                            rel.as_str()
-                        ))
-                    } else {
-                        SdkError::NotFound(format!(
-                            "working_subdir `{}` does not exist within workspace: {error}",
-                            rel.as_str()
-                        ))
-                    }
-                })?;
-                if !canon_candidate.starts_with(&canon_base) {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "working_subdir `{}` escapes workspace_dir via symlink",
-                        rel.as_str()
-                    )));
-                }
                 if !canon_candidate.is_dir() {
                     return Err(SdkError::NotFound(format!(
                         "working_subdir `{}` is not a directory within workspace",
@@ -404,8 +440,9 @@ impl ShellTool {
             artifact_head_bytes: DEFAULT_ARTIFACT_HEAD_BYTES,
             scratch_dir: self.config.scratch_dir.clone(),
             artifact_id,
+            redactor: self.config.output_redactor.clone(),
         };
-        if cfg.scratch_dir.is_none() {
+        if cfg.scratch_dir.is_none() || cfg.redactor.is_none() {
             cfg.artifact_max_bytes = 0;
         }
         cfg
@@ -454,85 +491,7 @@ impl Tool for ShellTool {
         ToolDescriptor {
             tool_id: SHELL_TOOL_ID.to_owned(),
             description: tool_description(&self.config),
-            input_schema_json: serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": COMMAND_ARGUMENT
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TIMEOUT_MS,
-                        "description": "Optional execution timeout in milliseconds (default 30000, max 300000)."
-                    },
-                    "max_output_bytes": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_OUTPUT_BYTES_CAP,
-                        "description": "Optional combined stdout/stderr capture cap in bytes (default 65536, max 524288)."
-                    },
-                    "working_subdir": {
-                        "type": "string",
-                        "description": "Optional relative subdirectory beneath the workspace root."
-                    },
-                    "network": {
-                        "type": "boolean",
-                        "description": "Set to true only if the command needs the network. It is part of what is approved. No effect if the sandbox is off."
-                    },
-                    "unsandboxed": {
-                        "type": "boolean",
-                        "description": "Set to true only if the command cannot work in the sandbox. It then runs with all rights of the user, who is asked to approve it. Refused if calls are approved automatically. No effect if the sandbox is off."
-                    },
-                    "pty": {
-                        "type": "boolean",
-                        "description": "Run the command attached to an interactive pseudoterminal (PTY) supporting live resize, input passthrough, and input-wait detection. Requires unsandboxed execution."
-                    },
-                    "pty_cols": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 32_767,
-                        "description": "Optional initial PTY width in columns (default 80)."
-                    },
-                    "pty_rows": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 32_767,
-                        "description": "Optional initial PTY height in rows (default 24)."
-                    },
-                    "name": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 48,
-                        "description": "Start a long-lived named background service under this identifier (1-48 chars of [A-Za-z0-9._-])."
-                    },
-                    "ready": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "description": "Optional readiness probe for a named service (`port` loopback TCP probe requiring network access and/or `log` stdout regex).",
-                        "properties": {
-                            "port": { "type": "integer", "minimum": 1, "maximum": 65_535 },
-                            "host": {
-                                "type": "string",
-                                "minLength": 1,
-                                "description": "Loopback address to probe (`localhost`, `127.0.0.1`, or `::1`)."
-                            },
-                            "log": { "type": "string", "minLength": 1 },
-                            "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300_000 }
-                        }
-                    },
-                    "auto_background_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TIMEOUT_MS,
-                        "description": "Optional foreground wait threshold in milliseconds before promoting a long-running command to a managed background job."
-                    }
-                },
-                "required": ["command"]
-            }),
+            input_schema_json: tool_input_schema(&self.config),
             scheduling_class: SchedulingClass::Exec,
             conflict_footprint: None,
             approval_severity: ApprovalSeverity::High,
@@ -557,14 +516,21 @@ impl Tool for ShellTool {
             .derived_capabilities
             .iter()
             .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }));
+        let exclusive_lock_keys = if self.config.persistent_session {
+            vec!["shell-persistent-session".to_owned()]
+        } else {
+            Vec::new()
+        };
         Some(if writes {
             ConflictFootprint {
                 write_resources: workspace,
+                exclusive_lock_keys,
                 ..ConflictFootprint::default()
             }
         } else {
             ConflictFootprint {
                 read_resources: workspace,
+                exclusive_lock_keys,
                 ..ConflictFootprint::default()
             }
         })
@@ -602,9 +568,12 @@ impl Tool for ShellTool {
             Some(bytes) => bytes.min(MAX_OUTPUT_BYTES_CAP),
         };
 
-        // 3. Load optional persistent shell session state, re-evaluate policies over any
-        //    persisted aliases/functions, and resolve confined `cwd`.
-        let session_key = ShellSessionKey::new(invocation.session_id, invocation.branch_id);
+        // 3. Load optional persistent shell session state (strictly isolated between sandboxed
+        //    and unsandboxed scopes so sandboxed state never replays unsandboxed), re-evaluate
+        //    policies over any persisted aliases/functions, and resolve confined `cwd`.
+        let is_sandboxed = matches!(authority, checks::CallAuthority::Sandboxed { .. });
+        let session_key =
+            ShellSessionKey::scoped(invocation.session_id, invocation.branch_id, is_sandboxed);
         let mut session_state = if self.config.persistent_session {
             Some(self.sessions.get_or_create(session_key)?)
         } else {

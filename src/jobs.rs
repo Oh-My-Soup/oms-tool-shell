@@ -14,11 +14,11 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use oms_contracts::{BranchId, SessionId, ToolArtifact};
-use oms_sdk::{CancelSignal, ProgressReporter, SdkError};
+use oms_sdk::{CancelSignal, Clock, ProgressReporter, SdkError, SystemClock};
 use tokio::sync::{Notify, mpsc, watch};
 
 use self::runner::{
@@ -70,12 +70,17 @@ struct JobRecord {
     cancel_tx: Option<watch::Sender<bool>>,
     sink_preview: Arc<Mutex<String>>,
     readiness_notify: Arc<Notify>,
+    /// When `true`, `start_named_service` is synchronously awaiting initial readiness on behalf of
+    /// the `shell` call, so reaching `Ready` does not create an unreported event for `wait`.
+    initial_readiness_awaited_by_start: bool,
 }
 
 /// Controller for background shell jobs, named services, live streaming, and `proc://<id>/streams`.
 pub struct ShellJobController {
     config: JobControllerConfig,
+    clock: Arc<dyn Clock>,
     next_job_seq: AtomicU64,
+    event_seq: AtomicU64,
     jobs: Mutex<BTreeMap<JobKey, JobRecord>>,
     change_tx: watch::Sender<u64>,
 }
@@ -98,15 +103,28 @@ impl Default for ShellJobController {
 }
 
 impl ShellJobController {
-    /// Create a new [`ShellJobController`] with explicit bounds and defaults.
+    /// Create a new [`ShellJobController`] with explicit bounds and defaults using [`SystemClock`].
     pub fn new(config: JobControllerConfig) -> Self {
+        Self::with_clock(config, Arc::new(SystemClock))
+    }
+
+    /// Create a new [`ShellJobController`] using an injected [`Clock`] (`CS-85`).
+    pub fn with_clock(config: JobControllerConfig, clock: Arc<dyn Clock>) -> Self {
         let (change_tx, _rx) = watch::channel(0_u64);
         Self {
             config,
+            clock,
             next_job_seq: AtomicU64::new(1),
+            event_seq: AtomicU64::new(0),
             jobs: Mutex::new(BTreeMap::new()),
             change_tx,
         }
+    }
+
+    fn next_event_seq(&self) -> u64 {
+        self.event_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
     }
 
     /// Borrow the controller configuration.
@@ -295,6 +313,24 @@ impl ShellJobController {
         signalled
     }
 
+    /// Cancel all active jobs and services belonging to `(session_id, branch_id)`.
+    pub fn terminate_branch(&self, session_id: SessionId, branch_id: BranchId) -> usize {
+        let mut guard = lock_jobs(&self.jobs);
+        let mut signalled = 0usize;
+        for record in guard.values_mut() {
+            if record.snapshot.session_id == session_id
+                && record.snapshot.branch_id == branch_id
+                && record.snapshot.status.is_active()
+            {
+                if let Some(tx) = &record.cancel_tx {
+                    let _prev = tx.send_replace(true);
+                    signalled = signalled.saturating_add(1);
+                }
+            }
+        }
+        signalled
+    }
+
     /// Verify capacity and per-`(session_id, branch_id)` service name uniqueness before spawning.
     pub(crate) fn ensure_service_can_start(
         &self,
@@ -357,7 +393,7 @@ impl ShellJobController {
         drop(chunk_tx);
 
         let started_instant = tokio::time::Instant::now();
-        let started_at_ms = now_epoch_ms();
+        let started_at_ms = self.clock.now_unix_ms();
         let overall_deadline = started_instant + spec.timeout;
         let auto_bg_deadline = spec
             .auto_background_after
@@ -369,6 +405,7 @@ impl ShellJobController {
         let mut last_progress_emit = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .unwrap_or_else(Instant::now);
+        let mut emitted_progress = false;
         let throttle = Duration::from_millis(self.config.progress_throttle_ms);
         let mut pipes_closed = false;
 
@@ -391,12 +428,25 @@ impl ShellJobController {
                 } => {
                     break LoopStop::PromoteToBackground;
                 }
+                status_res = process.wait() => {
+                    match status_res {
+                        Ok(status) => break LoopStop::Exited(status),
+                        Err(err) => {
+                            drop(process.kill_and_reap().await);
+                            abort_readers(stdout_reader, stderr_reader);
+                            return Err(SdkError::Internal(format!(
+                                "failed waiting on shell child: {err}"
+                            )));
+                        }
+                    }
+                }
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
                             buffers.ingest(&msg, &handles);
                             if spec.stream_progress {
                                 if let Some(reporter) = &progress {
+                                    let prev_emit = last_progress_emit;
                                     if let Err(err) = emit_throttled_progress(
                                         reporter,
                                         &msg.bytes,
@@ -411,23 +461,14 @@ impl ShellJobController {
                                         abort_readers(stdout_reader, stderr_reader);
                                         return Err(err);
                                     }
+                                    if last_progress_emit != prev_emit {
+                                        emitted_progress = true;
+                                    }
                                 }
                             }
                         }
                         None => {
                             pipes_closed = true;
-                        }
-                    }
-                }
-                status_res = process.wait() => {
-                    match status_res {
-                        Ok(status) => break LoopStop::Exited(status),
-                        Err(err) => {
-                            drop(process.kill_and_reap().await);
-                            abort_readers(stdout_reader, stderr_reader);
-                            return Err(SdkError::Internal(format!(
-                                "failed waiting on shell child: {err}"
-                            )));
                         }
                     }
                 }
@@ -462,6 +503,7 @@ impl ShellJobController {
                     artifact: None,
                     started_at_ms,
                     ended_at_ms: None,
+                    last_event_seq: 0,
                 };
                 self.insert_job(
                     key.clone(),
@@ -472,6 +514,7 @@ impl ShellJobController {
                         cancel_tx: Some(job_cancel_tx),
                         sink_preview: Arc::clone(&preview),
                         readiness_notify: Arc::new(Notify::new()),
+                        initial_readiness_awaited_by_start: false,
                     },
                 );
 
@@ -500,6 +543,7 @@ impl ShellJobController {
             LoopStop::Exited(status) => {
                 let mut output_incomplete = false;
                 if !pipes_closed {
+                    let prev_drain_emit = last_progress_emit;
                     let drain_progress = if spec.stream_progress {
                         progress.as_ref().map(|reporter| DrainProgress {
                             reporter,
@@ -526,6 +570,9 @@ impl ShellJobController {
                             return Err(err);
                         }
                     };
+                    if last_progress_emit != prev_drain_emit {
+                        emitted_progress = true;
+                    }
                     let readers_done = wait_readers(stdout_reader, stderr_reader).await;
                     output_incomplete = !(drained && readers_done);
                 }
@@ -539,6 +586,22 @@ impl ShellJobController {
                 });
                 drop(process);
                 drop(state_capture);
+                if spec.stream_progress && !emitted_progress && buffers.combined.total_bytes() > 0 {
+                    if let Some(reporter) = &progress {
+                        let preview = buffers.combined.preview();
+                        if !preview.is_empty() {
+                            emit_throttled_progress(
+                                reporter,
+                                preview.as_bytes(),
+                                buffers.combined.total_bytes(),
+                                self.config.progress_chunk_max_bytes,
+                                Duration::ZERO,
+                                &mut last_progress_emit,
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 Ok(ForegroundOrBackground::Completed(finish_foreground(
                     status.code(),
                     false,
@@ -656,10 +719,12 @@ impl ShellJobController {
             output_preview: String::new(),
             output_summary: None,
             artifact: None,
-            started_at_ms: now_epoch_ms(),
+            started_at_ms: self.clock.now_unix_ms(),
             ended_at_ms: None,
+            last_event_seq: 0,
         };
 
+        let wait_for_readiness = readiness.is_some();
         self.insert_job(
             key.clone(),
             JobRecord {
@@ -669,10 +734,9 @@ impl ShellJobController {
                 cancel_tx: Some(service_cancel_tx),
                 sink_preview: Arc::clone(&preview),
                 readiness_notify: Arc::clone(&readiness_notify),
+                initial_readiness_awaited_by_start: wait_for_readiness,
             },
         );
-
-        let wait_for_readiness = readiness.is_some();
         // Pass `Weak<Self>` (NOT strong `Arc`) so dropping `ShellJobController` tears down
         // active named services (even those without `max_lifetime`) without reference cycles!
         spawn_named_service_task(
@@ -778,9 +842,17 @@ impl ShellJobController {
         let mut guard = lock_jobs(&self.jobs);
         if let Some(record) = guard.get_mut(key) {
             if record.instance_id == instance_id {
+                let became_ready = matches!(readiness, ServiceReadinessStatus::Ready { .. })
+                    && !matches!(
+                        record.snapshot.readiness,
+                        ServiceReadinessStatus::Ready { .. }
+                    );
                 record.snapshot.readiness = readiness;
                 if record.snapshot.status.is_active() {
                     record.snapshot.status = status;
+                }
+                if became_ready && !record.initial_readiness_awaited_by_start {
+                    record.snapshot.last_event_seq = self.next_event_seq();
                 }
             }
         }
@@ -800,7 +872,8 @@ impl ShellJobController {
         if let Some(record) = guard.get_mut(key) {
             if record.instance_id == instance_id {
                 record.snapshot.status = status;
-                record.snapshot.ended_at_ms = Some(now_epoch_ms());
+                record.snapshot.ended_at_ms = Some(self.clock.now_unix_ms());
+                record.snapshot.last_event_seq = self.next_event_seq();
                 record
                     .snapshot
                     .artifact_uri
@@ -912,14 +985,6 @@ fn snapshot_with_live_preview(record: &JobRecord) -> ShellJobSnapshot {
             .clone_from(&lock_str(&record.sink_preview));
     }
     snap
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn lock_jobs(

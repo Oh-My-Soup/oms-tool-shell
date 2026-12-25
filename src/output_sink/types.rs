@@ -1,11 +1,14 @@
 //! Configuration and summary DTOs for [`super::OutputSink`].
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf, sync::Arc};
 
 use oms_contracts::{BlobRef, ContentDigest, ToolArtifact};
 use serde::{Deserialize, Serialize};
 
 use super::OutputArtifactError;
+
+/// Redaction hook applied to every line before spill-to-disk persistence (`CS-55`).
+pub type OutputRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Default inline body budget in UTF-8 bytes (50 KiB).
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 50 * 1024;
@@ -92,7 +95,7 @@ impl OutputSummary {
 }
 
 /// Configuration for [`super::OutputSink`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct OutputSinkConfig {
     /// Total inline UTF-8 byte budget shared between head and rolling tail windows.
     pub inline_max_bytes: usize,
@@ -108,8 +111,31 @@ pub struct OutputSinkConfig {
     pub artifact_head_bytes: usize,
     /// Session scratch directory where spill artifacts (`<id>.log`) are written when needed.
     pub scratch_dir: Option<PathBuf>,
-    /// Explicit artifact identifier (must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
+    /// Base artifact identifier (must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`). A unique
+    /// collision-resistant suffix is appended when creating the file.
     pub artifact_id: Option<String>,
+    /// Secret redaction callback required before any bytes are spilled to disk (`CS-55`).
+    ///
+    /// When `None`, spill-to-disk is disabled fail-closed so raw unredacted output is never
+    /// persisted to the scratch directory.
+    pub redactor: Option<OutputRedactor>,
+}
+
+impl fmt::Debug for OutputSinkConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OutputSinkConfig")
+            .field("inline_max_bytes", &self.inline_max_bytes)
+            .field("head_bytes", &self.head_bytes)
+            .field("max_columns", &self.max_columns)
+            .field("collapse_carriage_returns", &self.collapse_carriage_returns)
+            .field("artifact_max_bytes", &self.artifact_max_bytes)
+            .field("artifact_head_bytes", &self.artifact_head_bytes)
+            .field("scratch_dir", &self.scratch_dir)
+            .field("artifact_id", &self.artifact_id)
+            .field("redactor_configured", &self.redactor.is_some())
+            .finish()
+    }
 }
 
 impl Default for OutputSinkConfig {
@@ -123,12 +149,15 @@ impl Default for OutputSinkConfig {
             artifact_head_bytes: DEFAULT_ARTIFACT_HEAD_BYTES,
             scratch_dir: None,
             artifact_id: None,
+            redactor: None,
         }
     }
 }
 
 impl OutputSinkConfig {
     /// Configure the session scratch directory and artifact ID for spill-to-disk output.
+    ///
+    /// Spill files are only written when [`Self::with_redactor`] is also configured (`CS-55`).
     pub fn with_spill(
         mut self,
         scratch_dir: impl Into<PathBuf>,
@@ -136,6 +165,12 @@ impl OutputSinkConfig {
     ) -> Self {
         self.scratch_dir = Some(scratch_dir.into());
         self.artifact_id = Some(artifact_id.into());
+        self
+    }
+
+    /// Attach the secret redactor required for spill-to-disk output (`CS-55`).
+    pub fn with_redactor(mut self, redactor: OutputRedactor) -> Self {
+        self.redactor = Some(redactor);
         self
     }
 

@@ -1,17 +1,20 @@
-//! `WaitTool` (`oms_sdk::Tool`) allowing agents to wait on background shell job completion
-//! or named service readiness with prompt-cache-aware bounded timeout ladders.
+//! `WaitTool` (`oms_sdk::Tool`) allowing agents to wait on background shell job completion or
+//! named service readiness, inspect live/finished job output, or cancel background jobs/services.
 //!
-//! Modeled on `wait.ts`:
-//! - Uses a prompt-cache-aware ladder (`WAIT_SHORT_MS = 5s` first wake -> `WAIT_TOP_MIN_MS = 4m`
-//!   up to `WAIT_TOP_MAX_MS = 30m`, staying `WAIT_CACHE_MARGIN_MS = 60s` inside the active
-//!   prompt cache TTL so idle wakeups avoid cold-cache re-reads!).
-//! - Coalesces near-simultaneous job settlements briefly (`WAIT_SETTLE_WINDOW_MS = 1.5s`).
-//! - Emits periodic `ToolProgressUpdate` heartbeats while blocking and honors cooperative
-//!   cancellation immediately.
+//! - Uses a prompt-cache-aware timeout ladder (`WAIT_SHORT_MS = 5s` first wake ->
+//!   `WAIT_TOP_MIN_MS = 4m` up to `WAIT_TOP_MAX_MS = 30m`, staying `WAIT_CACHE_MARGIN_MS = 60s`
+//!   inside the active prompt cache TTL; clamped below 60 seconds via [`WaitToolConfig::for_rpc`]
+//!   when hosted over stdio RPC).
+//! - Tracks per-`(SessionId, BranchId)` monotonic controller event cursors so `wait` without
+//!   `job_ids` blocks for newly settled/ready jobs instead of spinning on already-reported ones,
+//!   and reports each completed result once.
+//! - Supports `action: "cancel"` to stop background jobs/services and `action: "read_output"` to
+//!   read bounded pages from a job's captured `stdout`, `stderr`, or `combined` stream.
+
+mod output;
 
 use std::{
     collections::BTreeMap,
-    fmt::Write as _,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -19,11 +22,12 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, BranchId, ContentBlock, MountMode, SchedulingClass, SessionId,
-    SpeculationClass, ToolArtifact, ToolDescriptor, ToolInvocation, ToolOutput,
+    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
+use self::output::{WaitOutputSummary, build_wait_output};
 use crate::jobs::{ServiceReadinessStatus, ShellJobController, ShellJobSnapshot};
 
 /// Canonical tool identifier advertised by [`WaitTool`].
@@ -41,13 +45,23 @@ pub const WAIT_CACHE_MARGIN_MS: u64 = 60_000;
 /// Hard upper bound on any single blocking wait window (30 minutes).
 pub const WAIT_TOP_MAX_MS: u64 = 30 * 60_000;
 
+/// Upper bound on any single blocking wait window when hosted over stdio RPC (45 seconds, staying
+/// safely under `oms-wire`'s 60-second default invocation deadline).
+pub const RPC_WAIT_MAX_WINDOW_MS: u64 = 45_000;
+
 /// Gap since the last idle wait after which the ladder resets to [`WAIT_SHORT_MS`] (60 seconds).
 pub const WAIT_LADDER_RESET_MS: u64 = 60_000;
 
 /// Brief coalescing window after a watched job settles (1.5 seconds).
 pub const WAIT_SETTLE_WINDOW_MS: u64 = 1_500;
 
-/// Maximum per-session idle streaks tracked in memory (`CS-37`).
+/// Default number of lines returned by `action: "read_output"`.
+const DEFAULT_READ_OUTPUT_LINES: usize = 200;
+
+/// Hard cap on lines returned by a single `action: "read_output"` call (`CS-37`).
+const MAX_READ_OUTPUT_LINES: usize = 1_000;
+
+/// Maximum per-session idle streaks and event cursors tracked in memory (`CS-37`).
 const MAX_TRACKED_SESSIONS: usize = 128;
 
 /// Wait timeout policy mode for [`WaitTool`].
@@ -94,22 +108,36 @@ impl Default for WaitToolConfig {
 }
 
 impl WaitToolConfig {
+    /// Return a [`WaitToolConfig`] bounded below the 60-second `oms-wire` RPC invocation deadline.
+    pub fn for_rpc() -> Self {
+        Self::default().clamped_for_rpc()
+    }
+
+    /// Clamp wait windows of this config so no blocking wait exceeds [`RPC_WAIT_MAX_WINDOW_MS`].
+    pub fn clamped_for_rpc(mut self) -> Self {
+        let cap = Duration::from_millis(RPC_WAIT_MAX_WINDOW_MS);
+        self.top_max_window = self.top_max_window.min(cap);
+        self.top_min_window = self.top_min_window.min(self.top_max_window);
+        self.short_window = self.short_window.min(self.top_max_window);
+        self
+    }
+
     /// Compute the prompt-cache-aware top window for `cache_ttl`.
     ///
-    /// Without a known cache TTL, returns [`Self::top_min_window`] (4m default, staying inside
-    /// the standard 5m prompt cache lifetime). With a longer TTL, stretches to
-    /// `(ttl - cache_margin).clamp(top_min_window, top_max_window)`.
+    /// Without a known cache TTL, returns [`Self::top_min_window`] (capped by `top_max_window`).
+    /// With a longer TTL, stretches to `(ttl - cache_margin).clamp(top_min_window, top_max_window)`.
     pub fn prompt_cache_top_window(&self, cache_ttl: Option<Duration>) -> Duration {
+        let min_win = self.top_min_window.min(self.top_max_window);
         match cache_ttl.or(self.default_prompt_cache_ttl) {
-            None => self.top_min_window.min(self.top_max_window),
+            None => min_win,
             Some(ttl) => ttl
                 .saturating_sub(self.cache_margin)
-                .clamp(self.top_min_window, self.top_max_window),
+                .clamp(min_win, self.top_max_window),
         }
     }
 }
 
-/// Condition that satisfies a [`WaitTool`] invocation.
+/// Condition that satisfies a [`WaitTool`] wait invocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitTarget {
@@ -122,9 +150,52 @@ pub enum WaitTarget {
     Ready,
 }
 
+/// Operation performed by [`WaitTool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitAction {
+    /// Wait for background job completion or service readiness (default).
+    #[default]
+    Wait,
+    /// Cancel the named background jobs/services (or all active jobs in this branch if omitted).
+    Cancel,
+    /// Read bounded output lines from one background job or service stream.
+    ReadOutput,
+}
+
+/// Output stream selector for `action: "read_output"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitStreamSelector {
+    Stdout,
+    Stderr,
+    #[default]
+    Combined,
+}
+
+impl WaitStreamSelector {
+    const fn stream_id(self) -> u32 {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
+            Self::Combined => 2,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::Combined => "combined",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitInput {
+    #[serde(default)]
+    action: WaitAction,
     #[serde(default)]
     job_ids: Vec<String>,
     #[serde(default)]
@@ -133,6 +204,12 @@ struct WaitInput {
     timeout_ms: Option<u64>,
     #[serde(default)]
     prompt_cache_ttl_ms: Option<u64>,
+    #[serde(default)]
+    stream: WaitStreamSelector,
+    #[serde(default)]
+    from_line: Option<u64>,
+    #[serde(default)]
+    max_lines: Option<usize>,
 }
 
 impl WaitInput {
@@ -148,12 +225,13 @@ struct IdleStreak {
     consecutive_idle_waits: u32,
 }
 
-/// Slot 3 tool allowing agents to wait for background shell jobs and named services.
+/// Slot 3 tool allowing agents to wait for, inspect, and cancel background shell jobs/services.
 #[derive(Debug, Clone)]
 pub struct WaitTool {
     jobs: Arc<ShellJobController>,
     config: WaitToolConfig,
     streaks: Arc<Mutex<BTreeMap<SessionId, IdleStreak>>>,
+    event_cursors: Arc<Mutex<BTreeMap<(SessionId, BranchId), u64>>>,
 }
 
 impl WaitTool {
@@ -168,6 +246,7 @@ impl WaitTool {
             jobs,
             config,
             streaks: Arc::new(Mutex::new(BTreeMap::new())),
+            event_cursors: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -179,6 +258,30 @@ impl WaitTool {
     /// Borrow this tool's configuration.
     pub fn config(&self) -> &WaitToolConfig {
         &self.config
+    }
+
+    fn last_reported_seq(&self, session_id: SessionId, branch_id: BranchId) -> u64 {
+        lock_cursors(&self.event_cursors)
+            .get(&(session_id, branch_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn advance_reported_seq(&self, session_id: SessionId, branch_id: BranchId, max_seq: u64) {
+        if max_seq == 0 {
+            return;
+        }
+        let mut guard = lock_cursors(&self.event_cursors);
+        let key = (session_id, branch_id);
+        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_SESSIONS {
+            if let Some(oldest) = guard.keys().next().copied() {
+                guard.remove(&oldest);
+            }
+        }
+        let entry = guard.entry(key).or_insert(0);
+        if max_seq > *entry {
+            *entry = max_seq;
+        }
     }
 
     fn compute_window(
@@ -268,6 +371,152 @@ impl WaitTool {
             .filter_map(|id| self.jobs.get_job_for(session_id, branch_id, id))
             .collect()
     }
+
+    fn execute_cancel(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        job_ids: &[String],
+    ) -> Result<ToolOutput, SdkError> {
+        let mut cancelled_ids = Vec::new();
+        let mut already_terminal_ids = Vec::new();
+        if job_ids.is_empty() {
+            let active_before = self.jobs.list_jobs_for(session_id, branch_id);
+            let count = self.jobs.terminate_branch(session_id, branch_id);
+            for snap in active_before {
+                if snap.status.is_active() {
+                    cancelled_ids.push(snap.job_id);
+                }
+            }
+            let text = if count == 0 {
+                "No active background jobs or services to cancel.".to_owned()
+            } else {
+                format!(
+                    "Signalled cancellation for {count} background job(s): {}",
+                    cancelled_ids.join(", ")
+                )
+            };
+            return Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text { text }],
+                details_json: serde_json::json!({
+                    "action": "cancel",
+                    "cancelled_count": count,
+                    "cancelled_job_ids": cancelled_ids,
+                    "already_terminal_job_ids": already_terminal_ids,
+                }),
+                is_error: false,
+                artifacts: Vec::new(),
+            });
+        }
+
+        for id in job_ids {
+            if self.jobs.cancel_job_for(session_id, branch_id, id)? {
+                cancelled_ids.push(id.clone());
+            } else {
+                already_terminal_ids.push(id.clone());
+            }
+        }
+        let text = format!(
+            "Cancelled {} job(s) ({}); {} already terminal ({}).",
+            cancelled_ids.len(),
+            if cancelled_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                cancelled_ids.join(", ")
+            },
+            already_terminal_ids.len(),
+            if already_terminal_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                already_terminal_ids.join(", ")
+            }
+        );
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text { text }],
+            details_json: serde_json::json!({
+                "action": "cancel",
+                "cancelled_count": cancelled_ids.len(),
+                "cancelled_job_ids": cancelled_ids,
+                "already_terminal_job_ids": already_terminal_ids,
+            }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+
+    fn execute_read_output(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        input: &WaitInput,
+    ) -> Result<ToolOutput, SdkError> {
+        let [job_id] = input.job_ids.as_slice() else {
+            return Err(SdkError::InvalidArgument(
+                "`action: \"read_output\"` requires exactly one ID in `job_ids`".to_owned(),
+            ));
+        };
+        let snapshot = self
+            .jobs
+            .get_job_for(session_id, branch_id, job_id)
+            .ok_or_else(|| {
+                SdkError::NotFound(format!(
+                    "background job or service `{job_id}` not found for this session"
+                ))
+            })?;
+        let streams = self
+            .jobs
+            .streams_for(session_id, branch_id, job_id)
+            .ok_or_else(|| {
+                SdkError::NotFound(format!(
+                    "streams for background job `{job_id}` not found for this session"
+                ))
+            })?;
+        let max_lines = input
+            .max_lines
+            .unwrap_or(DEFAULT_READ_OUTPUT_LINES)
+            .clamp(1, MAX_READ_OUTPUT_LINES);
+        let page = match input.from_line {
+            Some(from_line) => {
+                streams.read_lines(input.stream.stream_id(), from_line.max(1), max_lines)
+            }
+            None => streams.read_tail_lines(input.stream.stream_id(), max_lines),
+        }
+        .ok_or_else(|| {
+            SdkError::NotFound(format!(
+                "stream `{}` not found for background job `{job_id}`",
+                input.stream.as_str()
+            ))
+        })?;
+        let mut rendered = format!(
+            "Job `{}` [{:?}] stream={} lines={}-{} of {}",
+            snapshot.job_id,
+            snapshot.status,
+            input.stream.as_str(),
+            page.from_line,
+            page.from_line
+                .saturating_add(page.lines.len() as u64)
+                .saturating_sub(1),
+            page.total_lines
+        );
+        if page.binary {
+            rendered.push_str("\n[binary output omitted]");
+        } else if !page.lines.is_empty() {
+            rendered.push('\n');
+            rendered.push_str(&page.lines.join("\n"));
+        }
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text { text: rendered }],
+            details_json: serde_json::json!({
+                "action": "read_output",
+                "job_id": snapshot.job_id,
+                "status": snapshot.status,
+                "stream": input.stream.as_str(),
+                "page": page,
+            }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
 }
 
 fn satisfies_target(snap: &ShellJobSnapshot, target: WaitTarget) -> bool {
@@ -284,37 +533,82 @@ fn satisfies_target(snap: &ShellJobSnapshot, target: WaitTarget) -> bool {
     }
 }
 
+/// Whether `snap` counts as a match for this `wait` call.
+///
+/// When `explicit_ids` is `false` (watching all session/branch jobs), only jobs whose
+/// `last_event_seq > cursor` count as newly matched so already-reported finished jobs and already-
+/// ready services do not cause `wait` to spin immediately.
+fn matches_wait(
+    snap: &ShellJobSnapshot,
+    target: WaitTarget,
+    explicit_ids: bool,
+    cursor: u64,
+) -> bool {
+    if !satisfies_target(snap, target) {
+        return false;
+    }
+    explicit_ids || snap.last_event_seq > cursor
+}
+
+/// Whether `snap` is still waiting to reach `target`.
+fn is_pending_for_target(snap: &ShellJobSnapshot, target: WaitTarget) -> bool {
+    !satisfies_target(snap, target)
+}
+
 #[async_trait]
 impl Tool for WaitTool {
     fn descriptor(&self) -> ToolDescriptor {
+        let max_timeout_ms =
+            u64::try_from(self.config.top_max_window.as_millis()).unwrap_or(WAIT_TOP_MAX_MS);
         ToolDescriptor {
             tool_id: WAIT_TOOL_ID.to_owned(),
-            description: "Wait for background shell jobs or named services to complete or become ready, using prompt-cache-aware bounded timeout windows."
+            description: "Wait for background shell jobs or named services to complete or become ready, inspect their captured output (`action: \"read_output\"`), or cancel them (`action: \"cancel\"`)."
                 .to_owned(),
             input_schema_json: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["wait", "cancel", "read_output"],
+                        "description": "Operation to perform: `wait` (default), `cancel` (stop named or all active branch jobs), or `read_output` (read bounded lines from one job's stream)."
+                    },
                     "job_ids": {
                         "type": "array",
                         "items": { "type": "string", "minLength": 1 },
-                        "description": "Optional list of specific background job or service IDs to watch. Omit to watch all jobs/services started in this session."
+                        "description": "Optional list of background job or service IDs. Omit with `wait` to watch all jobs/services in this session/branch, omit with `cancel` to cancel all active jobs, or pass exactly one ID with `read_output`."
                     },
                     "wait_for": {
                         "type": "string",
                         "enum": ["any", "completion", "ready"],
-                        "description": "Event to wait for: `any` (completion or service readiness), `completion` (terminal exit), or `ready` (service readiness probe)."
+                        "description": "Event to wait for (`action: \"wait\"`): `any` (completion or service readiness), `completion` (terminal exit), or `ready` (service readiness probe)."
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": WAIT_TOP_MAX_MS,
-                        "description": "Optional upper bound on wait duration in milliseconds, clamped to the active prompt-cache-aware ceiling."
+                        "maximum": max_timeout_ms,
+                        "description": "Optional upper bound on wait duration in milliseconds, clamped to the active ceiling."
                     },
                     "prompt_cache_ttl_ms": {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional active prompt-cache lifetime in milliseconds used to bound idle wakeups before cache expiry."
+                    },
+                    "stream": {
+                        "type": "string",
+                        "enum": ["combined", "stdout", "stderr"],
+                        "description": "Stream to read with `action: \"read_output\"` (default `combined`)."
+                    },
+                    "from_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-indexed starting line for `action: \"read_output\"` (omitted returns the tail)."
+                    },
+                    "max_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_READ_OUTPUT_LINES,
+                        "description": "Maximum lines to return for `action: \"read_output\"` (default 200, max 1000)."
                     }
                 }
             }),
@@ -339,14 +633,32 @@ impl Tool for WaitTool {
         }
 
         let input = WaitInput::parse(&invocation.arguments_json)?;
+        match input.action {
+            WaitAction::Cancel => {
+                return self.execute_cancel(
+                    invocation.session_id,
+                    invocation.branch_id,
+                    &input.job_ids,
+                );
+            }
+            WaitAction::ReadOutput => {
+                return self.execute_read_output(
+                    invocation.session_id,
+                    invocation.branch_id,
+                    &input,
+                );
+            }
+            WaitAction::Wait => {}
+        }
+
         if input.timeout_ms == Some(0) {
             return Err(SdkError::InvalidArgument(
                 "timeout_ms must be >= 1".to_owned(),
             ));
         }
 
-        // Validate explicit job IDs belong to this (session_id, branch_id).
-        if !input.job_ids.is_empty() {
+        let explicit_ids = !input.job_ids.is_empty();
+        if explicit_ids {
             for id in &input.job_ids {
                 if self
                     .jobs
@@ -360,6 +672,7 @@ impl Tool for WaitTool {
             }
         }
 
+        let cursor = self.last_reported_seq(invocation.session_id, invocation.branch_id);
         let (window, top_window, _prior_streak) = self.compute_window(
             invocation.session_id,
             input.timeout_ms,
@@ -379,31 +692,43 @@ impl Tool for WaitTool {
             self.clear_idle_streak(invocation.session_id);
             return Ok(build_wait_output(
                 &[],
-                input.wait_for,
-                started.elapsed(),
-                window,
-                top_window,
-                false,
-                0,
+                WaitOutputSummary {
+                    target: input.wait_for,
+                    explicit_ids,
+                    cursor,
+                    elapsed: started.elapsed(),
+                    window,
+                    top_window,
+                    timed_out: false,
+                    idle_streak: 0,
+                },
             ));
         }
+
         let has_active_pending = initial_watched
             .iter()
-            .any(|snap| !satisfies_target(snap, input.wait_for));
+            .any(|snap| is_pending_for_target(snap, input.wait_for));
         let already_matched = initial_watched
             .iter()
-            .any(|snap| satisfies_target(snap, input.wait_for));
+            .any(|snap| matches_wait(snap, input.wait_for, explicit_ids, cursor));
 
         if already_matched || !has_active_pending {
             self.clear_idle_streak(invocation.session_id);
+            let max_seq =
+                max_reported_event_seq(&initial_watched, input.wait_for, explicit_ids, cursor);
+            self.advance_reported_seq(invocation.session_id, invocation.branch_id, max_seq);
             return Ok(build_wait_output(
                 &initial_watched,
-                input.wait_for,
-                started.elapsed(),
-                window,
-                top_window,
-                false,
-                0,
+                WaitOutputSummary {
+                    target: input.wait_for,
+                    explicit_ids,
+                    cursor,
+                    elapsed: started.elapsed(),
+                    window,
+                    top_window,
+                    timed_out: false,
+                    idle_streak: 0,
+                },
             ));
         }
 
@@ -415,10 +740,10 @@ impl Tool for WaitTool {
                 self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
             let any_matched = watched
                 .iter()
-                .any(|snap| satisfies_target(snap, input.wait_for));
+                .any(|snap| matches_wait(snap, input.wait_for, explicit_ids, cursor));
             let any_still_pending = watched
                 .iter()
-                .any(|snap| !satisfies_target(snap, input.wait_for));
+                .any(|snap| is_pending_for_target(snap, input.wait_for));
 
             if any_matched && !any_still_pending {
                 break;
@@ -466,6 +791,9 @@ impl Tool for WaitTool {
 
         let final_watched =
             self.collect_watched(invocation.session_id, invocation.branch_id, &input.job_ids);
+        let max_seq = max_reported_event_seq(&final_watched, input.wait_for, explicit_ids, cursor);
+        self.advance_reported_seq(invocation.session_id, invocation.branch_id, max_seq);
+
         let idle_streak = if timed_out {
             self.record_idle_timeout(invocation.session_id)
         } else {
@@ -475,127 +803,43 @@ impl Tool for WaitTool {
 
         Ok(build_wait_output(
             &final_watched,
-            input.wait_for,
-            started.elapsed(),
-            window,
-            top_window,
-            timed_out,
-            idle_streak,
+            WaitOutputSummary {
+                target: input.wait_for,
+                explicit_ids,
+                cursor,
+                elapsed: started.elapsed(),
+                window,
+                top_window,
+                timed_out,
+                idle_streak,
+            },
         ))
     }
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "writing to a String cannot fail"
-)]
-fn build_wait_output(
+fn max_reported_event_seq(
     watched: &[ShellJobSnapshot],
     target: WaitTarget,
-    elapsed: Duration,
-    window: Duration,
-    top_window: Duration,
-    timed_out: bool,
-    idle_streak: u32,
-) -> ToolOutput {
-    let mut settled: Vec<&ShellJobSnapshot> = Vec::new();
-    let mut ready: Vec<&ShellJobSnapshot> = Vec::new();
-    let mut running: Vec<&ShellJobSnapshot> = Vec::new();
-    let mut artifacts: Vec<ToolArtifact> = Vec::new();
-
-    for snap in watched {
-        if let Some(artifact) = &snap.artifact {
-            artifacts.push(artifact.clone());
-        }
-        if snap.status.is_terminal() {
-            settled.push(snap);
-        } else if matches!(snap.readiness, ServiceReadinessStatus::Ready { .. }) {
-            ready.push(snap);
-        } else {
-            running.push(snap);
-        }
-    }
-
-    let mut rendered = String::new();
-    if watched.is_empty() {
-        rendered.push_str("No background jobs or services are currently tracked for this session.");
-    } else {
-        if !settled.is_empty() {
-            let _ = writeln!(rendered, "Settled jobs ({}):", settled.len());
-            for snap in &settled {
-                let _ = writeln!(
-                    rendered,
-                    "- {} [{:?}] streams={}{}",
-                    snap.job_id,
-                    snap.status,
-                    snap.streams_uri,
-                    snap.artifact_uri
-                        .as_deref()
-                        .map_or(String::new(), |uri| format!(" artifact={uri}"))
-                );
-                if !snap.output_preview.is_empty() {
-                    let _ = writeln!(rendered, "  output: {}", snap.output_preview.trim_end());
-                }
-            }
-        }
-        if !ready.is_empty() {
-            let _ = writeln!(rendered, "Ready services ({}):", ready.len());
-            for snap in &ready {
-                let _ = writeln!(
-                    rendered,
-                    "- {} [{:?}] streams={}",
-                    snap.job_id, snap.readiness, snap.streams_uri
-                );
-            }
-        }
-        if !running.is_empty() {
-            let _ = writeln!(rendered, "Still running ({}):", running.len());
-            for snap in &running {
-                let _ = writeln!(
-                    rendered,
-                    "- {} [{:?}] streams={}",
-                    snap.job_id, snap.status, snap.streams_uri
-                );
-            }
-        }
-        if timed_out {
-            let _ = write!(
-                rendered,
-                "[wait window elapsed after {}ms with no new completion; call `wait` again to continue watching]",
-                window.as_millis()
-            );
-        }
-    }
-
-    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-    let prompt_cache_top_ms = u64::try_from(top_window.as_millis()).unwrap_or(u64::MAX);
-
-    let details_json = serde_json::json!({
-        "wait_for": target,
-        "timed_out": timed_out,
-        "elapsed_ms": elapsed_ms,
-        "window_ms": window_ms,
-        "prompt_cache_top_ms": prompt_cache_top_ms,
-        "idle_streak": idle_streak,
-        "settled": settled,
-        "ready": ready,
-        "running": running,
-    });
-
-    ToolOutput {
-        content_blocks: vec![ContentBlock::Text {
-            text: rendered.trim_end().to_owned(),
-        }],
-        details_json,
-        is_error: false,
-        artifacts,
-    }
+    explicit_ids: bool,
+    cursor: u64,
+) -> u64 {
+    watched
+        .iter()
+        .filter(|snap| matches_wait(snap, target, explicit_ids, cursor))
+        .map(|snap| snap.last_event_seq)
+        .max()
+        .unwrap_or(0)
 }
 
 fn lock_streaks(
     mutex: &Mutex<BTreeMap<SessionId, IdleStreak>>,
 ) -> MutexGuard<'_, BTreeMap<SessionId, IdleStreak>> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_cursors(
+    mutex: &Mutex<BTreeMap<(SessionId, BranchId), u64>>,
+) -> MutexGuard<'_, BTreeMap<(SessionId, BranchId), u64>> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -606,25 +850,34 @@ mod tests {
     #[test]
     fn prompt_cache_top_window_respects_margin_floor_and_ceiling() {
         let cfg = WaitToolConfig::default();
-        // No known cache TTL -> stays inside standard 5m cache at 4m.
         assert_eq!(
             cfg.prompt_cache_top_window(None),
             Duration::from_millis(WAIT_TOP_MIN_MS)
         );
-        // 5m TTL minus 1m margin -> 4m.
         assert_eq!(
             cfg.prompt_cache_top_window(Some(Duration::from_mins(5))),
             Duration::from_mins(4)
         );
-        // 15m TTL minus 1m margin -> 14m.
         assert_eq!(
             cfg.prompt_cache_top_window(Some(Duration::from_mins(15))),
             Duration::from_mins(14)
         );
-        // 2h TTL capped at 30m hard ceiling.
         assert_eq!(
             cfg.prompt_cache_top_window(Some(Duration::from_hours(2))),
             Duration::from_millis(WAIT_TOP_MAX_MS)
+        );
+    }
+
+    #[test]
+    fn rpc_wait_config_clamps_windows_below_sixty_seconds() {
+        let cfg = WaitToolConfig::for_rpc();
+        assert_eq!(
+            cfg.top_max_window,
+            Duration::from_millis(RPC_WAIT_MAX_WINDOW_MS)
+        );
+        assert!(cfg.prompt_cache_top_window(None) < Duration::from_secs(60));
+        assert!(
+            cfg.prompt_cache_top_window(Some(Duration::from_hours(1))) < Duration::from_secs(60)
         );
     }
 

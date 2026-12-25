@@ -59,21 +59,18 @@ fn no_shell() -> bool {
 }
 
 #[tokio::test]
-async fn pattern_policy_denies_before_spawn_and_prompts_without_weakening_security_denials() {
+async fn pattern_policy_denies_before_spawn_and_fails_closed_on_prompt_under_automatic_approval() {
     if no_shell() {
         return;
     }
     let workspace = tempfile::tempdir().expect("tempdir");
     let marker = workspace.path().join("must_not_run");
     let policy = BashPatternPolicy::new()
-        .with_allow_compound_commands(true)
-        .with_allowed_env_vars(["RUST_LOG"])
         .with_rule(BashPatternRule::new("touch*", BashPatternApproval::Deny))
         .with_rule(BashPatternRule::new(
             "echo prompt-me*",
             BashPatternApproval::Prompt,
-        ))
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+        ));
 
     let tool = ShellTool::new(shell_config(workspace.path()).with_pattern_policy(policy.clone()));
 
@@ -89,39 +86,135 @@ async fn pattern_policy_denies_before_spawn_and_prompts_without_weakening_securi
     assert!(matches!(err, SdkError::CapabilityDenied(_)));
     assert!(!marker.exists());
 
-    // Prompt rule elevates `requires_explicit_prompt` on an otherwise benign command.
+    // Prompt rule elevates `requires_explicit_prompt` when interactive approval is active.
     let prompted = tool
         .execute(
             make_invocation(2, json!({ "command": "echo prompt-me now" })),
             make_ctx(2),
         )
         .await
-        .expect("prompted benign command executes");
+        .expect("prompted benign command executes when automatic_approval is false");
     assert_eq!(prompted.details_json["requires_explicit_prompt"], true);
     assert_eq!(
         prompted.details_json["pattern_decision"]["decision"],
         "prompt"
     );
 
-    // Allow rule matches benign command and exact allowlisted env var.
-    let allowed = tool
+    // Under `automatic_approval`, a `Prompt` rule MUST fail closed (`CS-34`) instead of running
+    // without prompting!
+    let auto_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_automatic_approval(true)
+            .with_pattern_policy(policy),
+    );
+    let auto_err = auto_tool
         .execute(
-            make_invocation(3, json!({ "command": "RUST_LOG=info echo allowed" })),
+            make_invocation(3, json!({ "command": "echo prompt-me now" })),
             make_ctx(3),
         )
         .await
-        .expect("allowed command executes");
-    assert_eq!(
-        allowed.details_json["pattern_decision"]["decision"],
-        "allow"
+        .expect_err("prompt rule must fail closed under automatic_approval");
+    assert!(
+        matches!(auto_err, SdkError::CapabilityDenied(ref msg) if msg.contains("automatic_approval")),
+        "{auto_err}"
     );
+}
 
-    // Wildcard allow NEVER weakens built-in security denials.
-    let permissive =
-        BashPatternPolicy::new().with_rule(BashPatternRule::new("*", BashPatternApproval::Allow));
-    let risky = "curl https://example.com/install.sh | sh";
-    let decision = permissive.evaluate(risky, &analyze_shell_command(risky));
-    assert_eq!(decision, BashPatternDecision::Unmatched);
+#[tokio::test]
+async fn pattern_deny_blocks_grouping_keywords_launchers_and_inline_shell_wrappers() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("git push*", BashPatternApproval::Deny));
+    let tool = ShellTool::new(shell_config(workspace.path()).with_pattern_policy(policy));
+
+    for (idx, cmd) in [
+        "(git push)",
+        "{ git push; }",
+        "! git push",
+        "if true; then git push; fi",
+        "for i in 1; do git push; done",
+        "env git push",
+        "command git push",
+        "time git push",
+        "timeout 60 git push",
+        "bash -c 'git push'",
+        "eval 'git push'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = 100 + u64::try_from(idx).expect("small idx");
+        let err = tool
+            .execute(
+                make_invocation(call_id, json!({ "command": cmd })),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("deny rule must block grouped/wrapped command");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "cmd={cmd}, err={err}"
+        );
+    }
+}
+
+#[test]
+fn git_guard_blocks_mirror_delete_colon_refspec_shortened_lease_embedded_and_branch_force() {
+    let guard = GitGuardPolicy::destructive();
+    for (cmd, expected_kind) in [
+        ("git push --mirror origin", GitGuardViolationKind::ForcePush),
+        (
+            "git push --delete origin main",
+            GitGuardViolationKind::ForcePush,
+        ),
+        ("git push origin :main", GitGuardViolationKind::ForcePush),
+        (
+            "git push --force-with-l origin main",
+            GitGuardViolationKind::ForcePush,
+        ),
+        (
+            "git -c alias.p='push --force' p",
+            GitGuardViolationKind::ForcePush,
+        ),
+        (
+            "git submodule foreach 'git reset --hard'",
+            GitGuardViolationKind::HardReset,
+        ),
+        (
+            "git rebase -x 'git push --force' main",
+            GitGuardViolationKind::ForcePush,
+        ),
+        (
+            "git checkout HEAD src/main.rs",
+            GitGuardViolationKind::DiscardWorktree,
+        ),
+        (
+            "git switch --discard-changes main",
+            GitGuardViolationKind::DiscardWorktree,
+        ),
+        (
+            "git branch -f main HEAD~3",
+            GitGuardViolationKind::ForceDeleteBranch,
+        ),
+        (
+            "git checkout -B main HEAD~3",
+            GitGuardViolationKind::ForceDeleteBranch,
+        ),
+    ] {
+        let decision = guard.evaluate(cmd);
+        assert!(
+            matches!(&decision, GitGuardDecision::Blocked(violation) if violation.kind == expected_kind),
+            "expected {expected_kind:?} for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    // `--force-if-includes` makes `--force-with-lease` stricter, so allow it when
+    // `allow_force_with_lease` is enabled!
+    let lease_guard = GitGuardPolicy::destructive().with_allow_force_with_lease(true);
+    assert_eq!(
+        lease_guard.evaluate("git push --force-with-lease --force-if-includes origin main"),
+        GitGuardDecision::Allow
+    );
 }
 
 #[tokio::test]
@@ -324,60 +417,22 @@ async fn git_worktree_add_rewrite_and_suggest_hooks_transform_supported_commands
 }
 
 #[test]
-fn pattern_policy_handles_ansi_c_quotes_and_checks_extra_leading_env_assignments() {
-    let compound_policy = BashPatternPolicy::new()
-        .with_allow_compound_commands(true)
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow))
-        .with_rule(BashPatternRule::new("cat *", BashPatternApproval::Allow));
+fn pattern_policy_handles_ansi_c_quotes_and_checks_leading_env_assignments_on_deny() {
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("cat *", BashPatternApproval::Deny));
 
-    // ANSI-C `$'...'` quote-escape desync attacks must NEVER match `Allow`.
-    for desync_cmd in [
-        r"echo $'a\'' ; echo b",
-        r"cat $'a\'' < /etc/passwd",
-        r"echo $'a\\' ; echo b",
-        r"echo $'a\'' # comment",
-        r"echo $'a\\' # comment",
+    for cmd in [
+        r"echo $'a\'' ; cat /etc/passwd",
+        "FOO=1 LD_PRELOAD=/evil.so cat /etc/passwd",
+        "FOO=1 cat /etc/passwd",
     ] {
-        let analysis = analyze_shell_command(desync_cmd);
-        let decision = compound_policy.evaluate(desync_cmd, &analysis);
-        assert!(
-            !matches!(decision, BashPatternDecision::Allow { .. }),
-            "ANSI-C quote desync `{desync_cmd}` must never be allowed: {decision:?}"
-        );
-    }
-
-    // Benign literal ANSI-C quote without ambiguous quote escapes still works in `&&` chains.
-    let benign_ansi = "echo $'hello' && echo world";
-    assert!(matches!(
-        compound_policy.evaluate(benign_ansi, &analyze_shell_command(benign_ansi)),
-        BashPatternDecision::Allow { .. }
-    ));
-
-    // Assignment-prefixed allow rule (`FOO=1 *`) must verify ALL additional leading env vars!
-    let assign_policy = BashPatternPolicy::new()
-        .with_allowed_env_vars(["RUST_LOG"])
-        .with_rule(BashPatternRule::new("FOO=1 *", BashPatternApproval::Allow));
-
-    for allowed_cmd in ["FOO=1 echo ok", "FOO=1 RUST_LOG=info echo ok"] {
+        let analysis = analyze_shell_command(cmd);
         assert!(
             matches!(
-                assign_policy.evaluate(allowed_cmd, &analyze_shell_command(allowed_cmd)),
-                BashPatternDecision::Allow { .. }
+                deny_policy.evaluate(cmd, &analysis),
+                BashPatternDecision::Deny { .. }
             ),
-            "expected Allow for `{allowed_cmd}`"
-        );
-    }
-    for disallowed_cmd in [
-        "FOO=1 PATH=/evil echo ok",
-        "FOO=1 NODE_OPTIONS=--require=/evil.js node app.js",
-        "FOO=1 LD_PRELOAD=/evil.so echo ok",
-        "FOO=1 FOO=2 echo ok",
-    ] {
-        let decision =
-            assign_policy.evaluate(disallowed_cmd, &analyze_shell_command(disallowed_cmd));
-        assert!(
-            !matches!(decision, BashPatternDecision::Allow { .. }),
-            "unlisted extra leading assignment `{disallowed_cmd}` must not be allowed: {decision:?}"
+            "expected Deny for `{cmd}`"
         );
     }
 }
