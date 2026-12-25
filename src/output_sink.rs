@@ -1,18 +1,20 @@
 //! Bounded streaming output capture with middle-elision, per-line column capping, and
-//! spill-to-disk artifact creation (`local://<id>.log`) in the session scratch directory.
+//! redacted spill-to-disk artifact creation (`local://<id>.log`) in the session scratch directory.
 //!
-//! Modeled on `streaming-output.ts`:
 //! - Retains a configurable head window plus a rolling tail window within `inline_max_bytes`,
 //!   eliding the middle on whole-line boundaries when output overflows.
 //! - Applies an optional per-line UTF-8 byte cap (`max_columns`) with `…` markers while preserving
 //!   the full uncapped stream in the spill artifact.
-//! - Lazily allocates a bounded spill artifact (`local://<id>.log`, default cap 16 MiB with
-//!   head + rolling tail and `[ARTIFACT TRUNCATED: ...]` notice) ONLY when output overflows the
-//!   inline view or hits the column cap.
-//! - Computes the SHA-256 [`ContentDigest`] incrementally and builds a structured
-//!   [`oms_contracts::ToolArtifact`] with [`oms_contracts::BlobRef`].
+//! - Lazily allocates a bounded, uniquely named, private spill artifact (`local://<id>.log`,
+//!   default cap 16 MiB with head + rolling tail and `[ARTIFACT TRUNCATED: ...]` notice) ONLY when
+//!   output overflows the inline view or hits the column cap AND a secret redactor is attached
+//!   (`CS-49`, `CS-55`).
+//! - Computes the SHA-256 [`ContentDigest`] incrementally over the redacted bytes and builds a
+//!   structured [`oms_contracts::ToolArtifact`] with [`oms_contracts::BlobRef`].
 
 mod spill;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use std::{fmt, path::PathBuf};
@@ -26,8 +28,8 @@ pub use self::{
     spill::{OutputArtifactError, spill_artifact_uri, validate_artifact_id},
     types::{
         ColumnTruncatedRange, DEFAULT_ARTIFACT_HEAD_BYTES, DEFAULT_ARTIFACT_MAX_BYTES,
-        DEFAULT_HEAD_BYTES, DEFAULT_INLINE_MAX_BYTES, MAX_ARTIFACT_BYTES_CAP, OutputSinkConfig,
-        OutputSummary,
+        DEFAULT_HEAD_BYTES, DEFAULT_INLINE_MAX_BYTES, MAX_ARTIFACT_BYTES_CAP, OutputRedactor,
+        OutputSinkConfig, OutputSummary,
     },
 };
 
@@ -49,6 +51,7 @@ pub struct OutputSink {
     artifact_tail_budget: usize,
     scratch_dir: Option<PathBuf>,
     artifact_id: Option<String>,
+    redactor: Option<OutputRedactor>,
 
     head: String,
     head_lines: u64,
@@ -115,6 +118,7 @@ impl OutputSink {
             artifact_tail_budget,
             scratch_dir: config.scratch_dir,
             artifact_id: config.artifact_id,
+            redactor: config.redactor,
             head: String::new(),
             head_lines: 0,
             tail: String::new(),
@@ -158,12 +162,17 @@ impl OutputSink {
 
         let mut decoded = String::with_capacity(slice.len());
         let mut remainder: &[u8] = &[];
+        let mut consumed_bytes = 0usize;
         for chunk in slice.utf8_chunks() {
-            decoded.push_str(chunk.valid());
+            let valid = chunk.valid();
+            decoded.push_str(valid);
+            consumed_bytes = consumed_bytes.saturating_add(valid.len());
             let invalid = chunk.invalid();
             if !invalid.is_empty() {
-                if str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none()) {
-                    // Incomplete multi-byte sequence at the end of this read chunk; defer it.
+                consumed_bytes = consumed_bytes.saturating_add(invalid.len());
+                let at_end = consumed_bytes == slice.len();
+                if at_end && str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none()) {
+                    // Incomplete multi-byte sequence at the very end of this read chunk; defer it.
                     remainder = invalid;
                 } else {
                     decoded.push(char::REPLACEMENT_CHARACTER);
@@ -500,6 +509,7 @@ impl OutputSink {
             && self.artifact_max_bytes > 0
             && self.scratch_dir.is_some()
             && self.artifact_id.is_some()
+            && self.redactor.is_some()
     }
 
     fn mirror_to_artifact(&mut self, chunk: &str) {
@@ -508,11 +518,14 @@ impl OutputSink {
         }
         if !self.spilling {
             self.spilling = true;
-            let (Some(dir), Some(id)) = (self.scratch_dir.as_deref(), self.artifact_id.as_deref())
-            else {
+            let (Some(dir), Some(id), Some(redactor)) = (
+                self.scratch_dir.as_deref(),
+                self.artifact_id.as_deref(),
+                self.redactor.clone(),
+            ) else {
                 return;
             };
-            match SpillWriter::open(dir, id) {
+            match SpillWriter::open(dir, id, redactor) {
                 Ok(writer) => {
                     self.spill_writer = Some(writer);
                     // Replay earlier retained bytes verbatim before appending the overflowing chunk.
@@ -783,101 +796,4 @@ pub(crate) fn truncate_tail_utf8(text: &str, max_bytes: usize) -> &str {
         start = start.saturating_add(1);
     }
     text.get(start..).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-
-    #[test]
-    fn middle_elision_spills_to_disk_artifact_with_sha256_digest() {
-        let scratch = tempfile::tempdir().expect("scratch dir");
-        let config = OutputSinkConfig::default()
-            .with_inline_budget(256, 96)
-            .with_spill(scratch.path(), "shell-run-alpha");
-        let mut sink = OutputSink::new(config);
-        for idx in 1..=60 {
-            sink.push_str(&format!(
-                "line-{idx:03}: payload text for spill verification\n"
-            ));
-        }
-        let summary = sink.finish();
-        assert!(summary.truncated);
-        assert!(summary.elided_bytes.is_some_and(|bytes| bytes > 0));
-        assert!(summary.output.contains("line-001:"));
-        assert!(summary.output.contains("elided from middle"));
-        assert!(summary.output.contains("line-060:"));
-        assert_eq!(
-            summary.artifact_uri.as_deref(),
-            Some("local://shell-run-alpha.log")
-        );
-        let artifact = summary.to_tool_artifact().expect("tool artifact");
-        assert_eq!(artifact.blob_ref.as_str(), "local://shell-run-alpha.log");
-        let disk_bytes = fs::read(summary.artifact_path.expect("path")).expect("read spill");
-        assert_eq!(ContentDigest::sha256_of(&disk_bytes), artifact.digest);
-        assert!(String::from_utf8_lossy(&disk_bytes).contains("line-030:"));
-    }
-
-    #[test]
-    fn small_output_does_not_create_spill_file() {
-        let scratch = tempfile::tempdir().expect("scratch dir");
-        let mut sink = OutputSink::new(
-            OutputSinkConfig::default()
-                .with_inline_budget(4096, 1024)
-                .with_spill(scratch.path(), "small-run"),
-        );
-        sink.push_str("hello world\n");
-        let summary = sink.finish();
-        assert!(!summary.truncated);
-        assert_eq!(summary.artifact_uri, None);
-        assert!(!scratch.path().join("small-run.log").exists());
-    }
-
-    #[test]
-    fn artifact_cap_elides_middle_of_oversized_spill_file() {
-        let scratch = tempfile::tempdir().expect("scratch dir");
-        let mut sink = OutputSink::new(
-            OutputSinkConfig::default()
-                .with_inline_budget(64, 32)
-                .with_artifact_cap(256, 96)
-                .with_spill(scratch.path(), "capped-run"),
-        );
-        for idx in 1..=50 {
-            sink.push_str(&format!("entry-{idx:02}-abcdefghijkl\n"));
-        }
-        let summary = sink.finish();
-        assert!(summary.artifact_elided_bytes.is_some_and(|bytes| bytes > 0));
-        let disk_text =
-            fs::read_to_string(summary.artifact_path.expect("path")).expect("read capped spill");
-        assert!(disk_text.contains("[ARTIFACT TRUNCATED:"));
-        assert!(disk_text.contains("entry-01-"));
-        assert!(disk_text.contains("entry-50-"));
-    }
-
-    #[test]
-    fn validate_artifact_id_rejects_windows_reserved_device_names_and_trailing_dots() {
-        assert!(validate_artifact_id("job-1").is_ok());
-        assert!(validate_artifact_id("svc-1-api.v1").is_ok());
-        for bad in [
-            "CON",
-            "con",
-            "PRN",
-            "AUX",
-            "NUL",
-            "nul.anything",
-            "COM1",
-            "com9.log",
-            "LPT1",
-            "lpt9.part",
-            "bad..id",
-            "trailing.",
-        ] {
-            assert!(
-                validate_artifact_id(bad).is_err(),
-                "artifact id `{bad}` must be rejected"
-            );
-        }
-    }
 }

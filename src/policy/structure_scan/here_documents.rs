@@ -47,8 +47,9 @@ impl<'a> Scanner<'a> {
                     let has_more_delimiter = rest
                         .get(ansi.consumed)
                         .is_some_and(|next| !ends_word(*next));
-                    self.scan.has_unclear_end |=
-                        !closed || ansi.has_ambiguous || (ansi.ended_with_nul && has_more_delimiter);
+                    self.scan.has_unclear_end |= !closed
+                        || ansi.has_ambiguous
+                        || (ansi.ended_with_nul && has_more_delimiter);
                     self.take(ansi.consumed);
                     continue;
                 }

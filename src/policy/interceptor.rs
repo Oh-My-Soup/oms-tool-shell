@@ -1,25 +1,19 @@
 //! Shell tool-redirection interceptor advising dedicated tools (`read_file`, `grep`, `glob`,
 //! `edit`, `write`, or named background services) when enabled.
 //!
-//! Modeled on `bash-interceptor.ts`: inspects non-piped command segments (skipping stages that
-//! consume piped stdin, stripping leading `KEY=VALUE` assignments), and either advises or blocks
-//! when a dedicated tool is available.
+//! Inspects non-piped command segments walked via [`super::command_walk::walk_simple_commands`]
+//! (skipping stages that consume piped stdin and unwrapping leading assignments, keywords, and
+//! launchers), and either advises or blocks when a dedicated tool is available.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::ControlFlow};
 
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    command_walk::{WalkOptions, walk_simple_commands},
     host_system::HostSystem,
-    inline_code::short_flag_cluster,
-    launcher::{
-        begins_with_named_group, is_grouping_or_shell_prefix_keyword, skip_launcher_prefix,
-        split_assignment,
-    },
     risk::AnalysisAccumulator,
-    structure_scan::{PayloadSource, scan_shell_structure},
-    tokenizer::{ParenOperator, ShellToken, tokenize_stage},
 };
 
 /// Maximum compiled regex NFA size for interceptor patterns (explicit `DoS` bound).
@@ -27,6 +21,9 @@ const MAX_REGEX_SIZE_BYTES: usize = 1024 * 1024;
 
 /// Maximum number of interceptor rules evaluated per policy.
 pub const MAX_INTERCEPTOR_RULES: usize = 128;
+
+/// Maximum recursion depth for alias-body and nested-command redirection inspection.
+const MAX_INTERCEPTOR_WALK_DEPTH: usize = 5;
 
 /// Enforcement behavior of [`ToolRedirectPolicy`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,7 +75,7 @@ impl ToolRedirectRule {
     }
 }
 
-/// Default interceptor rules mirroring `DEFAULT_BASH_INTERCEPTOR_RULES`.
+/// Default interceptor rules mapping common shell commands to dedicated tools.
 pub fn default_tool_redirect_rules() -> Vec<ToolRedirectRule> {
     vec![
         ToolRedirectRule {
@@ -241,7 +238,8 @@ impl ToolRedirectPolicy {
                 }
                 // `cat` with stdout file redirection or heredoc writes rather than reads.
                 if rule.tool == "read_file"
-                    && is_cat_write_form(&candidate.text, candidate.cat_stdout_redirected)
+                    && (is_cat_write_form(&candidate.text, candidate.cat_stdout_redirected)
+                        || (is_named_service && is_tail_follow(&candidate.text)))
                 {
                     continue;
                 }
@@ -291,182 +289,35 @@ fn non_piped_candidates(
 ) -> Vec<RedirectCandidate> {
     let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
     let mut candidates = Vec::new();
-    collect_non_piped_candidates(command, bypass_commands, 0, &mut acc, &mut candidates);
-    candidates
-}
+    let options = WalkOptions {
+        max_depth: MAX_INTERCEPTOR_WALK_DEPTH,
+        non_piped_only: true,
+        include_here_strings: false,
+        descend_wrappers: false,
+        descend_alias_bodies: true,
+        unwrap_launchers: true,
+        include_input_payloads: false,
+    };
 
-fn collect_non_piped_candidates(
-    command: &str,
-    bypass_commands: &BTreeSet<String>,
-    depth: usize,
-    acc: &mut AnalysisAccumulator,
-    candidates: &mut Vec<RedirectCandidate>,
-) {
-    const MAX_INTERCEPTOR_NESTING: usize = 4;
-    if depth > MAX_INTERCEPTOR_NESTING {
-        return;
-    }
-    let scan = scan_shell_structure(command, acc);
-
-    for pipeline in &scan.pipelines {
-        for (stage_idx, stage) in pipeline.iter().enumerate() {
-            let trimmed = stage.text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let tokenized = tokenize_stage(stage);
-            let redirects_stdout = stage_redirects_stdout_to_file(trimmed);
-
-            // Stage 0 never receives piped stdin. Later stages (`stage_idx > 0`) consume piped
-            // stdin EXCEPT when `|` was a `case` pattern alternation (`case x in a|b) cmd;; esac`),
-            // where the body command follows a grouping `)` token inside that stage.
-            for (part_idx, part) in tokenized
-                .tokens
-                .split(|token| token.paren == ParenOperator::Group && token.text == ")")
-                .enumerate()
-            {
-                if stage_idx > 0 && part_idx == 0 {
-                    continue;
-                }
-                push_candidate_from_tokens(
-                    part,
-                    (stage_idx == 0 && part_idx == 0).then_some(trimmed),
-                    redirects_stdout,
-                    bypass_commands,
-                    depth,
-                    acc,
-                    candidates,
-                );
-            }
-            if stage_idx == 0 {
-                let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
-                while let Some(start) = starts.next() {
-                    let count = tokenized.tokens.len();
-                    let end = starts.peek().map_or(count, |next| count.min(*next));
-                    let slice = tokenized.tokens.get(start..end).unwrap_or_default();
-                    push_candidate_from_tokens(
-                        slice,
-                        None,
-                        redirects_stdout,
-                        bypass_commands,
-                        depth,
-                        acc,
-                        candidates,
-                    );
-                }
-            }
-        }
-    }
-
-    for payload in &scan.nested_payloads {
-        if (payload.source == PayloadSource::Commands || scan.has_unclear_end)
-            && !payload.text.trim().is_empty()
-        {
-            collect_non_piped_candidates(
-                &payload.text,
-                bypass_commands,
-                depth.saturating_add(1),
-                acc,
-                candidates,
-            );
-        }
-    }
-}
-
-fn push_candidate_from_tokens(
-    tokens: &[ShellToken],
-    raw_trimmed: Option<&str>,
-    redirects_stdout: bool,
-    bypass_commands: &BTreeSet<String>,
-    depth: usize,
-    acc: &mut AnalysisAccumulator,
-    candidates: &mut Vec<RedirectCandidate>,
-) {
-    let words: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
-    let mut idx = 0usize;
-    while let Some(word) = words.get(idx) {
-        if split_assignment(word).is_some() {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if words.get(idx..).is_some_and(begins_with_named_group) {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        if is_grouping_or_shell_prefix_keyword(word) {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if word == "time" {
-            idx = idx.saturating_add(1);
-            while let Some(flag) = words.get(idx) {
-                if matches!(flag.as_str(), "-p" | "--") {
-                    idx = idx.saturating_add(1);
-                    if flag == "--" {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-        if word == "command" {
-            let rest = words.get(idx.saturating_add(1)..).unwrap_or_default();
-            let is_query = rest
-                .iter()
-                .take_while(|arg| arg.as_str() != "--")
-                .any(|arg| {
-                    short_flag_cluster(arg)
-                        .is_some_and(|cluster| cluster.contains('v') || cluster.contains('V'))
-                });
-            if !is_query {
-                if let Some(next_idx) = skip_launcher_prefix("command", &words, idx) {
-                    idx = next_idx;
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-
-    if let Some(first_cmd) = words.get(idx) {
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        let Some(first_cmd) = cmd.words.first() else {
+            return ControlFlow::Continue(());
+        };
         if bypass_commands.contains(first_cmd.as_str()) {
-            return;
+            return ControlFlow::Continue(());
         }
-        if HostSystem::CURRENT.program_name(first_cmd).as_ref() == "alias" {
-            let mut after_double_dash = false;
-            for arg in words.get(idx.saturating_add(1)..).unwrap_or_default() {
-                if !after_double_dash && arg == "--" {
-                    after_double_dash = true;
-                    continue;
-                }
-                if !after_double_dash && arg.starts_with('-') {
-                    continue;
-                }
-                if let Some((_, body)) = arg.split_once('=') {
-                    if !body.trim().is_empty() {
-                        collect_non_piped_candidates(
-                            body,
-                            bypass_commands,
-                            depth.saturating_add(1),
-                            acc,
-                            candidates,
-                        );
-                    }
-                }
-            }
+        let redirects_stdout = stage_redirects_stdout_to_file(cmd.stage_text);
+        if cmd.stage_idx == 0 && cmd.part_idx == 0 {
+            push_unique_candidate(&mut candidates, cmd.stage_text.to_owned(), redirects_stdout);
         }
-    }
+        let stripped = cmd.words.join(" ");
+        if !stripped.is_empty() {
+            push_unique_candidate(&mut candidates, stripped, redirects_stdout);
+        }
+        ControlFlow::Continue(())
+    });
 
-    if let Some(raw) = raw_trimmed {
-        push_unique_candidate(candidates, raw.to_owned(), redirects_stdout);
-    }
-
-    let stripped = words.get(idx..).unwrap_or_default().join(" ");
-    if !stripped.is_empty() {
-        push_unique_candidate(candidates, stripped, redirects_stdout);
-    }
+    candidates
 }
 
 fn push_unique_candidate(
@@ -588,6 +439,22 @@ fn is_cat_write_form(candidate: &str, stage_redirects_stdout: bool) -> bool {
     stage_redirects_stdout || trimmed.contains("<<")
 }
 
+fn is_tail_follow(candidate: &str) -> bool {
+    let mut parts = candidate.split_whitespace();
+    if parts.next() != Some("tail") {
+        return false;
+    }
+    parts.any(|arg| {
+        arg == "-f"
+            || arg == "-F"
+            || arg == "--follow"
+            || arg.starts_with("--follow=")
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && (arg.contains('f') || arg.contains('F')))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +499,11 @@ mod tests {
             policy.evaluate("command -v cat", false),
             ToolRedirectDecision::Pass
         );
+        // `tail -f` started as a named background service is permitted.
+        assert_eq!(
+            policy.evaluate("tail -f app.log", true),
+            ToolRedirectDecision::Pass
+        );
     }
 
     #[test]
@@ -660,6 +532,7 @@ mod tests {
             "2>/dev/null cat Cargo.toml",
             "</dev/null cat Cargo.toml",
             "command cat Cargo.toml",
+            "env cat Cargo.toml",
         ] {
             assert!(
                 matches!(

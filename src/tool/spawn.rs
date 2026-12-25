@@ -18,7 +18,7 @@ use crate::{
         SessionStateCapture, ShellSessionState,
         env_guard::{is_code_loading_env_var, is_sandbox_protected_env_var},
     },
-    shell_program::ShellInvocation,
+    shell_program::{self, ShellInvocation},
 };
 
 #[expect(
@@ -51,10 +51,12 @@ pub(super) async fn spawn_managed_process(
                 invocation.branch_id.as_u64()
             );
             let mut sandbox = prepare_sandbox(config, &checked.shell, cwd, domain, network).await?;
-            let base_env = sandbox.policy.allowed_env.clone();
             if let Some(overlay) = extra_env {
                 merge_env_overlay(&mut sandbox.policy.allowed_env, overlay);
             }
+            // Clone `base_env` AFTER merging `.envrc` overlay so `.envrc` variables are not
+            // recorded as command-exported persistent session state.
+            let base_env = sandbox.policy.allowed_env.clone();
             if let Some(state) = session_state {
                 sandbox.policy.allowed_env =
                     state.merge_into_env(&sandbox.policy.allowed_env, true);
@@ -74,6 +76,7 @@ pub(super) async fn spawn_managed_process(
                 ),
                 _ => command_text.to_owned(),
             };
+            shell_program::check_length(&wrapped_command).map_err(SdkError::InvalidArgument)?;
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
             if let Some((var_name, var_val)) = variable {
                 sandbox
@@ -99,11 +102,13 @@ pub(super) async fn spawn_managed_process(
         }
         CallAuthority::Unsandboxed => {
             check_not_cancelled(ctx)?;
-            let base_env = unsandboxed_env(config, &checked.shell);
-            let mut env = base_env.clone();
+            let mut env = unsandboxed_env(config, &checked.shell);
             if let Some(overlay) = extra_env {
                 merge_env_overlay(&mut env, overlay);
             }
+            // Clone `base_env` AFTER merging `.envrc` overlay so `.envrc` variables are not
+            // recorded as command-exported persistent session state.
+            let base_env = env.clone();
             if let Some(state) = session_state {
                 env = state.merge_into_env(&env, false);
             }
@@ -120,6 +125,7 @@ pub(super) async fn spawn_managed_process(
                 ),
                 _ => command_text.to_owned(),
             };
+            shell_program::check_length(&wrapped_command).map_err(SdkError::InvalidArgument)?;
             let ShellInvocation { args, variable } = ShellInvocation::new(&wrapped_command);
             env.extend(variable.map(|(name, val)| (name.to_owned(), val.to_owned())));
             let tree = spawn_clean_env(

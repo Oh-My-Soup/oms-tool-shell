@@ -1,6 +1,6 @@
 //! Clone-first rewrite and suggestion hook for `git worktree add` commands.
 //!
-//! Modeled on `bash-worktree-rewrite.ts`: recognizes flat, non-piped, expansion-free
+//! Recognizes flat, non-piped, expansion-free
 //! `git [-C <dir>] worktree add [-b|-B <branch>] [-d|--detach] [-q|--quiet] [--] <path> [<ref>]`
 //! segments and rewrites or suggests the equivalent clone-first helper invocation.
 

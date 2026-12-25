@@ -112,6 +112,7 @@ fn plain_stream_sink_config(inline_max_bytes: usize) -> OutputSinkConfig {
         artifact_head_bytes: 0,
         scratch_dir: None,
         artifact_id: None,
+        redactor: None,
     }
 }
 
@@ -247,6 +248,14 @@ pub(super) fn spawn_promoted_background_task(
                 () = tokio::time::sleep_until(overall_deadline) => {
                     break JobStatus::TimedOut;
                 }
+                status_res = process.wait() => {
+                    break match status_res {
+                        Ok(status) => JobStatus::Exited { code: status.code() },
+                        Err(err) => JobStatus::Failed {
+                            reason: format!("wait failed: {err}"),
+                        },
+                    };
+                }
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
@@ -257,14 +266,6 @@ pub(super) fn spawn_promoted_background_task(
                             pipes_closed = true;
                         }
                     }
-                }
-                status_res = process.wait() => {
-                    break match status_res {
-                        Ok(status) => JobStatus::Exited { code: status.code() },
-                        Err(err) => JobStatus::Failed {
-                            reason: format!("wait failed: {err}"),
-                        },
-                    };
                 }
             }
         };
@@ -393,6 +394,14 @@ pub(super) fn spawn_named_service_task(
                         }
                     }
                 }
+                status_res = process.wait() => {
+                    break match status_res {
+                        Ok(status) => JobStatus::Exited { code: status.code() },
+                        Err(err) => JobStatus::Failed {
+                            reason: format!("service wait failed: {err}"),
+                        },
+                    };
+                }
                 maybe_msg = chunk_rx.recv(), if !pipes_closed => {
                     match maybe_msg {
                         Some(msg) => {
@@ -430,14 +439,6 @@ pub(super) fn spawn_named_service_task(
                             pipes_closed = true;
                         }
                     }
-                }
-                status_res = process.wait() => {
-                    break match status_res {
-                        Ok(status) => JobStatus::Exited { code: status.code() },
-                        Err(err) => JobStatus::Failed {
-                            reason: format!("service wait failed: {err}"),
-                        },
-                    };
                 }
             }
         };

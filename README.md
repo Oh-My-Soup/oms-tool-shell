@@ -8,15 +8,16 @@ Shell tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It runs a command 
 oms-next module enable shell --apply
 ```
 
-It exposes one tool, `shell`:
+It exposes `shell` by default, and optionally mounts `wait` alongside it when background job management is enabled by the host (or via `--enable-background-jobs` on the standalone binary):
 
 - Timeout: 30 seconds by default, 5 minutes at most. On timeout or cancellation, the shell and the processes it started are killed. Without the sandbox, those that moved to their own process group or session are not.
 - Environment: a few fixed variables, plus those that lead to your toolchains, and on Windows the variables of the system. A command without the sandbox also gets your `HOME`, Git configuration and SSH agent, so commits and pushes work as in your terminal.
-- Output: stdout and stderr share a 64 KiB cap by default, 512 KiB at most.
+- Output: stdout and stderr share a 64 KiB cap by default, 512 KiB at most. Optional streaming capture supports middle-elision, per-line column caps, and private, redacted `local://<id>.log` spill artifacts when both a scratch directory and a secret redactor are attached by the host.
 - Terminal control sequences are removed from the output.
-- Commands cannot prompt on the terminal. Without the sandbox, one that tries, such as `sudo` asking for a password, stops until the timeout.
-- In the sandbox, background processes are killed when the command exits. Without it, they keep running and their later output is not collected. If one still had the output open, the result says so and sets `output_incomplete`.
-- Commands containing forbidden control characters are refused. Other detected risks are reported in the result and do not block the command. A command that is too long or too deeply nested to analyze fully, or that shells read differently, for example because of a quote without a clear end, is reported as critical.
+- By default, commands cannot prompt on the terminal. Without the sandbox, one that tries, such as `sudo` asking for a password, stops until the timeout. Hosts that attach a PTY controller may enable `enable_pty` (`pty: true`, unsandboxed only) for interactive terminal programs.
+- By default, background processes in the sandbox are killed when the command exits. Without the sandbox, they keep running and their later output is not collected; if one still had the output open, the result says so and sets `output_incomplete`. When a host enables `enable_background_jobs` and mounts `wait`, `shell` exposes `name`, `ready`, and `auto_background_ms`, and `wait` lets the model await new completions/readiness, read bounded job output (`action: "read_output"`), or cancel jobs/services (`action: "cancel"`).
+- Commands containing forbidden control characters are refused. Other detected risks are reported in the result and do not block the command unless configured policy guards (`BashPatternPolicy` `deny`/`prompt`, `GitGuardPolicy`, `ToolRedirectPolicy`, `ApplyPatchPolicy`) refuse them. A command that is too long or too deeply nested to analyze fully, or that shells read differently, for example because of a quote without a clear end, is reported as critical.
+- Optional persistent shell sessions (`persistent_session: true`) preserve workspace-confined `cwd`, exported variables, aliases, and functions across calls within a bounded replay budget, keeping sandboxed and unsandboxed session states strictly separate. Optional workspace-confined `direnv` preflight loads only explicitly allowlisted variable names from trusted `.envrc` files.
 - The terminal UI asks before every command unless you pass `--auto-approve` or `--yolo`. The prompt shows the command with secrets redacted. Long commands are cut, with a note of how many bytes are missing. All arguments together show at most 4 KiB.
 - `oms-next run` and `oms-next acp` refuse commands unless you pass `--auto-approve` (or `--yolo` with `run`).
 
@@ -60,7 +61,7 @@ With `--auto-approve` or `--yolo` nobody sees what a call asks for, so `unsandbo
 shell_sandbox = "off"
 ```
 
-This key in the `config.toml` of `oms-next` runs every command without the sandbox. If the system cannot provide the sandbox, sandboxed commands are refused, and the error names this setting. That also happens on macOS if OMS itself runs in a sandbox. The standalone `oms-tool-shell` binary takes `--sandbox workspace` (the default, same as `--confined`) or `--sandbox off`.
+This key in the `config.toml` of `oms-next` runs every command without the sandbox. If the system cannot provide the sandbox, sandboxed commands are refused, and the error names this setting. That also happens on macOS if OMS itself runs in a sandbox. The standalone `oms-tool-shell` binary takes `--sandbox workspace` (the default, same as `--confined`) or `--sandbox off`, and `--enable-background-jobs` to mount `wait` alongside `shell` with RPC-bounded wait windows.
 
 ### Windows
 

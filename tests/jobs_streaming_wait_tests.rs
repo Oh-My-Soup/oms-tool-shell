@@ -20,12 +20,13 @@ use oms_contracts::{
 };
 use oms_platform_user::canonicalize;
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, ProgressSink, SdkError,
-    Tool, ToolExecutionContext,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, ProgressReporter, ProgressSink,
+    SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_shell::{
-    SHELL_TOOL_ID, ShellSandbox, ShellSessionKey, ShellTool, ShellToolConfig, WAIT_TOOL_ID,
-    WaitTimeoutMode, WaitTool, WaitToolConfig, build_rpc_server_with_wait,
+    JobControllerConfig, OutputRedactor, SHELL_TOOL_ID, ShellJobController, ShellSandbox,
+    ShellTool, ShellToolConfig, WAIT_TOOL_ID, WaitTimeoutMode, WaitTool, WaitToolConfig,
+    build_rpc_server_with_wait,
 };
 use serde_json::json;
 
@@ -92,6 +93,10 @@ fn shell_config(workspace: &Path) -> ShellToolConfig {
     }
 }
 
+fn test_redactor() -> OutputRedactor {
+    Arc::new(|text: &str| text.replace("SECRET_KEY_999", "[REDACTED]"))
+}
+
 fn no_shell() -> bool {
     ShellToolConfig::new(std::env::temp_dir())
         .check_shell()
@@ -108,6 +113,7 @@ async fn streaming_output_middle_elision_spills_to_disk_artifact_and_emits_progr
     let tool = ShellTool::new(
         shell_config(workspace.path())
             .with_scratch_dir(scratch.path())
+            .with_output_redactor(test_redactor())
             .with_output_shaping(128, 0)
             .with_stream_progress_chunks(true),
     );
@@ -286,8 +292,11 @@ async fn named_services_support_stdout_regex_and_tcp_port_readiness_probes() {
     }
     let workspace = tempfile::tempdir().expect("workspace");
     // Unsandboxed so loopback TCP probe works uniformly across kernels/platforms.
-    let shell_tool =
-        ShellTool::new(ShellToolConfig::new(workspace.path()).with_sandbox(ShellSandbox::Off));
+    let shell_tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_background_jobs(true),
+    );
     let wait_tool = WaitTool::with_config(
         Arc::clone(shell_tool.job_controller()),
         WaitToolConfig {
@@ -506,8 +515,11 @@ async fn wait_tool_enforces_prompt_cache_aware_bounds_and_server_mounts_both_too
 #[tokio::test]
 async fn tcp_readiness_probe_refuses_non_loopback_ssrf_and_requires_network_capability() {
     let workspace = tempfile::tempdir().expect("workspace");
-    let sandboxed_tool =
-        ShellTool::new(ShellToolConfig::new(workspace.path()).with_automatic_approval(true));
+    let sandboxed_tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_automatic_approval(true)
+            .with_background_jobs(true),
+    );
 
     // 1. Non-loopback hostnames and IPs are refused fail-closed even when `network: true`.
     for bad_host in ["169.254.169.254", "10.0.0.1", "exfil.attacker.example"] {
@@ -588,7 +600,7 @@ async fn dropping_shell_tool_tears_down_active_named_service_without_arc_cycle()
     let workspace = tempfile::tempdir().expect("workspace");
     let pid_file = workspace.path().join("svc.pid");
     let tmpdir_file = workspace.path().join("svc.tmpdir");
-    let cfg = shell_config(workspace.path());
+    let cfg = shell_config(workspace.path()).with_background_jobs(true);
     let is_sandboxed = cfg.sandbox == ShellSandbox::Workspace;
     let shell_tool = ShellTool::new(cfg);
 
@@ -676,7 +688,7 @@ async fn named_services_isolate_same_name_across_sessions_and_branches() {
         return;
     }
     let workspace = tempfile::tempdir().expect("workspace");
-    let shell_tool = ShellTool::new(shell_config(workspace.path()));
+    let shell_tool = ShellTool::new(shell_config(workspace.path()).with_background_jobs(true));
     let wait_tool = WaitTool::with_config(
         Arc::clone(shell_tool.job_controller()),
         WaitToolConfig {
@@ -831,7 +843,9 @@ async fn sandboxed_persistent_session_preserves_state_in_streaming_mode() {
     let tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
+            .with_background_jobs(true)
             .with_scratch_dir(scratch.path())
+            .with_output_redactor(test_redactor())
             .with_output_shaping(256, 0)
             .with_stream_progress_chunks(true),
     );
@@ -875,7 +889,7 @@ async fn sandboxed_persistent_session_preserves_state_in_streaming_mode() {
 
     let stored = tool
         .session_store()
-        .get(ShellSessionKey::new(session, branch))
+        .get(tool.default_session_key(session, branch))
         .expect("session persisted");
     assert_eq!(
         stored.cwd(),
@@ -905,4 +919,356 @@ async fn sandboxed_persistent_session_preserves_state_in_streaming_mode() {
             .cancel_job("session-svc")
             .expect("cancel session-svc")
     );
+}
+
+#[tokio::test]
+async fn wait_without_job_ids_blocks_for_running_build_when_service_is_ready_and_reports_once() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let shell_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_background_jobs(true)
+            .with_auto_background_after(Duration::from_millis(80)),
+    );
+    let wait_tool = WaitTool::with_config(
+        Arc::clone(shell_tool.job_controller()),
+        WaitToolConfig {
+            settle_window: Duration::from_millis(50),
+            ..WaitToolConfig::default()
+        },
+    );
+
+    // 1. Start a ready dev server (`status == Ready`).
+    let svc = shell_tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                80,
+                json!({
+                    "command": "echo DEV_READY; sleep 30",
+                    "name": "dev-srv",
+                    "ready": { "log": "DEV_READY", "timeout_ms": 5_000 }
+                }),
+            ),
+            make_ctx(80),
+        )
+        .await
+        .expect("dev server starts ready");
+    assert!(!svc.is_error, "{}", svc.details_json);
+
+    // 2. Start a slower build job that auto-backgrounds after 80ms and finishes ~450ms later.
+    let build = shell_tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                81,
+                json!({
+                    "command": "echo building; sleep 0.45; echo BUILD_OK",
+                    "timeout_ms": 10_000
+                }),
+            ),
+            make_ctx(81),
+        )
+        .await
+        .expect("build auto-backgrounds");
+    assert_eq!(build.details_json["backgrounded"], true);
+    let build_id = build.details_json["job_id"]
+        .as_str()
+        .expect("build job_id")
+        .to_owned();
+
+    // 3. `wait` WITHOUT `job_ids` must BLOCK for the build to complete instead of immediately
+    //    returning because `dev-srv` is already `Ready`!
+    let wait_start = Instant::now();
+    let waited = wait_tool
+        .execute(
+            make_invocation(WAIT_TOOL_ID, 82, json!({ "timeout_ms": 5_000 })),
+            make_ctx(82),
+        )
+        .await
+        .expect("wait succeeds");
+    assert!(
+        wait_start.elapsed() >= Duration::from_millis(200),
+        "wait without job_ids must wait for the running build instead of spinning on ready dev-srv"
+    );
+    assert_eq!(waited.details_json["timed_out"], false);
+    let settled = waited.details_json["settled"].as_array().expect("settled");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0]["job_id"], build_id);
+
+    // 4. Subsequent `wait` WITHOUT `job_ids` must NOT repeat the already-reported build output.
+    let second = wait_tool
+        .execute(
+            make_invocation(WAIT_TOOL_ID, 83, json!({ "timeout_ms": 500 })),
+            make_ctx(83),
+        )
+        .await
+        .expect("second wait succeeds");
+    assert_eq!(
+        second.details_json["settled"]
+            .as_array()
+            .expect("settled")
+            .len(),
+        0
+    );
+    assert!(
+        second.details_json["already_reported_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 5. `wait` supports `action: "read_output"` and `action: "cancel"` directly!
+    let read_out = wait_tool
+        .execute(
+            make_invocation(
+                WAIT_TOOL_ID,
+                84,
+                json!({
+                    "action": "read_output",
+                    "job_ids": [build_id],
+                    "stream": "stdout",
+                    "from_line": 1,
+                    "max_lines": 50
+                }),
+            ),
+            make_ctx(84),
+        )
+        .await
+        .expect("read_output succeeds");
+    let lines = read_out.details_json["page"]["lines"]
+        .as_array()
+        .expect("lines");
+    assert!(lines.iter().any(|line| line == "BUILD_OK"), "{lines:?}");
+
+    let cancelled = wait_tool
+        .execute(
+            make_invocation(
+                WAIT_TOOL_ID,
+                85,
+                json!({
+                    "action": "cancel",
+                    "job_ids": ["dev-srv"]
+                }),
+            ),
+            make_ctx(85),
+        )
+        .await
+        .expect("cancel succeeds");
+    assert_eq!(cancelled.details_json["cancelled_count"], 1);
+}
+
+#[tokio::test]
+async fn shell_schema_and_execution_gate_background_jobs_behind_host_config() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let default_tool = ShellTool::new(ShellToolConfig::new(workspace.path()));
+    let default_desc = default_tool.descriptor();
+    let default_props = default_desc.input_schema_json["properties"]
+        .as_object()
+        .expect("properties");
+    assert!(!default_props.contains_key("name"));
+    assert!(!default_props.contains_key("ready"));
+    assert!(!default_props.contains_key("auto_background_ms"));
+    assert!(
+        default_desc
+            .description
+            .contains("All processes end with the call")
+            || default_desc.description.contains("sandbox")
+    );
+
+    let err = default_tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                90,
+                json!({ "command": "echo hi", "name": "bg-svc" }),
+            ),
+            make_ctx(90),
+        )
+        .await
+        .expect_err("background jobs must be rejected when disabled");
+    assert!(matches!(err, SdkError::InvalidArgument(_)));
+
+    let enabled_tool =
+        ShellTool::new(ShellToolConfig::new(workspace.path()).with_background_jobs(true));
+    let enabled_desc = enabled_tool.descriptor();
+    let enabled_props = enabled_desc.input_schema_json["properties"]
+        .as_object()
+        .expect("properties");
+    assert!(enabled_props.contains_key("name"));
+    assert!(enabled_props.contains_key("ready"));
+    assert!(enabled_props.contains_key("auto_background_ms"));
+    assert!(enabled_desc.description.contains("wait"));
+}
+
+#[tokio::test]
+async fn spill_files_require_redactor_redact_secrets_and_never_overwrite_existing_artifacts() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let noisy_cmd = "i=1; while [ $i -le 60 ]; do printf 'row-%03d SECRET_KEY_999 padding-text\\n' $i; i=$((i+1)); done";
+
+    // 1. Without `output_redactor`, spilling fails closed and writes NO file to `scratch_dir`.
+    let unredacted_tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_scratch_dir(scratch.path())
+            .with_output_shaping(64, 0),
+    );
+    let no_spill = unredacted_tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                95,
+                json!({ "command": noisy_cmd, "max_output_bytes": 256 }),
+            ),
+            make_ctx(95),
+        )
+        .await
+        .expect("executes cleanly without spilling");
+    assert_eq!(no_spill.artifacts.len(), 0);
+    assert_eq!(
+        fs::read_dir(scratch.path()).expect("read scratch").count(),
+        0
+    );
+
+    // 2. With `output_redactor`, two independent `ShellTool` instances sharing `scratch_dir`
+    //    (both starting job sequence at 1) produce distinct redacted files without overwriting.
+    let tool_a = ShellTool::new(
+        shell_config(workspace.path())
+            .with_scratch_dir(scratch.path())
+            .with_output_redactor(test_redactor())
+            .with_output_shaping(64, 0),
+    );
+    let tool_b = ShellTool::new(
+        shell_config(workspace.path())
+            .with_scratch_dir(scratch.path())
+            .with_output_redactor(test_redactor())
+            .with_output_shaping(64, 0),
+    );
+
+    let out_a = tool_a
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                96,
+                json!({ "command": noisy_cmd, "max_output_bytes": 256 }),
+            ),
+            make_ctx(96),
+        )
+        .await
+        .expect("run a");
+    let out_b = tool_b
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                97,
+                json!({ "command": noisy_cmd, "max_output_bytes": 256 }),
+            ),
+            make_ctx(97),
+        )
+        .await
+        .expect("run b");
+
+    let path_a = out_a.details_json["output_summary"]["artifact_path"]
+        .as_str()
+        .expect("path a");
+    let path_b = out_b.details_json["output_summary"]["artifact_path"]
+        .as_str()
+        .expect("path b");
+    assert_ne!(
+        path_a, path_b,
+        "separate tools must not overwrite job-1.log"
+    );
+    let bytes_a = fs::read(path_a).expect("read spill a");
+    assert_eq!(
+        ContentDigest::sha256_of(&bytes_a),
+        out_a.artifacts[0].digest
+    );
+    let text_a = String::from_utf8(bytes_a).expect("utf8");
+    assert!(
+        !text_a.contains("SECRET_KEY_999"),
+        "secret leaked: {text_a}"
+    );
+    assert!(
+        text_a.contains("[REDACTED]"),
+        "redacted marker missing: {text_a}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn noisy_background_grandchild_does_not_starve_foreground_shell_exit_detection() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    // Unsandboxed streaming pipeline so background grandchild keeps stdout open and spams continuously.
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_output_shaping(128, 0)
+            .with_stream_progress_chunks(true),
+    );
+    let started = Instant::now();
+    let output = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                100,
+                json!({
+                    "command": "(i=0; while [ $i -lt 5000 ]; do printf 'spam-%d\\n' $i; i=$((i+1)); done) & echo done; exit 0",
+                    "timeout_ms": 5_000
+                }),
+            ),
+            make_ctx(100),
+        )
+        .await
+        .expect("noisy grandchild must not starve shell exit detection");
+    assert_eq!(output.details_json["timed_out"], false);
+    assert_eq!(output.details_json["exit_code"], 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "must exit promptly instead of hitting timeout"
+    );
+}
+
+#[tokio::test]
+async fn job_controller_uses_injected_fixed_clock_for_job_timestamps() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let fixed_ms = 1_765_432_100_000_u64;
+    let controller = Arc::new(ShellJobController::with_clock(
+        JobControllerConfig::default(),
+        Arc::new(FixedClock::new(fixed_ms)),
+    ));
+    let tool = ShellTool::with_job_controller(
+        shell_config(workspace.path())
+            .with_background_jobs(true)
+            .with_auto_background_after(Duration::from_millis(60)),
+        Arc::clone(&controller),
+    );
+    let promoted = tool
+        .execute(
+            make_invocation(
+                SHELL_TOOL_ID,
+                110,
+                json!({ "command": "sleep 0.25; echo clock-ok", "timeout_ms": 5_000 }),
+            ),
+            make_ctx(110),
+        )
+        .await
+        .expect("promoted");
+    let job_id = promoted.details_json["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_owned();
+    let snap = controller.get_job(&job_id).expect("snapshot");
+    assert_eq!(snap.started_at_ms, fixed_ms);
+    drop(controller.cancel_job(&job_id));
 }

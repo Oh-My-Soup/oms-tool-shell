@@ -1,6 +1,6 @@
 //! Pre-spawn command analysis, authority checks, and policy guards for [`super::ShellTool`].
 
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use oms_contracts::{
     CapabilitySpec, ContractError, FsConstraints, HOST_FILESYSTEM_HANDLE, ResourceHandleId,
@@ -164,8 +164,25 @@ pub(super) fn check_command(
 
     let mut extra = ExtraOutputContext::default();
 
-    // 0. Persistent-session integrity guard (`CS-34`): fail closed before spawn if the command
-    //    shadows reserved shell builtins / `__oms_*` helpers or disables builtins via `enable -n`.
+    // 0a. Host feature gates: refuse background-job and PTY arguments fail-closed unless the host
+    //     explicitly enabled those capabilities.
+    if !config.enable_background_jobs
+        && (input.name.is_some() || input.ready.is_some() || input.auto_background_ms.is_some())
+    {
+        return Err(SdkError::InvalidArgument(
+            "background jobs and named services (`name`, `ready`, `auto_background_ms`) are not enabled on this host"
+                .to_owned(),
+        ));
+    }
+    if !config.enable_pty && (input.pty || input.pty_cols.is_some() || input.pty_rows.is_some()) {
+        return Err(SdkError::InvalidArgument(
+            "interactive PTY execution (`pty`, `pty_cols`, `pty_rows`) is not enabled on this host"
+                .to_owned(),
+        ));
+    }
+
+    // 0b. Persistent-session integrity guard (`CS-34`): fail closed before spawn if the command
+    //     shadows reserved shell builtins / `__oms_*` helpers or disables builtins via `enable -n`.
     if config.persistent_session {
         if let Some(reason) = detect_persistent_session_hijack(&input.command) {
             return Err(SdkError::CapabilityDenied(format!(
@@ -174,27 +191,10 @@ pub(super) fn check_command(
         }
     }
 
-    // 1. Configurable `BashPatternPolicy` (`allow` / `deny` / `prompt`, never weakening denials).
+    // 1. Configurable `BashPatternPolicy` (`deny` / `prompt`).
     if let Some(policy) = &config.pattern_policy {
         let decision = policy.evaluate(&input.command, &analysis);
-        match &decision {
-            BashPatternDecision::Deny {
-                rule_pattern,
-                matched_segment,
-            } => {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "shell command denied by pattern rule `{rule_pattern}` (matched `{matched_segment}`)"
-                )));
-            }
-            BashPatternDecision::Prompt { rule_pattern, .. } => {
-                analysis.requires_explicit_prompt = true;
-                analysis
-                    .reasons
-                    .push(format!("matched pattern prompt rule `{rule_pattern}`"));
-            }
-            BashPatternDecision::Allow { .. } | BashPatternDecision::Unmatched => {}
-        }
-        extra.pattern_decision = Some(decision);
+        apply_stricter_pattern_decision(config, &mut analysis, &mut extra, decision)?;
     }
 
     // 2. Configurable `GitGuardPolicy` guarding destructive git ops.
@@ -309,7 +309,12 @@ pub(super) fn check_command(
                 merge_shell_analysis(&mut analysis, &expanded_analysis, None);
                 if let Some(policy) = &config.pattern_policy {
                     let expanded_decision = policy.evaluate(&inline_expanded, &expanded_analysis);
-                    apply_stricter_pattern_decision(&mut analysis, &mut extra, expanded_decision)?;
+                    apply_stricter_pattern_decision(
+                        config,
+                        &mut analysis,
+                        &mut extra,
+                        expanded_decision,
+                    )?;
                 }
                 if let GitGuardDecision::Blocked(violation) =
                     config.git_guard.evaluate(&inline_expanded)
@@ -390,7 +395,12 @@ pub(super) fn check_command(
             }
             if let Some(policy) = &config.pattern_policy {
                 let rewritten_decision = policy.evaluate(&cmd, &rewritten_analysis);
-                apply_stricter_pattern_decision(&mut analysis, &mut extra, rewritten_decision)?;
+                apply_stricter_pattern_decision(
+                    config,
+                    &mut analysis,
+                    &mut extra,
+                    rewritten_decision,
+                )?;
             }
             if let GitGuardDecision::Blocked(violation) = config.git_guard.evaluate(&cmd) {
                 return Err(SdkError::CapabilityDenied(format!(
@@ -657,6 +667,7 @@ pub(super) fn check_session_replay(
                     matched_segment,
                 } => {
                     apply_stricter_pattern_decision(
+                        config,
                         &mut checked.analysis,
                         &mut checked.extra,
                         BashPatternDecision::Prompt {
@@ -665,57 +676,12 @@ pub(super) fn check_session_replay(
                         },
                     )?;
                 }
-                BashPatternDecision::Allow { .. } | BashPatternDecision::Unmatched => {}
+                BashPatternDecision::Unmatched => {}
             }
         }
     }
 
-    // 4. If `effective_command` previously matched a `BashPatternPolicy::Allow` rule, verify
-    //    that persisted aliases/functions cannot weaken or sidestep that allowlist.
-    if let Some(policy) = &config.pattern_policy {
-        if matches!(
-            checked.extra.pattern_decision,
-            Some(BashPatternDecision::Allow { .. })
-        ) {
-            let merged_benign = !checked.analysis.is_blocked()
-                && checked.analysis.primary_risk == ShellRisk::Benign
-                && !checked.analysis.requires_explicit_prompt;
-            if merged_benign {
-                if expanded_command != checked.effective_command {
-                    let expanded_analysis = analyze_shell_command(&expanded_command);
-                    let expanded_decision = policy.evaluate(&expanded_command, &expanded_analysis);
-                    if !matches!(expanded_decision, BashPatternDecision::Allow { .. }) {
-                        apply_stricter_pattern_decision(
-                            &mut checked.analysis,
-                            &mut checked.extra,
-                            expanded_decision,
-                        )?;
-                    }
-                }
-                let reachable_functions =
-                    collect_reachable_functions(&expanded_command, &function_bodies);
-                for fn_idx in reachable_functions {
-                    if let Some((_, fn_body)) = function_bodies.get(fn_idx) {
-                        if !fn_body.is_empty() {
-                            let body_analysis = analyze_shell_command(fn_body);
-                            let body_decision = policy.evaluate(fn_body, &body_analysis);
-                            if !matches!(body_decision, BashPatternDecision::Allow { .. }) {
-                                apply_stricter_pattern_decision(
-                                    &mut checked.analysis,
-                                    &mut checked.extra,
-                                    body_decision,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            } else {
-                checked.extra.pattern_decision = Some(BashPatternDecision::Unmatched);
-            }
-        }
-    }
-
-    // 5. Re-run tool-redirection interceptor when alias expansion changed the command AND across
+    // 4. Re-run tool-redirection interceptor when alias expansion changed the command AND across
     //    every persisted function body (including alias-expanded bodies) so persisted functions
     //    cannot bypass `ToolRedirectPolicy::Block`.
     if expanded_command != checked.effective_command {
@@ -805,8 +771,12 @@ fn merge_shell_analysis(
 }
 
 /// Apply `incoming` [`BashPatternDecision`] monotonically on top of `extra.pattern_decision`:
-/// `Deny > Prompt > Unmatched > Allow` (a prior `Prompt` is never weakened).
+/// `Deny > Prompt > Unmatched` (a prior `Prompt` is never weakened).
+///
+/// Under `automatic_approval`, a `Prompt` match fails closed (`CS-34`) because no interactive
+/// approval dialog can be presented to the user.
 fn apply_stricter_pattern_decision(
+    config: &ShellToolConfig,
     analysis: &mut ShellCommandAnalysis,
     extra: &mut ExtraOutputContext,
     incoming: BashPatternDecision,
@@ -824,6 +794,11 @@ fn apply_stricter_pattern_decision(
             rule_pattern,
             matched_segment,
         } => {
+            if config.automatic_approval {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "shell command matched pattern prompt rule `{rule_pattern}` (matched `{matched_segment}`), which cannot run under automatic_approval"
+                )));
+            }
             analysis.requires_explicit_prompt = true;
             let reason = format!("matched pattern prompt rule `{rule_pattern}`");
             if !analysis.reasons.contains(&reason) {
@@ -840,79 +815,10 @@ fn apply_stricter_pattern_decision(
             }
         }
         BashPatternDecision::Unmatched => {
-            if matches!(
-                extra.pattern_decision,
-                Some(BashPatternDecision::Allow { .. })
-            ) {
+            if extra.pattern_decision.is_none() {
                 extra.pattern_decision = Some(BashPatternDecision::Unmatched);
             }
         }
-        BashPatternDecision::Allow { .. } => {}
     }
     Ok(())
-}
-
-/// Shell builtins invoked by the session wrapper preamble and `__oms_capture_state` EXIT trap.
-/// Any persisted function shadowing one of these names is treated as reachable during
-/// `BashPatternPolicy::Allow` verification as defense in depth.
-const WRAPPER_INVOKED_BUILTINS: &[&str] = &[
-    "alias", "builtin", "command", "declare", "exit", "export", "printf", "pwd", "shopt", "trap",
-    "true", "typeset", "unset",
-];
-
-fn collect_reachable_functions(
-    expanded_command: &str,
-    function_bodies: &[(String, String)],
-) -> Vec<usize> {
-    let mut visited = BTreeSet::new();
-    let mut queue = Vec::new();
-    for (idx, (fn_name, _)) in function_bodies.iter().enumerate() {
-        let invoked_by_wrapper = WRAPPER_INVOKED_BUILTINS.contains(&fn_name.as_str());
-        if (invoked_by_wrapper || command_references_ident(expanded_command, fn_name))
-            && visited.insert(idx)
-        {
-            queue.push(idx);
-        }
-    }
-    let mut cursor = 0usize;
-    while let Some(&current_idx) = queue.get(cursor) {
-        cursor = cursor.saturating_add(1);
-        let Some((_, current_body)) = function_bodies.get(current_idx) else {
-            continue;
-        };
-        for (next_idx, (fn_name, _)) in function_bodies.iter().enumerate() {
-            if !visited.contains(&next_idx)
-                && command_references_ident(current_body, fn_name)
-                && visited.insert(next_idx)
-            {
-                queue.push(next_idx);
-            }
-        }
-    }
-    queue
-}
-
-fn command_references_ident(command: &str, ident: &str) -> bool {
-    if ident.is_empty() {
-        return false;
-    }
-    let bytes = command.as_bytes();
-    let needle = ident.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = command.get(start..).and_then(|tail| tail.find(ident)) {
-        let abs = start.saturating_add(rel);
-        let end = abs.saturating_add(needle.len());
-        let left_ok = abs == 0
-            || bytes
-                .get(abs.saturating_sub(1))
-                .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
-        let right_ok = bytes
-            .get(end)
-            .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs.saturating_add(1);
-    }
-    false
 }

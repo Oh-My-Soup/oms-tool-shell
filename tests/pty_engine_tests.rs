@@ -73,9 +73,40 @@ fn no_shell() -> bool {
 }
 
 #[tokio::test]
-async fn pty_refuses_fail_closed_under_workspace_sandbox_without_unsandboxed_grant() {
+async fn pty_is_gated_by_host_config_and_refuses_fail_closed_under_workspace_sandbox() {
     let workspace = tempfile::tempdir().expect("tempdir");
-    let tool = ShellTool::new(ShellToolConfig::new(workspace.path()));
+
+    // 1. Default config omits PTY schema arguments and refuses `pty: true`.
+    let default_tool = ShellTool::new(ShellToolConfig::new(workspace.path()));
+    let default_props = default_tool.descriptor().input_schema_json["properties"]
+        .as_object()
+        .expect("properties object")
+        .clone();
+    assert!(!default_props.contains_key("pty"));
+    assert!(!default_props.contains_key("pty_cols"));
+    assert!(!default_props.contains_key("pty_rows"));
+
+    let disabled_err = default_tool
+        .execute(
+            make_invocation(0, json!({ "command": "echo hi", "pty": true })),
+            ToolExecutionContext {
+                host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+                progress: ProgressReporter::noop(LogicalCallId::new(0)),
+                cancel: CancelSignal::never(),
+                earlier_settled: EarlierSettled::default(),
+            },
+        )
+        .await
+        .expect_err("pty must fail closed when enable_pty is false");
+    assert!(matches!(disabled_err, SdkError::InvalidArgument(_)));
+
+    // 2. Even when `enable_pty` is true, PTY refuses fail-closed under the workspace sandbox.
+    let tool = ShellTool::new(ShellToolConfig::new(workspace.path()).with_pty(true));
+    assert!(
+        tool.descriptor().input_schema_json["properties"]
+            .get("pty")
+            .is_some()
+    );
 
     let ctx = ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
@@ -192,6 +223,7 @@ async fn shell_tool_pty_execution_exposes_control_handle_and_streams_progress_ch
     let tool = ShellTool::new(
         ShellToolConfig::new(workspace.path())
             .with_sandbox(ShellSandbox::Off)
+            .with_pty(true)
             .with_pty_input_wait(PtyInputWaitConfig {
                 quiet_threshold: Duration::from_millis(100),
                 poll_interval: Duration::from_millis(25),
@@ -280,8 +312,11 @@ async fn shell_tool_pty_execution_exposes_control_handle_and_streams_progress_ch
 async fn pty_cancellation_and_drop_kill_process_group_descendants_cleanly() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let pid_file = workspace.path().join("descendant.pid");
-    let tool =
-        ShellTool::new(ShellToolConfig::new(workspace.path()).with_sandbox(ShellSandbox::Off));
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Off)
+            .with_pty(true),
+    );
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let ctx = ToolExecutionContext {

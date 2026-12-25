@@ -1,9 +1,8 @@
 //! Bounded live stream ring buffers and `proc://<id>/streams` snapshot inspection.
 //!
-//! Modeled on `PipeStreams` in `proc-protocol.ts` and `job-output.ts`: each background job or
-//! managed shell execution records bounded, UTF-8-safe, sanitized ring buffers per stream
-//! (`stdout`, `stderr`, combined output, pipeline stages, or redirected files) addressable via
-//! `proc://<id>/streams` and `proc://<id>/streams/<stream_id>`.
+//! Each background job or managed shell execution records bounded, UTF-8-safe, sanitized ring
+//! buffers per stream (`stdout`, `stderr`, combined output, pipeline stages, or redirected files)
+//! addressable via `proc://<id>/streams` and `proc://<id>/streams/<stream_id>`.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

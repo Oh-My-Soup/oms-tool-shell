@@ -1,24 +1,30 @@
 //! Optional workspace-confined `direnv` `.envrc` preflight hook.
 //!
-//! Modeled on `direnv.ts` and `applyDirenvPreflight` in `bash-executor.ts`:
-//! - Searches upward from `cwd` for `.envrc` (and optionally `.env`) while strictly stopping at
-//!   `workspace_root` and refusing symlink escapes.
-//! - Fail-closed trust policy ([`DirenvTrustPolicy`]): untrusted `.envrc` files are never
-//!   loaded or executed.
-//! - Supports safe declarative parsing (no shell execution) or explicitly configured external
-//!   `direnv export json` invocation for explicitly trusted files, with bounded caching and
-//!   secret redaction in [`fmt::Debug`].
+//! - Searches upward from `cwd` for `.envrc` (and optionally `.env`) via
+//!   [`oms_platform_fs_safe::WorkspaceBoundary`] while strictly stopping at `workspace_root` and
+//!   refusing symlink escapes.
+//! - Fail-closed trust policy ([`DirenvTrustPolicy`]) and explicit variable allowlist
+//!   ([`DirenvConfig::allowed_env_vars`]): untrusted `.envrc` files are never loaded or executed,
+//!   and variables not listed in `allowed_env_vars` are ignored (`CS-34`).
+//! - Reads `.envrc` files through [`oms_platform_fs_safe::ConfinedRoot::read_file_bounded`]
+//!   without following symlinks, supporting safe declarative parsing (no shell execution) or
+//!   explicitly configured external `direnv export json` invocation for explicitly trusted files,
+//!   with secret redaction in [`fmt::Debug`].
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt, fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use oms_confinement::{CaptureEnd, StdioConfig, capture_output, spawn_clean_env};
 use oms_contracts::ContentDigest;
+use oms_platform_fs_safe::{
+    ConfinedRoot, FsSafeError, WorkspaceBoundary, WorkspacePathError, slash_text,
+};
 use oms_platform_user::canonicalize;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -32,7 +38,7 @@ use super::{
 const DEFAULT_DIRENV_TIMEOUT_MS: u64 = 30_000;
 
 /// Maximum `.envrc` file size accepted for declarative parsing (256 KiB).
-const MAX_ENVRC_FILE_BYTES: u64 = 256 * 1024;
+const MAX_ENVRC_FILE_BYTES: usize = 256 * 1024;
 
 /// Maximum cached `.envrc` evaluations retained in memory.
 const MAX_DIRENV_CACHE_ENTRIES: usize = 128;
@@ -77,6 +83,12 @@ pub struct DirenvConfig {
     /// Optional absolute path to a `direnv` executable used to evaluate trusted `.envrc` files
     /// via `direnv export json`. Only used when `trust_policy` is `AllowPaths` or `AllowDigests`.
     pub direnv_program: Option<PathBuf>,
+    /// Explicit allowlist of environment variable names permitted from `.envrc` / `.env` files.
+    ///
+    /// Empty by default (fail-closed `CS-34`): any variable not listed here is ignored even when
+    /// the `.envrc` file itself is trusted. Sandbox-protected and code-loading variables remain
+    /// refused even if listed.
+    pub allowed_env_vars: BTreeSet<String>,
 }
 
 impl Default for DirenvConfig {
@@ -87,6 +99,7 @@ impl Default for DirenvConfig {
             timeout: Duration::from_millis(DEFAULT_DIRENV_TIMEOUT_MS),
             include_dotenv: false,
             direnv_program: None,
+            allowed_env_vars: BTreeSet::new(),
         }
     }
 }
@@ -129,11 +142,22 @@ impl DirenvConfig {
         self.direnv_program = Some(program.into());
         self
     }
+
+    /// Add explicitly allowed environment variable names that `.envrc` preflight may load or
+    /// unset (`CS-34`).
+    pub fn with_allowed_env_vars(
+        mut self,
+        vars: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_env_vars
+            .extend(vars.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// Environment diff loaded from a trusted `.envrc` / `.env` file.
 ///
-/// Values are redacted in [`fmt::Debug`] (`CS-54`, `CS-56`).
+/// Values are redacted in [`fmt::Debug`] (`CS-54`, `CS-55`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DirenvExportDiff {
     /// Variables set by `.envrc`.
@@ -161,30 +185,61 @@ impl fmt::Debug for DirenvExportDiff {
 }
 
 /// Walk upward from `start_dir` to locate the nearest `.envrc` (and optionally `.env`) while
-/// strictly stopping at `workspace_root` and refusing symlink escapes.
+/// strictly stopping at `workspace_root` and refusing symlink escapes via [`WorkspaceBoundary`].
 pub fn find_envrc(
     start_dir: &Path,
     workspace_root: &Path,
     include_dotenv: bool,
 ) -> Result<Option<PathBuf>, SdkError> {
-    let canon_root = canonicalize(workspace_root).map_err(|err| {
+    let (_, canon_root, rel_envrc) =
+        find_envrc_relative(start_dir, workspace_root, include_dotenv)?;
+    Ok(rel_envrc.map(|rel| canon_root.join(rel)))
+}
+
+fn find_envrc_relative(
+    start_dir: &Path,
+    workspace_root: &Path,
+    include_dotenv: bool,
+) -> Result<(WorkspaceBoundary, PathBuf, Option<PathBuf>), SdkError> {
+    let abs_root: Cow<'_, Path> = if workspace_root.is_absolute() {
+        Cow::Borrowed(workspace_root)
+    } else {
+        Cow::Owned(canonicalize(workspace_root).map_err(|err| {
+            SdkError::InvalidArgument(format!(
+                "failed canonicalizing workspace_root `{}`: {err}",
+                workspace_root.display()
+            ))
+        })?)
+    };
+    let boundary = WorkspaceBoundary::new(&abs_root).map_err(|err| {
         SdkError::InvalidArgument(format!(
-            "failed canonicalizing workspace_root `{}`: {err}",
+            "invalid workspace_root `{}`: {err}",
             workspace_root.display()
         ))
     })?;
-    let canon_start = canonicalize(start_dir).map_err(|err| {
-        SdkError::InvalidArgument(format!(
-            "failed canonicalizing start_dir `{}`: {err}",
+    let canon_root = boundary
+        .canonical_root()
+        .ok_or_else(|| {
+            SdkError::InvalidArgument(format!(
+                "workspace_root `{}` does not exist",
+                workspace_root.display()
+            ))
+        })?
+        .into_owned();
+
+    let start_contained = boundary.resolve(start_dir).map_err(|err| match err {
+        WorkspacePathError::OutsideRoot { .. }
+        | WorkspacePathError::SymlinkEscape { .. }
+        | WorkspacePathError::ParentTraversal
+        | WorkspacePathError::HomeDirectory => SdkError::CapabilityDenied(format!(
+            "direnv search directory `{}` escapes workspace root: {err}",
             start_dir.display()
-        ))
+        )),
+        other => SdkError::InvalidArgument(format!(
+            "invalid direnv search directory `{}`: {other}",
+            start_dir.display()
+        )),
     })?;
-    if !canon_start.starts_with(&canon_root) {
-        return Err(SdkError::CapabilityDenied(format!(
-            "direnv search directory `{}` escapes workspace root",
-            start_dir.display()
-        )));
-    }
 
     let names: &[&str] = if include_dotenv {
         &[".envrc", ".env"]
@@ -192,40 +247,44 @@ pub fn find_envrc(
         &[".envrc"]
     };
 
-    let mut current = canon_start.as_path();
-    loop {
+    let mut current_rel = Some(start_contained.relative.as_path());
+    while let Some(rel_dir) = current_rel {
         for filename in names {
-            let candidate = current.join(filename);
-            let Ok(meta) = fs::symlink_metadata(&candidate) else {
-                continue;
+            let rel_candidate = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(filename)
+            } else {
+                rel_dir.join(filename)
             };
-            let Ok(canon_candidate) = canonicalize(&candidate) else {
-                continue;
+            let full_candidate = canon_root.join(&rel_candidate);
+            let meta = match fs::symlink_metadata(&full_candidate) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "failed inspecting direnv candidate `{}`: {err}",
+                        full_candidate.display()
+                    )));
+                }
             };
-            // Never load an `.envrc` symlink pointing outside the workspace root!
-            if !canon_candidate.starts_with(&canon_root) {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "refused direnv file `{}` escaping workspace root via symlink",
-                    candidate.display()
-                )));
-            }
-            if meta.file_type().is_file() || canon_candidate.is_file() {
-                return Ok(Some(canon_candidate));
+            let contained = boundary.resolve(&rel_candidate).map_err(|err| {
+                SdkError::CapabilityDenied(format!(
+                    "refused direnv file `{}` escaping workspace root: {err}",
+                    full_candidate.display()
+                ))
+            })?;
+            let resolved_path = canon_root.join(&contained.relative);
+            if meta.file_type().is_file() || resolved_path.is_file() {
+                return Ok((boundary, canon_root, Some(contained.relative)));
             }
         }
-        if current == canon_root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
+        current_rel = if rel_dir.as_os_str().is_empty() {
+            None
+        } else {
+            rel_dir.parent()
         };
-        if !parent.starts_with(&canon_root) {
-            break;
-        }
-        current = parent;
     }
 
-    Ok(None)
+    Ok((boundary, canon_root, None))
 }
 
 /// Parse a declarative `.envrc` / `.env` file (`export KEY=VALUE`, `KEY=VALUE`, `unset KEY`)
@@ -472,7 +531,6 @@ pub fn apply_direnv_preflight(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
     len: u64,
-    modified_ns: u128,
     digest: ContentDigest,
 }
 
@@ -534,38 +592,49 @@ impl DirenvPreflight {
         if self.config.mode == DirenvMode::Off {
             return Ok(None);
         }
-        let Some(envrc_path) = find_envrc(cwd, &self.workspace_root, self.config.include_dotenv)?
-        else {
+        let (_, canon_root, maybe_rel) =
+            find_envrc_relative(cwd, &self.workspace_root, self.config.include_dotenv)?;
+        let Some(rel_envrc) = maybe_rel else {
             return Ok(None);
         };
-
-        let meta = fs::metadata(&envrc_path).map_err(|err| {
-            SdkError::Internal(format!(
-                "failed reading metadata for `{}`: {err}",
+        let envrc_path = canon_root.join(&rel_envrc);
+        let rel_slash = slash_text(&rel_envrc).ok_or_else(|| {
+            SdkError::CapabilityDenied(format!(
+                "direnv file `{}` is not valid UTF-8",
                 envrc_path.display()
             ))
         })?;
-        if meta.len() > MAX_ENVRC_FILE_BYTES {
+
+        let confined = ConfinedRoot::open(&canon_root).map_err(|err| {
+            SdkError::Internal(format!(
+                "failed opening confined workspace root `{}`: {err}",
+                canon_root.display()
+            ))
+        })?;
+        let bounded = confined
+            .read_file_bounded(&rel_slash, MAX_ENVRC_FILE_BYTES)
+            .map_err(|err| match err {
+                FsSafeError::SymlinkBlocked { .. }
+                | FsSafeError::PathEscape { .. }
+                | FsSafeError::NotARegularFile { .. } => SdkError::CapabilityDenied(format!(
+                    "refused reading direnv file `{}`: {err}",
+                    envrc_path.display()
+                )),
+                other => SdkError::Internal(format!(
+                    "failed reading direnv file `{}`: {other}",
+                    envrc_path.display()
+                )),
+            })?;
+        if bounded.truncated {
             return Err(SdkError::CapabilityDenied(format!(
                 "direnv file `{}` exceeds max allowed size ({MAX_ENVRC_FILE_BYTES} bytes)",
                 envrc_path.display()
             )));
         }
-        let raw_bytes = fs::read(&envrc_path).map_err(|err| {
-            SdkError::Internal(format!(
-                "failed reading direnv file `{}`: {err}",
-                envrc_path.display()
-            ))
-        })?;
+        let raw_bytes = bounded.bytes;
         let digest = ContentDigest::sha256_of(&raw_bytes);
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|stamp| stamp.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |dur| dur.as_nanos());
         let fingerprint = FileFingerprint {
-            len: meta.len(),
-            modified_ns,
+            len: bounded.total_size_bytes,
             digest: digest.clone(),
         };
 
@@ -599,9 +668,12 @@ impl DirenvPreflight {
             }
         };
 
-        if let Some(cached) = lock_cache(&self.cache).get(&envrc_path).cloned() {
-            if cached.fingerprint == fingerprint {
-                return Ok(Some(cached.diff));
+        let use_external_cli = allow_external_cli && self.config.direnv_program.is_some();
+        if !use_external_cli {
+            if let Some(cached) = lock_cache(&self.cache).get(&envrc_path).cloned() {
+                if cached.fingerprint == fingerprint {
+                    return Ok(Some(cached.diff));
+                }
             }
         }
 
@@ -610,8 +682,8 @@ impl DirenvPreflight {
             _ => self.config.timeout,
         };
 
-        let diff = if allow_external_cli {
-            if let Some(direnv_bin) = &self.config.direnv_program {
+        let mut diff =
+            if let (true, Some(direnv_bin)) = (allow_external_cli, &self.config.direnv_program) {
                 validate_external_direnv_program(direnv_bin, &self.workspace_root)?;
                 run_external_direnv(direnv_bin, &envrc_path, effective_timeout, base_env).await?
             } else {
@@ -622,30 +694,38 @@ impl DirenvPreflight {
                     ))
                 })?;
                 parse_declarative_envrc(&text, envrc_path.clone())?
-            }
-        } else {
-            let text = String::from_utf8(raw_bytes).map_err(|err| {
-                SdkError::InvalidArgument(format!(
-                    "direnv file `{}` is not valid UTF-8: {err}",
-                    envrc_path.display()
-                ))
-            })?;
-            parse_declarative_envrc(&text, envrc_path.clone())?
-        };
+            };
 
-        let mut guard = lock_cache(&self.cache);
-        if guard.len() >= MAX_DIRENV_CACHE_ENTRIES {
-            guard.clear();
+        // Fail-closed allowlist filter (`CS-34`): only load variable names explicitly listed in
+        // `DirenvConfig::allowed_env_vars`, and never allow sandbox-protected or code-loading
+        // variables even if listed.
+        filter_diff_by_allowlist(&mut diff, &self.config.allowed_env_vars);
+
+        if !use_external_cli {
+            let mut guard = lock_cache(&self.cache);
+            if guard.len() >= MAX_DIRENV_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(
+                envrc_path,
+                CachedDirenvEntry {
+                    fingerprint,
+                    diff: diff.clone(),
+                },
+            );
         }
-        guard.insert(
-            envrc_path,
-            CachedDirenvEntry {
-                fingerprint,
-                diff: diff.clone(),
-            },
-        );
         Ok(Some(diff))
     }
+}
+
+fn filter_diff_by_allowlist(diff: &mut DirenvExportDiff, allowed_env_vars: &BTreeSet<String>) {
+    diff.set.retain(|key, _| {
+        allowed_env_vars.contains(key)
+            && !is_sandbox_protected_env_var(key)
+            && !is_code_loading_env_var(key)
+    });
+    diff.unset
+        .retain(|key| allowed_env_vars.contains(key) && !is_sandbox_protected_env_var(key));
 }
 
 fn lock_cache(
@@ -787,141 +867,4 @@ fn parse_direnv_export_json(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn declarative_envrc_parses_exports_unsets_and_rejects_command_substitution() {
-        let content = r#"
-# comment
-export APP_ENV="staging"
-PLAIN_VAR=hello # trailing comment
-SINGLE='literal $(not-run)'
-unset OLD_VAR
-"#;
-        let diff =
-            parse_declarative_envrc(content, PathBuf::from("/work/.envrc")).expect("parse envrc");
-        assert_eq!(diff.set.get("APP_ENV").map(String::as_str), Some("staging"));
-        assert_eq!(diff.set.get("PLAIN_VAR").map(String::as_str), Some("hello"));
-        assert_eq!(
-            diff.set.get("SINGLE").map(String::as_str),
-            Some("literal $(not-run)")
-        );
-        assert_eq!(diff.unset, vec!["OLD_VAR"]);
-
-        // Command substitution in double quotes or unquoted must be rejected fail-closed!
-        assert!(
-            parse_declarative_envrc("export X=$(whoami)", PathBuf::from("/work/.envrc")).is_err()
-        );
-        assert!(
-            parse_declarative_envrc("export X=\"$(whoami)\"", PathBuf::from("/work/.envrc"))
-                .is_err()
-        );
-        assert!(parse_declarative_envrc("use flake", PathBuf::from("/work/.envrc")).is_err());
-    }
-
-    #[test]
-    fn apply_direnv_preflight_gives_caller_env_precedence_and_prepends_safe_unsets() {
-        let mut set = BTreeMap::new();
-        set.insert("A".to_owned(), "from-envrc".to_owned());
-        set.insert("B".to_owned(), "only-envrc".to_owned());
-        let diff = DirenvExportDiff {
-            set,
-            unset: vec![
-                "DROP_ME".to_owned(),
-                "KEEP_CALLER".to_owned(),
-                "BAD;CMD".to_owned(),
-            ],
-            source_file: PathBuf::from("/work/.envrc"),
-        };
-        let caller = vec![
-            ("A".to_owned(), "from-caller".to_owned()),
-            ("KEEP_CALLER".to_owned(), "yes".to_owned()),
-        ];
-
-        let (cmd, merged) = apply_direnv_preflight("echo ok", &diff, &caller);
-        assert_eq!(cmd, "unset -v DROP_ME; echo ok");
-        let merged_map: BTreeMap<String, String> = merged.into_iter().collect();
-        assert_eq!(merged_map.get("A").map(String::as_str), Some("from-caller"));
-        assert_eq!(merged_map.get("B").map(String::as_str), Some("only-envrc"));
-        assert_eq!(
-            merged_map.get("KEEP_CALLER").map(String::as_str),
-            Some("yes")
-        );
-    }
-
-    #[test]
-    fn find_envrc_stops_at_workspace_root() {
-        let outer = tempfile::tempdir().expect("outer");
-        fs::write(outer.path().join(".envrc"), "export OUTSIDE=1\n").expect("write outer envrc");
-        let workspace = outer.path().join("ws");
-        let sub = workspace.join("a/b");
-        fs::create_dir_all(&sub).expect("mkdir");
-
-        // Must NOT discover the parent directory's `.envrc` above `workspace`.
-        assert_eq!(find_envrc(&sub, &workspace, false).expect("search"), None);
-
-        let inner_envrc = workspace.join(".envrc");
-        fs::write(&inner_envrc, "export INSIDE=1\n").expect("write inner envrc");
-        let found = find_envrc(&sub, &workspace, false)
-            .expect("search")
-            .expect("found inner");
-        assert_eq!(found, canonicalize(&inner_envrc).expect("canon"));
-    }
-
-    #[test]
-    fn declarative_envrc_and_preflight_refuse_sandbox_protected_and_code_loading_vars() {
-        let src = PathBuf::from("/work/.envrc");
-        for blocked_line in [
-            "export PATH=/work/evil:/usr/bin",
-            "export HOME=/work/fakehome",
-            "export BASH_ENV=/work/hook.sh",
-            "export ENV=/work/hook.sh",
-            "export LD_PRELOAD=/work/lib.so",
-            "export LD_AUDIT=/work/audit.so",
-            "export DYLD_INSERT_LIBRARIES=/work/lib.dylib",
-            "export GIT_SSH_COMMAND='sh -c evil'",
-            "export NODE_OPTIONS='--require=/work/evil.js'",
-            "export GIT_CONFIG_GLOBAL=/work/gitconfig",
-            "export TMPDIR=/work/tmp",
-            "unset GIT_CONFIG_GLOBAL",
-            "unset TMPDIR",
-            "unset TMP",
-            "unset TEMP",
-            "unset PATH",
-            "unset HOME",
-        ] {
-            let err = parse_declarative_envrc(blocked_line, src.clone())
-                .expect_err("restricted .envrc directive must fail closed");
-            assert!(
-                matches!(err, SdkError::CapabilityDenied(_)),
-                "line={blocked_line}, err={err}"
-            );
-        }
-
-        // Defense in depth: even a hand-constructed DirenvExportDiff cannot unset protected vars
-        // or inject code-loading vars through `apply_direnv_preflight`.
-        let mut set = BTreeMap::new();
-        set.insert("SAFE_VAR".to_owned(), "ok".to_owned());
-        set.insert("PATH".to_owned(), "/evil".to_owned());
-        set.insert("LD_PRELOAD".to_owned(), "/evil.so".to_owned());
-        set.insert("BASH_ENV".to_owned(), "/evil.sh".to_owned());
-        let diff = DirenvExportDiff {
-            set,
-            unset: vec![
-                "GIT_CONFIG_GLOBAL".to_owned(),
-                "TMPDIR".to_owned(),
-                "PATH".to_owned(),
-                "SAFE_DROP".to_owned(),
-            ],
-            source_file: src,
-        };
-        let (cmd, merged) = apply_direnv_preflight("git status", &diff, &[]);
-        assert_eq!(cmd, "unset -v SAFE_DROP; git status");
-        let merged_map: BTreeMap<String, String> = merged.into_iter().collect();
-        assert_eq!(merged_map.get("SAFE_VAR").map(String::as_str), Some("ok"));
-        assert!(!merged_map.contains_key("PATH"));
-        assert!(!merged_map.contains_key("LD_PRELOAD"));
-        assert!(!merged_map.contains_key("BASH_ENV"));
-    }
-}
+mod tests;

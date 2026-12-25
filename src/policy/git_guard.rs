@@ -1,55 +1,54 @@
-//! Configurable Git guard policy protecting against destructive repository operations.
+//! Configurable destructive Git command guard (`GitGuardPolicy`).
 //!
-//! Guards commands such as `git push --force`, `git reset --hard`, `git clean -fd`,
-//! `git branch -D`, `git stash drop/clear`, and working-tree discards across compound
-//! commands, pipelines, launcher wrappers, and nested payloads.
+//! Evaluates simple commands walked via [`super::command_walk::walk_simple_commands`] and Git
+//! option/subcommand helpers from [`super::git_command`] (`CS-85`) to refuse destructive Git
+//! operations before process spawn, including when wrapped in shell subshells, `bash -c`,
+//! `eval`, `find -exec`, `git -c alias.*`, `git submodule foreach`, or `git rebase -x`.
+
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
+    command_walk::{WalkOptions, walk_simple_commands},
+    git_command::{deletes_untracked_files, split_options},
     host_system::HostSystem,
-    inline_code::{
-        ShellCodeArg, find_shell_c_payload, has_short_flag, is_long_option, short_flag_cluster,
-    },
-    launcher::{
-        begins_with_named_group, env_split_string, is_grouping_or_shell_prefix_keyword,
-        is_posix_shell, skip_launcher_prefix, split_assignment,
-    },
+    inline_code::{has_short_flag, is_long_option, short_flag_cluster},
     risk::AnalysisAccumulator,
-    structure_scan::scan_shell_structure,
-    tokenizer::{ParenOperator, tokenize_stage},
 };
 
-/// Enforcement level of [`GitGuardPolicy`].
+/// Maximum recursion depth across nested shells, substitutions, and Git hooks (`CS-37`).
+const MAX_GIT_GUARD_DEPTH: usize = 6;
+
+/// Enforcement level for [`GitGuardPolicy`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitGuardMode {
-    /// Git guard disabled.
+    /// Disabled (default).
     #[default]
     Off,
-    /// Guard destructive operations (`push --force`, `reset --hard`, `clean -f`,
-    /// `branch -D`, `stash drop/clear`, `checkout --`/`restore` worktree discards).
-    Destructive,
-    /// Guard destructive operations plus shared-checkout mutations (`commit --amend`,
-    /// `rebase`/`merge`/`pull`/`cherry-pick`/`revert` outside `--continue`/`--abort`,
-    /// `stash`, and branch switching).
+    /// Block destructive Git commands (force/mirror/delete push, hard reset, clean, checkout/switch
+    /// worktree discards, forced branch moves/deletes, stash drop/clear, destructive restore).
+    DestructiveOnly,
+    /// Block destructive Git commands AND shared-checkout mutations (`git switch`, `git checkout`,
+    /// `git commit --amend`, `git rebase`/`merge`/`pull`/`cherry-pick`/`revert`, `git stash` writes,
+    /// and `git reset` moving `HEAD`).
     StrictSharedCheckout,
 }
 
-/// Configurable policy guarding destructive or history-rewriting Git commands.
+/// Configurable pre-spawn guard blocking destructive Git operations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitGuardPolicy {
-    /// Guard enforcement mode.
     #[serde(default)]
     pub mode: GitGuardMode,
-    /// When `true`, `git push --force-with-lease` is permitted while bare `--force` / `-f`
-    /// and `+refspec` remain blocked. Defaults to `false` (fail closed).
+    /// When `true`, permit `git push --force-with-lease` (including with `--force-if-includes`),
+    /// while still blocking `--force`, `-f`, `--mirror`, `--delete`, `+refspec`, and `:refspec`.
     #[serde(default)]
     pub allow_force_with_lease: bool,
 }
 
 impl GitGuardPolicy {
-    /// Create a disabled [`GitGuardPolicy`].
+    /// Create a disabled Git guard policy.
     pub const fn off() -> Self {
         Self {
             mode: GitGuardMode::Off,
@@ -57,15 +56,15 @@ impl GitGuardPolicy {
         }
     }
 
-    /// Create a policy guarding destructive git operations.
+    /// Create a policy blocking destructive Git commands.
     pub const fn destructive() -> Self {
         Self {
-            mode: GitGuardMode::Destructive,
+            mode: GitGuardMode::DestructiveOnly,
             allow_force_with_lease: false,
         }
     }
 
-    /// Create a strict policy guarding both destructive and shared-checkout mutating git ops.
+    /// Create a strict policy blocking both destructive Git commands and shared-checkout mutations.
     pub const fn strict_shared_checkout() -> Self {
         Self {
             mode: GitGuardMode::StrictSharedCheckout,
@@ -73,246 +72,75 @@ impl GitGuardPolicy {
         }
     }
 
-    /// Configure whether `--force-with-lease` is permitted on `git push`.
+    /// Configure whether `--force-with-lease` (optionally paired with `--force-if-includes`) is
+    /// permitted on `git push`.
     pub const fn with_allow_force_with_lease(mut self, allow: bool) -> Self {
         self.allow_force_with_lease = allow;
         self
     }
 
-    /// Evaluate `command` against this Git guard policy.
+    /// Inspect `command` and return [`GitGuardDecision::Blocked`] if any destructive Git command
+    /// is detected (or if nesting exceeds `MAX_GIT_GUARD_DEPTH`).
     pub fn evaluate(&self, command: &str) -> GitGuardDecision {
         if self.mode == GitGuardMode::Off {
             return GitGuardDecision::Allow;
         }
         let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
-        if let Some(violation) = self.inspect_command_recursive(command, 0, &mut acc) {
-            return GitGuardDecision::Blocked(violation);
+        let mut violation: Option<GitGuardViolation> = None;
+        let options = WalkOptions {
+            max_depth: MAX_GIT_GUARD_DEPTH,
+            non_piped_only: false,
+            include_here_strings: true,
+            descend_wrappers: true,
+            descend_alias_bodies: true,
+            unwrap_launchers: true,
+            include_input_payloads: true,
+        };
+
+        let outcome = walk_simple_commands(command, options, &mut acc, |cmd| {
+            if cmd.program_name().as_deref() == Some("git") {
+                if let Some(found) = self.inspect_git_args(cmd.args(), cmd.stage_text) {
+                    violation = Some(found);
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+
+        if let Some(found) = violation {
+            return GitGuardDecision::Blocked(found);
+        }
+        if outcome.depth_exceeded {
+            return GitGuardDecision::Blocked(GitGuardViolation {
+                kind: GitGuardViolationKind::NestingLimitExceeded,
+                command_segment: command.trim().to_owned(),
+                reason: format!(
+                    "command nesting depth exceeded git guard safety limit ({MAX_GIT_GUARD_DEPTH})"
+                ),
+                suggestion: "simplify nested shell wrappers or command substitutions".to_owned(),
+            });
         }
         GitGuardDecision::Allow
     }
 
-    fn inspect_command_recursive(
-        &self,
-        command: &str,
-        depth: usize,
-        acc: &mut AnalysisAccumulator,
-    ) -> Option<GitGuardViolation> {
-        const MAX_DEPTH: usize = 6;
-        if depth >= MAX_DEPTH {
-            return Some(GitGuardViolation {
-                kind: GitGuardViolationKind::NestingLimitExceeded,
-                command_segment: command.trim().to_owned(),
-                reason: format!(
-                    "refused command exceeding git guard nesting depth limit ({MAX_DEPTH})"
-                ),
-                suggestion: "simplify nested shell wrappers before running git commands".to_owned(),
-            });
-        }
-        let scan = scan_shell_structure(command, acc);
-        for pipeline in &scan.pipelines {
-            for stage in pipeline {
-                let tokenized = tokenize_stage(stage);
-                let raw_segment = stage.text.trim();
-                for part in tokenized
-                    .tokens
-                    .split(|token| token.paren == ParenOperator::Group && token.text == ")")
-                {
-                    let words: Vec<String> = part.iter().map(|tok| tok.text.clone()).collect();
-                    if let Some(violation) = self.inspect_words(&words, raw_segment, depth, acc) {
-                        return Some(violation);
-                    }
-                }
-                let mut starts = tokenized.ampersand_positions.iter().copied().peekable();
-                while let Some(start) = starts.next() {
-                    let count = tokenized.tokens.len();
-                    let end = starts.peek().map_or(count, |next| count.min(*next));
-                    let words: Vec<String> = tokenized
-                        .tokens
-                        .get(start..end)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|tok| tok.text.clone())
-                        .collect();
-                    if let Some(violation) = self.inspect_words(&words, raw_segment, depth, acc) {
-                        return Some(violation);
-                    }
-                }
-                for input in &tokenized.here_strings {
-                    if !input.text.trim().is_empty() {
-                        if let Some(violation) = self.inspect_command_recursive(
-                            &input.text,
-                            depth.saturating_add(1),
-                            acc,
-                        ) {
-                            return Some(violation);
-                        }
-                    }
-                }
-            }
-        }
-        for payload in &scan.nested_payloads {
-            if !payload.text.trim().is_empty() {
-                if let Some(violation) =
-                    self.inspect_command_recursive(&payload.text, depth.saturating_add(1), acc)
-                {
-                    return Some(violation);
-                }
-            }
-        }
-        None
-    }
-
-    fn inspect_words(
-        &self,
-        words: &[String],
-        raw_segment: &str,
-        depth: usize,
-        acc: &mut AnalysisAccumulator,
-    ) -> Option<GitGuardViolation> {
-        let mut idx = 0usize;
-        while let Some(word) = words.get(idx) {
-            if words.get(idx..).is_some_and(begins_with_named_group) {
-                idx = idx.saturating_add(2);
-                continue;
-            }
-            if split_assignment(word).is_some() || is_grouping_or_shell_prefix_keyword(word) {
-                idx = idx.saturating_add(1);
-                continue;
-            }
-            let bin = HostSystem::CURRENT.program_name(word);
-            let args = words.get(idx.saturating_add(1)..).unwrap_or_default();
-            if bin.as_ref() == "git" {
-                return self.inspect_git_args(args, raw_segment);
-            }
-            if is_posix_shell(bin.as_ref()) {
-                if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
-                    return self.inspect_command_recursive(code, depth.saturating_add(1), acc);
-                }
-                return None;
-            }
-            if bin.as_ref() == "eval" {
-                let code = args
-                    .strip_prefix(&["--".to_owned()])
-                    .unwrap_or(args)
-                    .join(" ");
-                return self.inspect_command_recursive(&code, depth.saturating_add(1), acc);
-            }
-            if bin.as_ref() == "env" {
-                if let Some(code) = env_split_string(args) {
-                    return self.inspect_command_recursive(
-                        &format!("env {code}"),
-                        depth.saturating_add(1),
-                        acc,
-                    );
-                }
-            }
-            if matches!(bin.as_ref(), "su" | "runuser") {
-                let mut iter = args.iter().skip_while(|arg| *arg != "-c");
-                if let Some(code) = iter.nth(1) {
-                    return self.inspect_command_recursive(code, depth.saturating_add(1), acc);
-                }
-            }
-            if bin.as_ref() == "script" {
-                if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
-                    return self.inspect_command_recursive(code, depth.saturating_add(1), acc);
-                }
-            }
-            if matches!(bin.as_ref(), "find" | "fd" | "fdfind") {
-                if let Some(violation) =
-                    self.inspect_find_exec(bin.as_ref(), args, raw_segment, depth, acc)
-                {
-                    return Some(violation);
-                }
-            }
-            if let Some(next_idx) = skip_launcher_prefix(bin.as_ref(), words, idx) {
-                if bin.as_ref() == "flock" {
-                    if let Some([flag, code, ..]) = words.get(next_idx..) {
-                        if flag == "-c" || flag == "--command" {
-                            return self.inspect_command_recursive(
-                                code,
-                                depth.saturating_add(1),
-                                acc,
-                            );
-                        }
-                    }
-                }
-                if matches!(bin.as_ref(), "ssh" | "watch" | "parallel") {
-                    let tail = words.get(next_idx..).unwrap_or_default();
-                    let command = tail.strip_prefix(&[":::".to_owned()]).unwrap_or(tail);
-                    if !command.is_empty() {
-                        return self.inspect_command_recursive(
-                            &command.join(" "),
-                            depth.saturating_add(1),
-                            acc,
-                        );
-                    }
-                }
-                idx = next_idx;
-                continue;
-            }
-            return None;
-        }
-        None
-    }
-
-    fn inspect_find_exec(
-        &self,
-        bin: &str,
-        args: &[String],
-        raw_segment: &str,
-        depth: usize,
-        acc: &mut AnalysisAccumulator,
-    ) -> Option<GitGuardViolation> {
-        let mut rest = args;
-        while let Some(action_idx) = rest.iter().position(|tok| {
-            if bin == "find" {
-                matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-            } else {
-                matches!(tok.as_str(), "--exec" | "--exec-batch")
-                    || short_flag_cluster(tok)
-                        .and_then(|flags| flags.strip_suffix(['x', 'X']))
-                        .is_some_and(|flags| {
-                            !flags.contains(['C', 'E', 'S', 'c', 'd', 'e', 'j', 'o', 't'])
-                        })
-            }
-        }) {
-            rest = rest.get(action_idx.saturating_add(1)..).unwrap_or_default();
-            let end = rest
-                .iter()
-                .position(|tok| matches!(tok.as_str(), ";" | "+"))
-                .unwrap_or(rest.len());
-            let (exec_cmd, after) = rest.split_at(end);
-            if let Some(violation) =
-                self.inspect_words(exec_cmd, raw_segment, depth.saturating_add(1), acc)
-            {
-                return Some(violation);
-            }
-            rest = after;
-        }
-        None
-    }
-
     fn inspect_git_args(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-        let subcmd_slice = skip_git_global_options(args);
+        let (_, subcmd_slice) = split_options(args);
         let (subcmd, rest) = subcmd_slice.split_first()?;
         match subcmd.as_str() {
             "push" => self.check_push(rest, raw_segment),
             "reset" => self.check_reset(rest, raw_segment),
-            "clean" => check_clean(rest, raw_segment),
+            "clean" => deletes_untracked_files(args).then(|| GitGuardViolation {
+                kind: GitGuardViolationKind::CleanUntracked,
+                command_segment: raw_segment.to_owned(),
+                reason: "refused destructive `git clean` removing untracked files".to_owned(),
+                suggestion: "preview untracked files first with `git clean -n` / `--dry-run`"
+                    .to_owned(),
+            }),
             "branch" => check_branch(rest, raw_segment),
             "stash" => self.check_stash(rest, raw_segment),
             "checkout" => self.check_checkout(rest, raw_segment),
             "restore" => check_restore(rest, raw_segment),
-            "switch" if self.mode == GitGuardMode::StrictSharedCheckout => {
-                Some(GitGuardViolation {
-                    kind: GitGuardViolationKind::SharedCheckoutMutation,
-                    command_segment: raw_segment.to_owned(),
-                    reason: "refused `git switch` in strict shared-checkout guard mode".to_owned(),
-                    suggestion:
-                        "use a separate linked worktree instead of switching the shared checkout"
-                            .to_owned(),
-                })
-            }
+            "switch" => self.check_switch(rest, raw_segment),
             "commit" if self.mode == GitGuardMode::StrictSharedCheckout => {
                 if rest.iter().any(|arg| is_long_option(arg, "--amend")) {
                     Some(GitGuardViolation {
@@ -356,7 +184,8 @@ impl GitGuardPolicy {
         let mut skip_next_value = false;
         let mut has_force_with_lease = false;
         let mut has_hard_force = false;
-        let mut has_plus_refspec = false;
+        let mut has_destructive_push_flag = false;
+        let mut has_destructive_refspec = false;
 
         for arg in args {
             if skip_next_value {
@@ -368,16 +197,30 @@ impl GitGuardPolicy {
                 continue;
             }
             if !after_double_dash && arg.starts_with('-') {
-                if arg == "--force-with-lease" || arg.starts_with("--force-with-lease=") {
-                    has_force_with_lease = true;
-                } else if arg == "--force"
-                    || arg == "--force-if-includes"
-                    || short_flag_cluster(arg).is_some_and(|cluster| {
-                        let flags = cluster.split('o').next().unwrap_or_default();
-                        flags.contains('f')
-                    })
-                {
+                let opt_name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                if opt_name == "--force" {
                     has_hard_force = true;
+                } else if opt_name.starts_with("--force-i")
+                    && is_long_option(arg, "--force-if-includes")
+                {
+                    // `--force-if-includes` makes `--force-with-lease` stricter; do not treat it
+                    // as `--force`.
+                } else if opt_name.starts_with("--force-w")
+                    && is_long_option(arg, "--force-with-lease")
+                {
+                    has_force_with_lease = true;
+                } else if is_long_option(arg, "--force") {
+                    has_hard_force = true;
+                } else if is_long_option(arg, "--mirror") || is_long_option(arg, "--delete") {
+                    has_destructive_push_flag = true;
+                } else if let Some(cluster) = short_flag_cluster(arg) {
+                    let flags = cluster.split('o').next().unwrap_or_default();
+                    if flags.contains('f') {
+                        has_hard_force = true;
+                    }
+                    if flags.contains('d') {
+                        has_destructive_push_flag = true;
+                    }
                 }
                 // Options that consume the following token as a value when not using `=`.
                 if matches!(
@@ -390,20 +233,21 @@ impl GitGuardPolicy {
                 }
                 continue;
             }
-            // Any positional argument starting with `+` (including positional 0, e.g.
-            // `git push --repo=origin +main:main` or `git push +main`) is a force refspec.
-            if arg.starts_with('+') {
-                has_plus_refspec = true;
+            // Any positional argument starting with `+` (force refspec) or `:` (delete refspec,
+            // e.g. `git push origin :main`) rewrites or deletes remote refs.
+            if arg.starts_with('+') || arg.starts_with(':') {
+                has_destructive_refspec = true;
             }
         }
 
-        if has_hard_force || has_plus_refspec {
+        if has_hard_force || has_destructive_push_flag || has_destructive_refspec {
             return Some(GitGuardViolation {
                 kind: GitGuardViolationKind::ForcePush,
                 command_segment: raw_segment.to_owned(),
-                reason: "refused destructive force push (`git push --force` / `-f` / `+refspec`)"
+                reason: "refused destructive push (`git push --force`/`-f`/`--mirror`/`--delete`/`+refspec`/`:refspec`)"
                     .to_owned(),
-                suggestion: "push without force, or use a dedicated feature branch".to_owned(),
+                suggestion: "push without force or remote deletion, or use a dedicated feature branch"
+                    .to_owned(),
             });
         }
         if has_force_with_lease && !self.allow_force_with_lease {
@@ -480,7 +324,60 @@ impl GitGuardPolicy {
     fn check_checkout(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
         let has_force = has_short_flag(args, 'f', &['b', 'B', 't'])
             || args.iter().any(|arg| is_long_option(arg, "--force"));
-        let discards_paths = args.iter().any(|arg| arg == "--" || arg == ".");
+        let has_force_branch = has_short_flag(args, 'B', &['b', 't']);
+        if has_force_branch {
+            return Some(GitGuardViolation {
+                kind: GitGuardViolationKind::ForceDeleteBranch,
+                command_segment: raw_segment.to_owned(),
+                reason: "refused destructive `git checkout -B` force-resetting an existing branch"
+                    .to_owned(),
+                suggestion: "use `git checkout -b <new-branch>` without overwriting existing refs"
+                    .to_owned(),
+            });
+        }
+
+        let creates_branch = has_short_flag(args, 'b', &['B', 't'])
+            || args.iter().any(|arg| is_long_option(arg, "--orphan"));
+        let mut discards_paths = args
+            .iter()
+            .any(|arg| arg == "--" || arg == "." || is_long_option(arg, "--pathspec-from-file"));
+        if !discards_paths && !creates_branch {
+            let mut positional_count = 0usize;
+            let mut skip_next = false;
+            for arg in args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if arg == "--" {
+                    discards_paths = true;
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if matches!(
+                        arg.as_str(),
+                        "-b" | "-B"
+                            | "--orphan"
+                            | "--conflict"
+                            | "-U"
+                            | "--unified"
+                            | "--inter-hunk-context"
+                            | "--pathspec-from-file"
+                    ) {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                positional_count = positional_count.saturating_add(1);
+                // `git checkout <tree-ish> <pathspec>...` overwrites working-tree files even
+                // without `--`.
+                if positional_count >= 2 {
+                    discards_paths = true;
+                    break;
+                }
+            }
+        }
+
         if has_force || discards_paths {
             return Some(GitGuardViolation {
                 kind: GitGuardViolationKind::DiscardWorktree,
@@ -502,36 +399,65 @@ impl GitGuardPolicy {
         }
         None
     }
-}
 
-fn check_clean(args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-    let is_dry_run = has_short_flag(args, 'n', &['e'])
-        || args.iter().any(|arg| is_long_option(arg, "--dry-run"));
-    if is_dry_run {
-        return None;
+    fn check_switch(&self, args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
+        let discards = has_short_flag(args, 'f', &['c', 'C', 't'])
+            || args.iter().any(|arg| {
+                is_long_option(arg, "--discard-changes") || is_long_option(arg, "--force")
+            });
+        if discards {
+            return Some(GitGuardViolation {
+                kind: GitGuardViolationKind::DiscardWorktree,
+                command_segment: raw_segment.to_owned(),
+                reason: "refused destructive `git switch --discard-changes` / `--force`".to_owned(),
+                suggestion: "commit or stash changes before switching branches".to_owned(),
+            });
+        }
+        let force_create = has_short_flag(args, 'C', &['c', 't'])
+            || args.iter().any(|arg| is_long_option(arg, "--force-create"));
+        if force_create {
+            return Some(GitGuardViolation {
+                kind: GitGuardViolationKind::ForceDeleteBranch,
+                command_segment: raw_segment.to_owned(),
+                reason: "refused destructive `git switch -C` / `--force-create` resetting a branch"
+                    .to_owned(),
+                suggestion: "use `git switch -c <new-branch>` without overwriting existing refs"
+                    .to_owned(),
+            });
+        }
+        if self.mode == GitGuardMode::StrictSharedCheckout {
+            return Some(GitGuardViolation {
+                kind: GitGuardViolationKind::SharedCheckoutMutation,
+                command_segment: raw_segment.to_owned(),
+                reason: "refused `git switch` in strict shared-checkout guard mode".to_owned(),
+                suggestion:
+                    "use a separate linked worktree instead of switching the shared checkout"
+                        .to_owned(),
+            });
+        }
+        None
     }
-    Some(GitGuardViolation {
-        kind: GitGuardViolationKind::CleanUntracked,
-        command_segment: raw_segment.to_owned(),
-        reason: "refused destructive `git clean` removing untracked files".to_owned(),
-        suggestion: "preview untracked files first with `git clean -n` / `--dry-run`".to_owned(),
-    })
 }
 
 fn check_branch(args: &[String], raw_segment: &str) -> Option<GitGuardViolation> {
-    let force_delete_short = args
+    let force_short = args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        short_flag_cluster(arg).is_some_and(|cluster| {
+            let flags = cluster.split(['u', 'o']).next().unwrap_or_default();
+            flags.contains('D') || flags.contains('f') || flags.contains('M') || flags.contains('C')
+        })
+    });
+    let force_long = args
         .iter()
-        .any(|arg| short_flag_cluster(arg).is_some_and(|cluster| cluster.contains('D')));
-    let delete_flag =
-        has_short_flag(args, 'd', &[]) || args.iter().any(|arg| is_long_option(arg, "--delete"));
-    let force_flag =
-        has_short_flag(args, 'f', &[]) || args.iter().any(|arg| is_long_option(arg, "--force"));
-    if force_delete_short || (delete_flag && force_flag) {
+        .take_while(|arg| *arg != "--")
+        .any(|arg| is_long_option(arg, "--force"));
+    if force_short || force_long {
         return Some(GitGuardViolation {
             kind: GitGuardViolationKind::ForceDeleteBranch,
             command_segment: raw_segment.to_owned(),
-            reason: "refused force branch deletion (`git branch -D`)".to_owned(),
-            suggestion: "use safe merged deletion (`git branch -d`) instead".to_owned(),
+            reason: "refused destructive forced branch operation (`git branch -D`/`-f`/`-M`/`-C`)"
+                .to_owned(),
+            suggestion: "use non-forced branch operations (`git branch -d` / `-m`) instead"
+                .to_owned(),
         });
     }
     None
@@ -554,31 +480,6 @@ fn check_restore(args: &[String], raw_segment: &str) -> Option<GitGuardViolation
         });
     }
     None
-}
-
-/// Global `git` options that consume the following argument as their value.
-const GIT_GLOBAL_VALUE_OPTS: &[&str] = &[
-    "-C",
-    "-c",
-    "--attr-source",
-    "--config-env",
-    "--git-dir",
-    "--namespace",
-    "--super-prefix",
-    "--work-tree",
-];
-
-fn skip_git_global_options(args: &[String]) -> &[String] {
-    let mut rest = args;
-    while let Some((arg, after)) = rest.split_first().filter(|(arg, _)| arg.starts_with('-')) {
-        rest = after;
-        if GIT_GLOBAL_VALUE_OPTS.contains(&arg.as_str()) {
-            if let Some((_, after_val)) = rest.split_first() {
-                rest = after_val;
-            }
-        }
-    }
-    rest
 }
 
 /// Category of guarded Git operation detected by [`GitGuardPolicy`].
@@ -618,7 +519,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn destructive_git_guard_blocks_force_push_hard_reset_and_clean() {
+    fn destructive_git_guard_blocks_all_destructive_push_branch_checkout_switch_and_embedded_forms()
+    {
         let guard = GitGuardPolicy::destructive();
         for (cmd, expected_kind) in [
             (
@@ -635,6 +537,28 @@ mod tests {
                 GitGuardViolationKind::ForcePush,
             ),
             (
+                "git push --force-with-l origin main",
+                GitGuardViolationKind::ForcePush,
+            ),
+            ("git push --mirror origin", GitGuardViolationKind::ForcePush),
+            (
+                "git push --delete origin main",
+                GitGuardViolationKind::ForcePush,
+            ),
+            ("git push origin :main", GitGuardViolationKind::ForcePush),
+            (
+                "git -c alias.p='push --force' p",
+                GitGuardViolationKind::ForcePush,
+            ),
+            (
+                "git submodule foreach 'git reset --hard'",
+                GitGuardViolationKind::HardReset,
+            ),
+            (
+                "git rebase -x 'git push --force' main",
+                GitGuardViolationKind::ForcePush,
+            ),
+            (
                 "cd repo && git reset --hard HEAD~1",
                 GitGuardViolationKind::HardReset,
             ),
@@ -644,9 +568,25 @@ mod tests {
                 "git branch -D feature",
                 GitGuardViolationKind::ForceDeleteBranch,
             ),
+            (
+                "git branch -f main HEAD~3",
+                GitGuardViolationKind::ForceDeleteBranch,
+            ),
+            (
+                "git checkout -B main HEAD~3",
+                GitGuardViolationKind::ForceDeleteBranch,
+            ),
             ("git stash drop", GitGuardViolationKind::StashDrop),
             (
                 "git checkout -- src/main.rs",
+                GitGuardViolationKind::DiscardWorktree,
+            ),
+            (
+                "git checkout HEAD src/main.rs",
+                GitGuardViolationKind::DiscardWorktree,
+            ),
+            (
+                "git switch --discard-changes main",
                 GitGuardViolationKind::DiscardWorktree,
             ),
             (
@@ -663,14 +603,19 @@ mod tests {
     }
 
     #[test]
-    fn destructive_git_guard_allows_safe_git_commands_and_optional_force_with_lease() {
+    fn destructive_git_guard_allows_safe_git_commands_and_force_with_lease_with_force_if_includes()
+    {
         let guard = GitGuardPolicy::destructive().with_allow_force_with_lease(true);
         for cmd in [
             "git status",
             "git diff",
             "git log -n 5",
+            "git checkout main",
+            "git checkout -b feat/new main",
+            "git switch main",
             "git push origin feat/work",
             "git push --force-with-lease origin feat/work",
+            "git push --force-with-lease --force-if-includes origin feat/work",
             "git clean -n",
             "git clean --dry-run -fd",
             "git branch -d merged-branch",

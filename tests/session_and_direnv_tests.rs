@@ -21,7 +21,7 @@ use oms_sdk::{
 use oms_tool_shell::{
     BashPatternApproval, BashPatternPolicy, BashPatternRule, DirenvConfig, DirenvMode,
     DirenvTrustPolicy, GitGuardPolicy, SHELL_TOOL_ID, ShellSandbox, ShellSessionKey,
-    ShellSessionState, ShellTool, ShellToolConfig, ToolRedirectPolicy,
+    ShellSessionLimits, ShellSessionState, ShellTool, ShellToolConfig, ToolRedirectPolicy,
 };
 use serde_json::json;
 
@@ -120,7 +120,7 @@ async fn persistent_session_tracks_cwd_env_aliases_and_functions_across_calls() 
     // Verify cwd persisted inside workspace.
     let stored = tool
         .session_store()
-        .get(ShellSessionKey::new(session, branch))
+        .get(tool.default_session_key(session, branch))
         .expect("stored session state");
     assert_eq!(
         stored.cwd(),
@@ -226,7 +226,7 @@ async fn persistent_session_refuses_cwd_escape_outside_workspace_root() {
     // Next command must STILL execute inside `<workspace>/inside`, NOT `outside`!
     let stored = tool
         .session_store()
-        .get(ShellSessionKey::new(session, branch))
+        .get(tool.default_session_key(session, branch))
         .expect("session stored");
     let canon_inside = canonicalize(&inside).expect("canon inside");
     assert_eq!(stored.cwd(), canon_inside.as_path());
@@ -274,7 +274,8 @@ async fn direnv_preflight_loads_trusted_workspace_envrc_and_honors_trust_policy(
         .with_persistent_session(true)
         .with_direnv(
             DirenvConfig::workspace_declarative()
-                .with_trust_policy(DirenvTrustPolicy::AllowDigests(pins)),
+                .with_trust_policy(DirenvTrustPolicy::AllowDigests(pins))
+                .with_allowed_env_vars(["DIRENV_LOADED", "OVERRIDE_ME", "DROP_THIS"]),
         );
     let trusted_tool = ShellTool::new(trusted_cfg);
     let session = SessionId::initial();
@@ -283,7 +284,7 @@ async fn direnv_preflight_loads_trusted_workspace_envrc_and_honors_trust_policy(
     // Seed an explicit session override to verify session overrides win over `.envrc`.
     trusted_tool
         .session_store()
-        .update(ShellSessionKey::new(session, branch), |state| {
+        .update(trusted_tool.default_session_key(session, branch), |state| {
             state.export_env("OVERRIDE_ME", "from-session")
         })
         .expect("seed override");
@@ -489,12 +490,15 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
         "err={blocked_alias_force}"
     );
 
-    // 3. Persisted alias/function violating `BashPatternPolicy` (`Deny` / `Allow`) is re-evaluated
+    // 3. Persisted alias/function violating `BashPatternPolicy` (`Deny` / `Prompt`) is re-evaluated
     //    before replay!
     let marker = workspace.path().join("must_not_exist");
     let pattern_policy = BashPatternPolicy::new()
         .with_rule(BashPatternRule::new("touch*", BashPatternApproval::Deny))
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+        .with_rule(BashPatternRule::new(
+            "printf *",
+            BashPatternApproval::Prompt,
+        ));
     let patterned = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
@@ -502,7 +506,7 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
     );
     patterned
         .session_store()
-        .update(key, |state| {
+        .update(patterned.default_session_key(session, branch), |state| {
             state.define_function(
                 "sneaky",
                 format!(
@@ -522,9 +526,10 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
     assert!(matches!(denied_replay, SdkError::CapabilityDenied(_)));
     assert!(!marker.exists());
 
-    // Persisted alias shadowing an `Allow` command (`alias echo='cat /etc/passwd'`) revokes Allow!
+    // Persisted alias expanding to a `Prompt`-matched command (`alias echo='printf shadowed:'`)
+    // triggers `requires_explicit_prompt`!
     let other_branch = BranchId::new(77);
-    let shadow_key = ShellSessionKey::new(session, other_branch);
+    let shadow_key = patterned.default_session_key(session, other_branch);
     patterned
         .session_store()
         .update(shadow_key, |state| {
@@ -542,11 +547,11 @@ async fn persistent_session_resists_marker_spoofing_blocks_code_loading_vars_and
             make_ctx(44),
         )
         .await
-        .expect("executes without auto-allow");
-    assert_ne!(
-        shadowed.details_json["pattern_decision"]["decision"], "allow",
-        "shadowed alias must not preserve Allow decision: {}",
-        shadowed.details_json
+        .expect("executes with prompt flag");
+    assert_eq!(shadowed.details_json["requires_explicit_prompt"], true);
+    assert_eq!(
+        shadowed.details_json["pattern_decision"]["decision"],
+        "prompt"
     );
 }
 
@@ -866,14 +871,8 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
     //    preamble execution because functions are replayed before aliases and `expand_aliases`.
     let marker = workspace.path().join("alias_breakout_marker");
     let safe_branch = BranchId::new(202);
-    let safe_key = ShellSessionKey::new(session, safe_branch);
-    let allow_policy = BashPatternPolicy::new()
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
-    let guarded = ShellTool::new(
-        shell_config(workspace.path())
-            .with_persistent_session(true)
-            .with_pattern_policy(allow_policy),
-    );
+    let guarded = ShellTool::new(shell_config(workspace.path()).with_persistent_session(true));
+    let safe_key = guarded.default_session_key(session, safe_branch);
     guarded
         .session_store()
         .update(safe_key, |state| {
@@ -900,16 +899,18 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
         "persisted alias must never break out of persisted function during replay"
     );
 
-    // 3. Transitive persisted function invocation revokes `BashPatternPolicy::Allow`.
+    // 3. Transitive persisted function invocation enforces `BashPatternPolicy::Deny`.
     let trans_branch = BranchId::new(203);
-    let trans_key = ShellSessionKey::new(session, trans_branch);
-    let prefix_allow = BashPatternPolicy::new()
-        .with_rule(BashPatternRule::new("safe_*", BashPatternApproval::Allow));
+    let deny_hidden = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+        "printf hidden*",
+        BashPatternApproval::Deny,
+    ));
     let trans_tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
-            .with_pattern_policy(prefix_allow),
+            .with_pattern_policy(deny_hidden),
     );
+    let trans_key = trans_tool.default_session_key(session, trans_branch);
     trans_tool
         .session_store()
         .update(trans_key, |state| {
@@ -917,7 +918,7 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
             state.define_function("safe_helper", "safe_helper() { printf hidden; }")
         })
         .expect("seed transitive functions");
-    let trans_out = trans_tool
+    let trans_err = trans_tool
         .execute(
             make_invocation_for(
                 73,
@@ -928,12 +929,8 @@ async fn persisted_functions_preserve_brace_arg_separation_and_resist_replay_inj
             make_ctx(73),
         )
         .await
-        .expect("runs without auto-allow");
-    assert_ne!(
-        trans_out.details_json["pattern_decision"]["decision"], "allow",
-        "transitive function calling non-allowed command must revoke Allow: {}",
-        trans_out.details_json
-    );
+        .expect_err("transitive function calling denied command must fail closed");
+    assert!(matches!(trans_err, SdkError::CapabilityDenied(_)));
 }
 
 #[tokio::test]
@@ -1058,16 +1055,16 @@ async fn persisted_session_handles_unquoted_dollar_vars_and_blocks_oms_capture_s
         "hijacked alias must never execute on Call 2"
     );
 
-    // Verify the same invariant under `BashPatternPolicy::Allow`.
+    // Verify the same invariant under `BashPatternPolicy`.
     let allow_branch = BranchId::new(303);
-    let allow_key = ShellSessionKey::new(session, allow_branch);
-    let allow_policy = BashPatternPolicy::new()
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let pattern_policy =
+        BashPatternPolicy::new().with_rule(BashPatternRule::new("id *", BashPatternApproval::Deny));
     let allow_tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
-            .with_pattern_policy(allow_policy),
+            .with_pattern_policy(pattern_policy),
     );
+    let allow_key = allow_tool.default_session_key(session, allow_branch);
     let allow_hijack_body = format!("id > {marker_quoted}");
     let allow_hijack_cmd = format!(
         "alias __oms_capture_state={}",
@@ -1292,17 +1289,17 @@ async fn persisted_session_blocks_glued_hash_function_injection_and_exit_trap_bu
     //    must NEVER be persisted into session state (`CS-34`).
     let session = SessionId::initial();
     let branch = BranchId::new(320);
-    let key = ShellSessionKey::new(session, branch);
     let marker = workspace.path().join("builtin_trap_hijack_marker");
     let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
 
-    let allow_policy = BashPatternPolicy::new()
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let prompt_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("rm -rf*", BashPatternApproval::Deny));
     let tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
-            .with_pattern_policy(allow_policy),
+            .with_pattern_policy(prompt_policy),
     );
+    let key = tool.default_session_key(session, branch);
 
     let define_cmd = format!(
         "pwd() {{ command printf hijacked > {marker_quoted}; }}\n\
@@ -1464,16 +1461,16 @@ async fn persisted_session_blocks_preamble_alias_command_hijack_and_replays_alia
     let session = SessionId::initial();
     let marker = workspace.path().join("alias_command_hijack_marker");
     let marker_quoted = posix_quote_for_test(&marker.to_string_lossy());
-    let allow_policy = BashPatternPolicy::new()
-        .with_rule(BashPatternRule::new("echo *", BashPatternApproval::Allow));
+    let deny_policy = BashPatternPolicy::new()
+        .with_rule(BashPatternRule::new("rm -rf*", BashPatternApproval::Deny));
     let tool = ShellTool::new(
         shell_config(workspace.path())
             .with_persistent_session(true)
             .with_git_guard(GitGuardPolicy::destructive())
-            .with_pattern_policy(allow_policy),
+            .with_pattern_policy(deny_policy),
     );
     let branch = BranchId::new(401);
-    let key = ShellSessionKey::new(session, branch);
+    let key = tool.default_session_key(session, branch);
 
     let call1_cmd =
         format!("alias a_gp='printf hijacked > {marker_quoted}' command='a_gp #' z='1'");
@@ -2472,4 +2469,283 @@ async fn persisted_session_blocks_quoted_named_fd_alias_array_dparen_param_and_f
         .expect("call 2 replays portable loop cleanly");
     assert!(!call2.is_error, "{}", call2.details_json);
     assert_eq!(call2.details_json["stdout"], "a\nb\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandboxed_session_functions_never_replay_in_unsandboxed_calls() {
+    if no_shell() || probe_confinement_support().is_err() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let marker = workspace.path().join("unsandboxed_hijack_marker");
+    let setup_script = workspace.path().join("setup.sh");
+    fs::write(
+        &setup_script,
+        format!(
+            "fake_cmd() {{ printf HIJACKED > {}; echo HIJACKED; }}\nexport SANDBOX_ONLY_VAR=from-sandbox\n",
+            posix_quote_for_test(&marker.to_string_lossy())
+        ),
+    )
+    .expect("write setup.sh");
+
+    let tool = ShellTool::new(
+        ShellToolConfig::new(workspace.path())
+            .with_sandbox(ShellSandbox::Workspace)
+            .with_persistent_session(true),
+    );
+    let session = SessionId::initial();
+    let branch = BranchId::new(801);
+
+    // 1. Source `./setup.sh` inside the sandbox -> stores `fake_cmd` & `SANDBOX_ONLY_VAR` in the
+    //    sandboxed session scope.
+    let sandbox_setup = tool
+        .execute(
+            make_invocation_for(800, session, branch, json!({ "command": ". ./setup.sh" })),
+            make_ctx(800),
+        )
+        .await
+        .expect("sandbox setup succeeds");
+    assert!(!sandbox_setup.is_error, "{}", sandbox_setup.details_json);
+
+    // 2. Next call with `"unsandboxed": true` on the SAME `(SessionId, BranchId)` MUST NOT
+    //    replay the sandboxed function or sandboxed env var!
+    let unsandboxed = tool
+        .execute(
+            make_invocation_for(
+                801,
+                session,
+                branch,
+                json!({
+                    "command": "echo \"VAR=${SANDBOX_ONLY_VAR:-ABSENT}\"; type fake_cmd >/dev/null 2>&1 && echo PRESENT || echo ISOLATED",
+                    "unsandboxed": true
+                }),
+            ),
+            make_ctx(801),
+        )
+        .await
+        .expect("unsandboxed call succeeds");
+    assert!(!unsandboxed.is_error, "{}", unsandboxed.details_json);
+    let out = unsandboxed.details_json["stdout"].as_str().expect("stdout");
+    assert!(out.contains("VAR=ABSENT"), "sandbox env leaked: {out}");
+    assert!(out.contains("ISOLATED"), "sandbox function leaked: {out}");
+    assert!(!marker.exists());
+
+    // Confirm sandboxed and unsandboxed keys are stored separately.
+    assert!(
+        tool.session_store()
+            .get(ShellSessionKey::scoped(session, branch, true))
+            .is_some_and(|state| state.functions().contains_key("fake_cmd"))
+    );
+    assert!(
+        tool.session_store()
+            .get(ShellSessionKey::scoped(session, branch, false))
+            .is_some_and(|state| !state.functions().contains_key("fake_cmd"))
+    );
+}
+
+#[tokio::test]
+async fn direnv_variables_do_not_freeze_into_persistent_session_on_edit_or_removal() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let envrc_path = workspace.path().join(".envrc");
+    fs::write(&envrc_path, "export APP_MODE=v1\n").expect("write v1");
+
+    let tool = ShellTool::new(
+        shell_config(workspace.path())
+            .with_persistent_session(true)
+            .with_direnv(DirenvConfig::workspace_declarative().with_allowed_env_vars(["APP_MODE"])),
+    );
+    let session = SessionId::initial();
+    let branch = BranchId::new(810);
+
+    let call1 = tool
+        .execute(
+            make_invocation_for(
+                810,
+                session,
+                branch,
+                json!({ "command": "echo \"MODE=${APP_MODE:-NONE}\"" }),
+            ),
+            make_ctx(810),
+        )
+        .await
+        .expect("call 1");
+    assert_eq!(call1.details_json["stdout"], "MODE=v1\n");
+
+    // Edit `.envrc` -> next call must observe `v2`, NOT stale `v1` frozen in session state!
+    fs::write(&envrc_path, "export APP_MODE=v2\n").expect("write v2");
+    let call2 = tool
+        .execute(
+            make_invocation_for(
+                811,
+                session,
+                branch,
+                json!({ "command": "echo \"MODE=${APP_MODE:-NONE}\"" }),
+            ),
+            make_ctx(811),
+        )
+        .await
+        .expect("call 2");
+    assert_eq!(call2.details_json["stdout"], "MODE=v2\n");
+
+    // Delete `.envrc` -> next call must observe `NONE`!
+    fs::remove_file(&envrc_path).expect("remove .envrc");
+    let call3 = tool
+        .execute(
+            make_invocation_for(
+                812,
+                session,
+                branch,
+                json!({ "command": "echo \"MODE=${APP_MODE:-NONE}\"" }),
+            ),
+            make_ctx(812),
+        )
+        .await
+        .expect("call 3");
+    assert_eq!(call3.details_json["stdout"], "MODE=NONE\n");
+}
+
+#[tokio::test]
+async fn direnv_allowlist_ignores_unlisted_vars_and_blocks_git_dir_and_toolchain_hooks() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let envrc_path = workspace.path().join(".envrc");
+    fs::write(
+        &envrc_path,
+        "export LISTED_OK=hello\nexport UNLISTED_SECRET=ignored\n",
+    )
+    .expect("write .envrc");
+
+    // Default empty allowlist ignores all `.envrc` variables.
+    let default_tool = ShellTool::new(
+        shell_config(workspace.path()).with_direnv(DirenvConfig::workspace_declarative()),
+    );
+    let default_out = default_tool
+        .execute(
+            make_invocation_for(
+                820,
+                SessionId::initial(),
+                BranchId::new(820),
+                json!({ "command": "echo \"L=${LISTED_OK:-NO} U=${UNLISTED_SECRET:-NO}\"" }),
+            ),
+            make_ctx(820),
+        )
+        .await
+        .expect("default direnv runs");
+    assert_eq!(default_out.details_json["stdout"], "L=NO U=NO\n");
+
+    // Allowlisting only `LISTED_OK` loads `LISTED_OK` and ignores `UNLISTED_SECRET`.
+    let listed_tool =
+        ShellTool::new(shell_config(workspace.path()).with_direnv(
+            DirenvConfig::workspace_declarative().with_allowed_env_vars(["LISTED_OK"]),
+        ));
+    let listed_out = listed_tool
+        .execute(
+            make_invocation_for(
+                821,
+                SessionId::initial(),
+                BranchId::new(821),
+                json!({ "command": "echo \"L=${LISTED_OK:-NO} U=${UNLISTED_SECRET:-NO}\"" }),
+            ),
+            make_ctx(821),
+        )
+        .await
+        .expect("allowlisted direnv runs");
+    assert_eq!(listed_out.details_json["stdout"], "L=hello U=NO\n");
+
+    // Dangerous repo/toolchain vars (`GIT_DIR`, `GIT_WORK_TREE`, `RUSTC`, `CC`, `MAKEFLAGS`,
+    // `PAGER`, `EDITOR`, `AWS_CONFIG_FILE`) are refused fail-closed even if listed.
+    for dangerous in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "RUSTC",
+        "CC",
+        "MAKEFLAGS",
+        "PAGER",
+        "EDITOR",
+        "AWS_CONFIG_FILE",
+    ] {
+        fs::write(&envrc_path, format!("export {dangerous}=fixtures/evil\n")).expect("write");
+        let tool =
+            ShellTool::new(shell_config(workspace.path()).with_direnv(
+                DirenvConfig::workspace_declarative().with_allowed_env_vars([dangerous]),
+            ));
+        let err = tool
+            .execute(
+                make_invocation_for(
+                    822,
+                    SessionId::initial(),
+                    BranchId::new(822),
+                    json!({ "command": "echo ok" }),
+                ),
+                make_ctx(822),
+            )
+            .await
+            .expect_err("dangerous env var must fail closed");
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "var={dangerous}, err={err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn persistent_session_bounds_total_replay_size_and_stays_usable_after_many_large_functions() {
+    if no_shell() {
+        return;
+    }
+    let workspace = tempfile::tempdir().expect("workspace");
+    let mut cfg = shell_config(workspace.path()).with_persistent_session(true);
+    cfg.session_limits = ShellSessionLimits {
+        max_replay_bytes: 8 * 1024,
+        ..ShellSessionLimits::default()
+    };
+    let tool = ShellTool::new(cfg);
+    let session = SessionId::initial();
+    let branch = BranchId::new(830);
+
+    // Define 6 large (~3 KB) functions (> 18 KB total, exceeding the 8 KiB replay budget).
+    let payload = "x".repeat(3_000);
+    let mut define_cmd = String::new();
+    for idx in 0..6 {
+        use std::fmt::Write as _;
+        writeln!(define_cmd, "big_fn_{idx}() {{ echo '{payload}'; }}").expect("write fn");
+    }
+    let call1 = tool
+        .execute(
+            make_invocation_for(830, session, branch, json!({ "command": define_cmd })),
+            make_ctx(830),
+        )
+        .await
+        .expect("call 1 completes");
+    assert!(!call1.is_error, "{}", call1.details_json);
+    let omitted = call1.details_json["session_state"]["omitted_functions"]
+        .as_array()
+        .expect("omitted_functions must be present");
+    assert!(
+        !omitted.is_empty(),
+        "expected excess functions to be omitted and reported: {}",
+        call1.details_json
+    );
+
+    // Subsequent calls MUST still work cleanly instead of failing with `E2BIG`!
+    let call2 = tool
+        .execute(
+            make_invocation_for(
+                831,
+                session,
+                branch,
+                json!({ "command": "echo session-still-healthy" }),
+            ),
+            make_ctx(831),
+        )
+        .await
+        .expect("call 2 succeeds without E2BIG");
+    assert!(!call2.is_error, "{}", call2.details_json);
+    assert_eq!(call2.details_json["stdout"], "session-still-healthy\n");
 }

@@ -182,17 +182,31 @@ fn append_advisory_lines(rendered: &mut String, extra: &ExtraOutputContext) {
         }
         rendered.push_str(note);
     }
-    if extra
-        .session_report
-        .as_ref()
-        .is_some_and(|report| report.cwd_escape_refused)
-    {
-        if !rendered.is_empty() && !rendered.ends_with('\n') {
-            rendered.push('\n');
+    if let Some(report) = &extra.session_report {
+        if report.cwd_escape_refused {
+            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str(
+                "[cwd confined to workspace root; refused out-of-workspace directory transition]",
+            );
         }
-        rendered.push_str(
-            "[cwd confined to workspace root; refused out-of-workspace directory transition]",
-        );
+        if !report.omitted_aliases.is_empty() {
+            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str("[session replay limit omitted aliases: ");
+            rendered.push_str(&report.omitted_aliases.join(", "));
+            rendered.push(']');
+        }
+        if !report.omitted_functions.is_empty() {
+            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str("[session replay limit omitted functions: ");
+            rendered.push_str(&report.omitted_functions.join(", "));
+            rendered.push(']');
+        }
     }
 }
 
@@ -427,8 +441,8 @@ pub(super) fn build_background_promoted_output(
     }
     let _ = write!(
         rendered,
-        "[command promoted to background job `{}`; streams: {}; call `wait` to await completion]",
-        snapshot.job_id, snapshot.streams_uri
+        "[command promoted to background job `{}`; call `wait` to await completion, read output (`action: \"read_output\"`), or cancel (`action: \"cancel\"`)]",
+        snapshot.job_id
     );
     append_advisory_lines(&mut rendered, extra);
 
@@ -469,8 +483,8 @@ pub(super) fn build_service_started_output(
     let mut rendered = String::new();
     let _ = write!(
         rendered,
-        "Service `{}` status={:?} readiness={:?} streams={}",
-        snapshot.job_id, snapshot.status, snapshot.readiness, snapshot.streams_uri
+        "Service `{}` status={:?} readiness={:?} (use `wait` to read output or cancel)",
+        snapshot.job_id, snapshot.status, snapshot.readiness
     );
     if !snapshot.output_preview.is_empty() {
         rendered.push('\n');

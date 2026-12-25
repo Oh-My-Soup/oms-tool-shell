@@ -1,8 +1,7 @@
 //! Shell command approval & risk analyzer (RFC-0001 §4.3, R6).
 //!
-//! Modeled on `bash-approval-policy.ts`: detects non-POSIX control characters,
-//! privilege escalation & launcher wrappers, pipe-to-shell patterns, destructive
-//! operations, command substitution, output redirections, and backgrounding.
+//! Detects non-POSIX control characters, privilege escalation & launcher wrappers, pipe-to-shell
+//! patterns, destructive operations, command substitution, output redirections, and backgrounding.
 //!
 //! Produces an immutable [`ShellCommandAnalysis`] with user-facing
 //! [`oms_contracts::ApprovalSeverity`] (UX ordering only) alongside derived resource-scoped
@@ -10,6 +9,7 @@
 
 mod analysis;
 mod apply_patch;
+mod command_walk;
 mod control_chars;
 mod destructive;
 mod git_command;
