@@ -9,18 +9,23 @@ use super::{
     git_command,
     host_system::HostSystem,
     inline_code::{
-        ShellCodeArg, find_shell_c_payload, find_su_command_payload, has_short_flag,
-        is_long_option, shell_reads_program_from_stdin, short_flag_cluster,
+        ShellCodeArg, find_shell_c_payload, has_short_flag, is_long_option, script_commands,
+        shell_reads_program_from_stdin, short_flag_cluster, su_commands, trap_command,
     },
     launcher::{
         begins_compound_command, begins_with_named_group, env_split_string,
-        is_grouping_or_shell_prefix_keyword, is_posix_shell, is_stdin_path, skip_launcher_prefix,
-        split_assignment,
+        is_grouping_or_shell_prefix_keyword, is_posix_shell, is_variable_name,
+        skip_launcher_prefix, sources_stdin, split_assignment,
     },
-    risk::AnalysisAccumulator,
-    structure_scan::{PayloadSource, PipelineStage, scan_shell_structure},
+    risk::{AnalysisAccumulator, TOO_LONG, UNCLEAR_END},
+    simple_command::{
+        evaluates_subscripts, raw_subscript_texts, subscript_slice_texts, subscript_token_texts,
+    },
+    structure_scan::{
+        PayloadSource, PipelineStage, ShellScan, scan_expansions, scan_shell_structure,
+    },
     tokenizer::{
-        ParameterSplitMode, ParenOperator, ShellToken, TokenizedStage,
+        ParameterSplitMode, ParenOperator, ShellToken, TokenizedStage, expand_unquoted_ifs,
         expand_unquoted_parameter_defaults, tokenize_stage,
     },
 };
@@ -57,7 +62,12 @@ pub(super) struct WalkOptions {
 /// Summary returned by [`walk_simple_commands`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WalkOutcome {
+    /// Whether the walk stopped, because the command is nested too deeply or too long.
     pub(super) depth_exceeded: bool,
+    /// Whether part of the command was not read with certainty, because the walk stopped, or because
+    /// a quote, a substitution or a here-document has no clear end. That part could do anything, so
+    /// a policy has to refuse it.
+    pub(super) is_incomplete: bool,
 }
 
 /// One simple command slice yielded by [`walk_simple_commands`].
@@ -130,22 +140,20 @@ pub(super) fn skip_non_launcher_prefixes(words: &[String], start: usize) -> usiz
     idx
 }
 
-/// Returns `true` when `args` passed to POSIX `command` include `-v` or `-V` (a path query rather
-/// than command execution).
+/// Returns `true` when the options of POSIX `command` include `-v` or `-V` (a path query rather
+/// than command execution). Behind the first operand, they are options of the program.
 pub(super) fn is_command_builtin_query(args: &[String]) -> bool {
     args.iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            short_flag_cluster(arg)
-                .is_some_and(|cluster| cluster.contains('v') || cluster.contains('V'))
-        })
+        .map_while(|arg| short_flag_cluster(arg))
+        .any(|cluster| cluster.contains(['v', 'V']))
 }
 
 /// Walk every simple command inside `command`, invoking `visit` in source order.
 ///
 /// Returning [`ControlFlow::Break`] stops traversal immediately. If recursion reaches
 /// `options.max_depth` or a single command chains more than `MAX_LAUNCHER_STEPS` launchers,
-/// traversal stops and sets [`WalkOutcome::depth_exceeded`].
+/// traversal stops and sets [`WalkOutcome::depth_exceeded`]. A part without a clear end only sets
+/// [`WalkOutcome::is_incomplete`], and the commands around it are still visited.
 pub(super) fn walk_simple_commands<F>(
     command: &str,
     options: WalkOptions,
@@ -158,16 +166,16 @@ where
     let mut walker = CommandWalker {
         options,
         acc,
-        outcome: WalkOutcome::default(),
+        depth_exceeded: false,
         visit,
     };
-    match walker.walk_command(command, 0) {
+    match walker.walk_command(command, PayloadSource::Commands, 0) {
         ControlFlow::Continue(()) | ControlFlow::Break(()) => {}
     }
-    if walker.acc.is_budget_exhausted() {
-        walker.outcome.depth_exceeded = true;
+    WalkOutcome {
+        depth_exceeded: walker.depth_exceeded || walker.acc.is_budget_exhausted(),
+        is_incomplete: walker.acc.has_reached_limit(),
     }
-    walker.outcome
 }
 
 #[derive(Clone, Copy)]
@@ -179,22 +187,110 @@ struct SliceContext<'a> {
     depth: usize,
 }
 
+/// What a stage does with its standard input.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum StdinUse {
+    /// It is data, or not read at all.
+    #[default]
+    Data,
+    /// The program is only known when it runs, so it can be a shell.
+    Unknown,
+    /// A shell runs it.
+    Commands,
+}
+
 #[derive(Clone, Copy, Default)]
 struct StageStdinRole {
-    /// Whether this stage starts a POSIX shell (or dynamic command head) reading from stdin.
-    reads_shell_stdin: bool,
+    stdin_use: StdinUse,
     /// Whether this stage opens a compound command (`(`, `{`, `if`, `while`, ...) whose subsequent
     /// pipelines inherit stdin when fed by a pipe (e.g. `cat <<'EOF' | (cd sub && bash)`).
     starts_group: bool,
     /// Whether this stage has only compound-closing tokens (e.g. `}`, `)`, `fi`, `done`, `esac`)
     /// so redirections attached to it feed the enclosing compound command.
     is_compound_closer: bool,
+    /// Whether this stage has a part of a compound command or function, or an `exec`. Those pass
+    /// input and output from one pipeline to another, as in `{ cat <<'EOF'; } | bash`.
+    joins_pipelines: bool,
+}
+
+impl StageStdinRole {
+    fn may_run_stdin(self) -> bool {
+        self.stdin_use != StdinUse::Data
+    }
+
+    /// Add what another form of the same stage does.
+    fn merge(&mut self, other: Self) {
+        self.stdin_use = self.stdin_use.max(other.stdin_use);
+        self.starts_group |= other.starts_group;
+        self.joins_pipelines |= other.joins_pipelines;
+    }
+}
+
+/// `(pipeline_idx, stage_idx)` of a stage in a scan.
+type StagePosition = (usize, usize);
+
+/// What the stages of a scan do with their input.
+#[derive(Default)]
+struct StdinRoles {
+    pipelines: Vec<Vec<StageStdinRole>>,
+    /// Index of the first pipeline with a stage that may run its input.
+    first_shell: Option<usize>,
+    /// Index of the last one.
+    last_shell: Option<usize>,
+    /// Whether a shell can get the input of any stage. Which group, function or `exec` hands it to
+    /// which pipeline is not followed. An unknown program only counts behind a pipe, because
+    /// scripts often start one somewhere, as in `"$CC" file.c`.
+    is_joined_to_shell: bool,
+}
+
+impl StdinRoles {
+    fn new(pipelines: Vec<Vec<StageStdinRole>>) -> Self {
+        let may_run = |stages: &Vec<StageStdinRole>| stages.iter().any(|role| role.may_run_stdin());
+        let has_shell = pipelines.iter().any(|stages| {
+            stages.iter().enumerate().any(|(idx, role)| {
+                role.stdin_use == StdinUse::Commands || (idx > 0 && role.may_run_stdin())
+            })
+        });
+        let joins_pipelines = pipelines.iter().flatten().any(|role| role.joins_pipelines);
+        Self {
+            first_shell: pipelines.iter().position(may_run),
+            last_shell: pipelines.iter().rposition(may_run),
+            is_joined_to_shell: has_shell && joins_pipelines,
+            pipelines,
+        }
+    }
+
+    /// Whether a here-document or here-string attached to `owner` feeds stdin into a shell.
+    fn feeds_shell(&self, owner: Option<StagePosition>) -> bool {
+        let Some((pipeline_idx, stage_idx)) = owner else {
+            return false;
+        };
+        let stages = self.pipelines.get(pipeline_idx);
+        let Some((role, tail)) = stages
+            .and_then(|stages| stages.get(stage_idx..))
+            .and_then(<[StageStdinRole]>::split_first)
+        else {
+            return false;
+        };
+
+        // Its own stage, or a downstream stage reading piped output (e.g. `cat <<'EOF' | sh`).
+        let is_read = role.may_run_stdin() || tail.iter().any(|stage| stage.may_run_stdin());
+        // A downstream compound group whose subsequent pipelines read stdin (e.g.
+        // `cat <<'EOF' | (cd sub && bash)`).
+        let is_read_in_group = tail.iter().any(|stage| stage.starts_group)
+            && self.last_shell.is_some_and(|last| last > pipeline_idx);
+        // A compound-closing redirection (e.g. `{ bash; } <<'EOF'` or `(sh) <<< '...'`), with an
+        // earlier stage that reads commands from stdin.
+        let is_read_before =
+            role.is_compound_closer && self.first_shell.is_some_and(|first| first <= pipeline_idx);
+        is_read || is_read_in_group || is_read_before || self.is_joined_to_shell
+    }
 }
 
 struct CommandWalker<'a, F> {
     options: WalkOptions,
     acc: &'a mut AnalysisAccumulator,
-    outcome: WalkOutcome,
+    depth_exceeded: bool,
     visit: F,
 }
 
@@ -202,116 +298,201 @@ impl<F> CommandWalker<'_, F>
 where
     F: FnMut(WalkedCommand<'_>) -> ControlFlow<()>,
 {
-    fn walk_command(&mut self, command: &str, depth: usize) -> ControlFlow<()> {
-        if depth >= self.options.max_depth || !self.acc.charge(command.len()) {
-            self.outcome.depth_exceeded = true;
-            return ControlFlow::Break(());
+    /// Stop, because the rest of the command is not read.
+    fn stop_at_limit<T>(&mut self) -> ControlFlow<(), T> {
+        self.depth_exceeded = true;
+        self.acc.reach_limit(TOO_LONG);
+        ControlFlow::Break(())
+    }
+
+    fn check_limits(&mut self, text: &str, depth: usize) -> ControlFlow<()> {
+        if depth >= self.options.max_depth || !self.acc.charge(text.len()) {
+            return self.stop_at_limit();
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Walk a text that a shell runs, or one that it runs only if it is a command at all. In the
+    /// second case, a quote without an end is no reason to refuse it.
+    fn walk_command(
+        &mut self,
+        command: &str,
+        source: PayloadSource,
+        depth: usize,
+    ) -> ControlFlow<()> {
+        self.check_limits(command, depth)?;
         let scan = scan_shell_structure(command, self.acc);
         if self.acc.is_budget_exhausted() {
-            self.outcome.depth_exceeded = true;
-            return ControlFlow::Break(());
+            return self.stop_at_limit();
         }
-        let mut pipeline_roles: Vec<Vec<StageStdinRole>> = Vec::with_capacity(scan.pipelines.len());
-        let mut pending_here_strings: Vec<(usize, usize, String)> = Vec::new();
+        if scan.has_unclear_end && source == PayloadSource::Commands {
+            self.acc.reach_limit(UNCLEAR_END);
+        }
 
+        let mut pipelines: Vec<Vec<StageStdinRole>> = Vec::with_capacity(scan.pipelines.len());
+        let mut here_strings: Vec<(StagePosition, String)> = Vec::new();
         for (pipeline_idx, pipeline) in scan.pipelines.iter().enumerate() {
             let mut roles = Vec::with_capacity(pipeline.len());
             for (stage_idx, stage) in pipeline.iter().enumerate() {
-                let trimmed = stage.text.trim();
-                if trimmed.is_empty() {
-                    roles.push(StageStdinRole::default());
-                    continue;
-                }
-                let tokenized = tokenize_stage(stage);
-                let mut role = classify_stage_stdin(&tokenized, self.acc.system);
-                self.walk_tokenized_stage(trimmed, &tokenized, stage_idx, depth)?;
-                if self.options.descend_wrappers {
-                    for input in &tokenized.here_strings {
-                        if !input.text.trim().is_empty() {
-                            pending_here_strings.push((
-                                pipeline_idx,
-                                stage_idx,
-                                input.text.clone(),
-                            ));
-                        }
-                    }
-                }
-
-                if stage.text.contains("${") {
-                    let mut seen_stages: Vec<PipelineStage> = Vec::new();
-                    for split_mode in [
-                        ParameterSplitMode::AllWords,
-                        ParameterSplitMode::UnsetVariables,
-                        ParameterSplitMode::EmptySetVariables,
-                        ParameterSplitMode::SetVariables,
-                    ] {
-                        let expanded =
-                            expand_unquoted_parameter_defaults(stage, split_mode, self.acc);
-                        if expanded.diagnostics.hit_depth_limit || self.acc.is_budget_exhausted() {
-                            self.outcome.depth_exceeded = true;
-                            return ControlFlow::Break(());
-                        }
-                        let Some(expanded_stage) = expanded.stage else {
-                            continue;
-                        };
-                        if expanded_stage == *stage || seen_stages.contains(&expanded_stage) {
-                            continue;
-                        }
-                        let expanded_trimmed = expanded_stage.text.trim();
-                        if !expanded_trimmed.is_empty() {
-                            let expanded_tokenized = tokenize_stage(&expanded_stage);
-                            let expanded_role =
-                                classify_stage_stdin(&expanded_tokenized, self.acc.system);
-                            role.reads_shell_stdin |= expanded_role.reads_shell_stdin;
-                            role.starts_group |= expanded_role.starts_group;
-                            self.walk_tokenized_stage(
-                                expanded_trimmed,
-                                &expanded_tokenized,
-                                stage_idx,
-                                depth,
-                            )?;
-                            if self.options.descend_wrappers {
-                                for input in &expanded_tokenized.here_strings {
-                                    if !input.text.trim().is_empty() {
-                                        pending_here_strings.push((
-                                            pipeline_idx,
-                                            stage_idx,
-                                            input.text.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        seen_stages.push(expanded_stage);
-                    }
-                }
-                roles.push(role);
+                let position = (pipeline_idx, stage_idx);
+                roles.push(self.walk_stage(stage, position, &mut here_strings, depth)?);
             }
-            pipeline_roles.push(roles);
+            pipelines.push(roles);
         }
 
-        if self.options.descend_wrappers {
-            for (pipeline_idx, stage_idx, text) in pending_here_strings {
-                if scan.has_unclear_end
-                    || owner_feeds_shell_stdin(&pipeline_roles, Some((pipeline_idx, stage_idx)))
-                {
-                    self.walk_command(&text, depth.saturating_add(1))?;
-                }
-            }
+        let roles = StdinRoles::new(pipelines);
+        self.walk_here_strings(&here_strings, &scan, &roles, depth)?;
+        self.walk_payloads(&scan, &roles, depth)?;
+        self.walk_array_subscripts(&scan, depth)
+    }
+
+    /// Walk a stage, and each form that it can take once the shell splits its unquoted `${...}`.
+    fn walk_stage(
+        &mut self,
+        stage: &PipelineStage,
+        position: StagePosition,
+        here_strings: &mut Vec<(StagePosition, String)>,
+        depth: usize,
+    ) -> ControlFlow<(), StageStdinRole> {
+        let mut role = self.walk_stage_form(stage, position, here_strings, depth)?;
+        if !stage.text.contains("${") {
+            return ControlFlow::Continue(role);
         }
 
-        for payload in &scan.nested_payloads {
-            let should_descend = match payload.source {
-                PayloadSource::Commands => true,
-                PayloadSource::Input => {
-                    scan.has_unclear_end
-                        || (self.options.descend_wrappers
-                            && owner_feeds_shell_stdin(&pipeline_roles, payload.owner))
-                }
+        let mut seen_stages: Vec<PipelineStage> = Vec::new();
+        for split_mode in [
+            ParameterSplitMode::AllWords,
+            ParameterSplitMode::UnsetVariables,
+            ParameterSplitMode::EmptySetVariables,
+            ParameterSplitMode::SetVariables,
+        ] {
+            let expanded = expand_unquoted_parameter_defaults(stage, split_mode, self.acc);
+            if expanded.diagnostics.hit_depth_limit || self.acc.is_budget_exhausted() {
+                return self.stop_at_limit();
+            }
+
+            let Some(form) = expanded.stage else {
+                continue;
             };
-            if should_descend && !payload.text.trim().is_empty() {
-                self.walk_command(&payload.text, depth.saturating_add(1))?;
+            if form == *stage || seen_stages.contains(&form) {
+                continue;
+            }
+
+            role.merge(self.walk_stage_form(&form, position, here_strings, depth)?);
+            seen_stages.push(form);
+        }
+        ControlFlow::Continue(role)
+    }
+
+    fn walk_stage_form(
+        &mut self,
+        stage: &PipelineStage,
+        position: StagePosition,
+        here_strings: &mut Vec<(StagePosition, String)>,
+        depth: usize,
+    ) -> ControlFlow<(), StageStdinRole> {
+        let trimmed = stage.text.trim();
+        if trimmed.is_empty() {
+            return ControlFlow::Continue(StageStdinRole::default());
+        }
+
+        let tokenized = tokenize_stage(stage);
+        let (_, stage_idx) = position;
+        self.walk_tokenized_stage(trimmed, &tokenized, stage_idx, depth)?;
+        if tokenized.tokens.iter().any(|token| token.has_unquoted_ifs) {
+            let expanded = expand_unquoted_ifs(stage, self.acc);
+            self.walk_command(&expanded, PayloadSource::Input, depth.saturating_add(1))?;
+        }
+
+        self.walk_redirections(&tokenized, depth)?;
+        let texts = tokenized.here_strings.iter().map(|input| &input.text);
+        here_strings.extend(
+            texts
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| (position, text.clone())),
+        );
+        ControlFlow::Continue(classify_stage_stdin(stage, &tokenized, self.acc.system))
+    }
+
+    /// Walk the substitutions in the words around a redirection operator, where the shell runs them
+    /// in spite of quotes, as in `{fd['$(command)']}>file` and `>&'$(command)'`.
+    fn walk_redirections(&mut self, tokenized: &TokenizedStage, depth: usize) -> ControlFlow<()> {
+        self.walk_subscript_tokens(&tokenized.named_descriptors, depth)?;
+        for file in &tokenized.output_files {
+            for text in subscript_slice_texts(file, 0, file.text.len(), self.acc) {
+                self.walk_expansions(&text, depth.saturating_add(1))?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn walk_here_strings(
+        &mut self,
+        here_strings: &[(StagePosition, String)],
+        scan: &ShellScan,
+        roles: &StdinRoles,
+        depth: usize,
+    ) -> ControlFlow<()> {
+        if !self.options.descend_wrappers {
+            return ControlFlow::Continue(());
+        }
+
+        for (position, text) in here_strings {
+            if let Some(source) = input_source(scan, roles, Some(*position)) {
+                self.walk_command(text, source, depth.saturating_add(1))?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn walk_payloads(
+        &mut self,
+        scan: &ShellScan,
+        roles: &StdinRoles,
+        depth: usize,
+    ) -> ControlFlow<()> {
+        for payload in &scan.nested_payloads {
+            let source = match payload.source {
+                PayloadSource::Commands => Some(PayloadSource::Commands),
+                PayloadSource::Input if self.options.descend_wrappers => {
+                    input_source(scan, roles, payload.owner)
+                }
+                PayloadSource::Input => scan.has_unclear_end.then_some(PayloadSource::Input),
+            };
+            let Some(source) = source.filter(|_| !payload.text.trim().is_empty()) else {
+                continue;
+            };
+            self.walk_command(&payload.text, source, depth.saturating_add(1))?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Walk the substitutions in array subscripts and arithmetic, where quotes do not protect them.
+    fn walk_array_subscripts(&mut self, scan: &ShellScan, depth: usize) -> ControlFlow<()> {
+        for subscript in &scan.array_subscripts {
+            for text in raw_subscript_texts(subscript, self.acc) {
+                self.walk_expansions(&text, depth.saturating_add(1))?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Walk the substitutions in a text that is no command, but that the shell expands.
+    fn walk_expansions(&mut self, text: &str, depth: usize) -> ControlFlow<()> {
+        self.check_limits(text, depth)?;
+        let scan = scan_expansions(text, self.acc);
+        if scan.has_unclear_end {
+            self.acc.reach_limit(UNCLEAR_END);
+        }
+        self.walk_payloads(&scan, &StdinRoles::default(), depth)?;
+        self.walk_array_subscripts(&scan, depth)
+    }
+
+    /// Walk the substitutions in the subscripts of the words that a builtin evaluates.
+    fn walk_subscript_tokens(&mut self, tokens: &[ShellToken], depth: usize) -> ControlFlow<()> {
+        for token in tokens {
+            for text in subscript_token_texts(token, self.acc) {
+                self.walk_expansions(&text, depth.saturating_add(1))?;
             }
         }
         ControlFlow::Continue(())
@@ -367,11 +548,32 @@ where
         ControlFlow::Continue(())
     }
 
+    /// Walk one command, and also what is left of it if its unquoted expansions are empty, as in
+    /// `git $(true) push`.
     fn walk_slice(&mut self, tokens: &[ShellToken], ctx: SliceContext<'_>) -> ControlFlow<()> {
+        self.walk_words(tokens, ctx)?;
+        if !tokens.iter().any(can_vanish) {
+            return ControlFlow::Continue(());
+        }
+
+        self.walk_words(&without_vanishing(tokens), ctx)
+    }
+
+    fn walk_words(&mut self, tokens: &[ShellToken], ctx: SliceContext<'_>) -> ControlFlow<()> {
         if tokens.is_empty() {
             return ControlFlow::Continue(());
         }
         let words: Vec<String> = tokens.iter().map(|tok| tok.text.clone()).collect();
+        let is_array_open = |token: &ShellToken| token.paren == ParenOperator::ArrayOpen;
+        if let Some(open) = tokens.iter().position(is_array_open) {
+            // A subscript in `name=([0 + 1]=value)` can have several words.
+            let items = ShellToken {
+                text: words.get(open..).unwrap_or_default().join(" "),
+                ..ShellToken::default()
+            };
+            self.walk_subscript_tokens(&[items], ctx.depth)?;
+        }
+
         let mut idx = 0usize;
         let mut yielded_any = false;
         let mut launcher_steps = 0usize;
@@ -414,8 +616,13 @@ where
             let bin = HostSystem::CURRENT.program_name(head_word);
             let args = cmd_words.get(1..).unwrap_or_default();
 
+            if evaluates_subscripts(bin.as_ref()) {
+                let arg_tokens = tokens.get(idx.saturating_add(1)..).unwrap_or_default();
+                self.walk_subscript_tokens(arg_tokens, ctx.depth)?;
+            }
+
             if self.options.descend_alias_bodies && bin.as_ref() == "alias" {
-                self.descend_alias_bodies(args, ctx.depth.saturating_add(1))?;
+                self.descend_alias_bodies(args, ctx.depth)?;
             }
 
             if self.options.descend_wrappers {
@@ -430,67 +637,44 @@ where
                 return ControlFlow::Continue(());
             }
 
-            if bin.as_ref() == "time" {
-                let mut time_idx = idx.saturating_add(1);
-                let mut consumed_posix = false;
-                while let Some(flag) = words.get(time_idx) {
-                    if flag == "-p" {
-                        time_idx = time_idx.saturating_add(1);
-                        consumed_posix = true;
-                    } else if flag == "--" {
-                        time_idx = time_idx.saturating_add(1);
-                        consumed_posix = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-                if consumed_posix {
-                    launcher_steps = launcher_steps.saturating_add(1);
-                    if launcher_steps > MAX_LAUNCHER_STEPS {
-                        self.outcome.depth_exceeded = true;
-                        return ControlFlow::Break(());
-                    }
-                    idx = time_idx;
-                    continue;
-                }
+            // The words behind the text belong to it, and none of them is a program of its own.
+            let env_code = (bin.as_ref() == "env" && self.options.descend_wrappers)
+                .then(|| env_split_string(args))
+                .flatten();
+            if let Some(code) = env_code {
+                return self.walk_nested(&format!("env {code}"), ctx.depth);
             }
 
-            if let Some(after_launcher) = skip_launcher_prefix(bin.as_ref(), &words, idx) {
-                if self.options.descend_wrappers {
-                    if bin.as_ref() == "flock" {
-                        if let Some([flag, code, ..]) = words.get(after_launcher..) {
-                            if flag == "-c" || flag == "--command" {
-                                self.walk_command(code, ctx.depth.saturating_add(1))?;
-                                return ControlFlow::Continue(());
-                            }
-                        }
-                    }
-                    if matches!(bin.as_ref(), "ssh" | "watch" | "parallel") {
-                        let tail = words.get(after_launcher..).unwrap_or_default();
-                        let inner = tail.strip_prefix(&[":::".to_owned()]).unwrap_or(tail);
-                        if !inner.is_empty() {
-                            self.walk_command(&inner.join(" "), ctx.depth.saturating_add(1))?;
-                            return ControlFlow::Continue(());
-                        }
-                    }
-                }
-                if after_launcher > idx {
-                    launcher_steps = launcher_steps.saturating_add(1);
-                    if launcher_steps > MAX_LAUNCHER_STEPS {
-                        self.outcome.depth_exceeded = true;
-                        return ControlFlow::Break(());
-                    }
-                    idx = after_launcher;
-                    continue;
-                }
+            let after_time = (bin.as_ref() == "time")
+                .then(|| skip_time_options(&words, idx))
+                .flatten();
+            let next_idx = after_time.or_else(|| skip_launcher_prefix(bin.as_ref(), &words, idx));
+            let Some(next_idx) = next_idx else {
+                return ControlFlow::Continue(());
+            };
+
+            let code = launcher_code(bin.as_ref(), words.get(next_idx..).unwrap_or_default());
+            if let Some(code) = code.filter(|_| self.options.descend_wrappers) {
+                return self.walk_nested(&code, ctx.depth);
             }
 
-            return ControlFlow::Continue(());
+            launcher_steps = launcher_steps.saturating_add(1);
+            if launcher_steps > MAX_LAUNCHER_STEPS {
+                return self.stop_at_limit();
+            }
+            idx = next_idx;
         }
     }
 
-    fn descend_alias_bodies(&mut self, args: &[String], next_depth: usize) -> ControlFlow<()> {
+    /// Walk the text of a command that another one runs.
+    fn walk_nested(&mut self, code: &str, depth: usize) -> ControlFlow<()> {
+        if code.trim().is_empty() {
+            return ControlFlow::Continue(());
+        }
+        self.walk_command(code, PayloadSource::Commands, depth.saturating_add(1))
+    }
+
+    fn descend_alias_bodies(&mut self, args: &[String], depth: usize) -> ControlFlow<()> {
         let mut after_double_dash = false;
         for arg in args {
             if !after_double_dash && arg == "--" {
@@ -501,9 +685,7 @@ where
                 continue;
             }
             if let Some((_, body)) = arg.split_once('=') {
-                if !body.trim().is_empty() {
-                    self.walk_command(body, next_depth)?;
-                }
+                self.walk_nested(body, depth)?;
             }
         }
         ControlFlow::Continue(())
@@ -515,62 +697,45 @@ where
         args: &[String],
         ctx: SliceContext<'_>,
     ) -> ControlFlow<()> {
-        let next_depth = ctx.depth.saturating_add(1);
-        if is_posix_shell(bin) || bin == "script" {
-            if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
-                if !code.trim().is_empty() {
-                    self.walk_command(code, next_depth)?;
+        let depth = ctx.depth;
+        match bin {
+            "script" => {
+                for code in script_commands(args) {
+                    self.walk_nested(&code, depth)?;
                 }
             }
-            return ControlFlow::Continue(());
-        }
-        if bin == "eval" {
-            let code = args
-                .strip_prefix(&["--".to_owned()])
-                .unwrap_or(args)
-                .join(" ");
-            if !code.trim().is_empty() {
-                self.walk_command(&code, next_depth)?;
+            "eval" => {
+                let words = args.strip_prefix(&["--".to_owned()]).unwrap_or(args);
+                self.walk_nested(&words.join(" "), depth)?;
             }
-            return ControlFlow::Continue(());
-        }
-        if bin == "env" {
-            if let Some(code) = env_split_string(args) {
-                self.walk_command(&format!("env {code}"), next_depth)?;
-            }
-            return ControlFlow::Continue(());
-        }
-        if matches!(bin, "su" | "runuser") {
-            if let Some(code) = find_su_command_payload(args) {
-                if !code.trim().is_empty() {
-                    self.walk_command(code, next_depth)?;
+            "su" | "runuser" => {
+                for code in su_commands(args) {
+                    self.walk_nested(code, depth)?;
                 }
             }
-            return ControlFlow::Continue(());
-        }
-        if bin == "trap" {
-            if let Some(code) = args.iter().find(|arg| !arg.starts_with('-')) {
-                if !code.trim().is_empty() {
-                    self.walk_command(code, next_depth)?;
+            "trap" => {
+                if let Some(code) = trap_command(args) {
+                    self.walk_nested(code, depth)?;
                 }
             }
-            return ControlFlow::Continue(());
-        }
-        if matches!(bin, "find" | "fd" | "fdfind") {
-            self.walk_find_exec(bin, args, ctx, next_depth)?;
-            return ControlFlow::Continue(());
-        }
-        if bin == "git" {
-            for embedded in git_command::embedded_commands(args) {
-                if !embedded.trim().is_empty() {
-                    self.walk_command(&embedded, next_depth)?;
+            "find" | "fd" | "fdfind" => {
+                self.walk_find_exec(bin, args, ctx, depth.saturating_add(1))?;
+            }
+            "git" => {
+                let commands = git_command::embedded_commands(args).into_iter();
+                for (code, source) in commands.filter(|(code, _)| !code.trim().is_empty()) {
+                    self.walk_command(&code, source, depth.saturating_add(1))?;
+                }
+                for expanded_git in git_command::alias_expansions(args) {
+                    self.walk_nested(&expanded_git, depth)?;
                 }
             }
-            for expanded_git in git_command::alias_expansions(args) {
-                if !expanded_git.trim().is_empty() {
-                    self.walk_command(&expanded_git, next_depth)?;
+            _ if is_posix_shell(bin) => {
+                if let Some(ShellCodeArg::Code(code)) = find_shell_c_payload(args) {
+                    self.walk_nested(code, depth)?;
                 }
             }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -603,8 +768,7 @@ where
             let (exec_cmd, after) = rest.split_at(end);
             if !exec_cmd.is_empty() {
                 if next_depth >= self.options.max_depth {
-                    self.outcome.depth_exceeded = true;
-                    return ControlFlow::Break(());
+                    return self.stop_at_limit();
                 }
                 let synth_tokens: Vec<ShellToken> = exec_cmd
                     .iter()
@@ -630,7 +794,70 @@ where
     }
 }
 
-fn classify_stage_stdin(tokenized: &TokenizedStage, system: HostSystem) -> StageStdinRole {
+/// Whether the word is nothing but unquoted expansions, so that no word is left if they are empty.
+fn can_vanish(token: &ShellToken) -> bool {
+    if !token.has_unquoted_expansion || !token.text.starts_with(['$', '`']) {
+        return false;
+    }
+
+    // The scan leaves a substitution empty.
+    let variables = token.text.replace("$()", "").replace("``", "");
+    variables
+        .split('$')
+        .all(|name| name.is_empty() || name == "@" || name == "*" || is_parameter_name(name))
+}
+
+fn is_parameter_name(name: &str) -> bool {
+    is_variable_name(name) || name.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn without_vanishing(tokens: &[ShellToken]) -> Vec<ShellToken> {
+    tokens
+        .iter()
+        .filter(|token| !can_vanish(token))
+        .cloned()
+        .collect()
+}
+
+/// Index behind the options of the keyword `time` at `idx`, if it has any.
+fn skip_time_options(words: &[String], idx: usize) -> Option<usize> {
+    let first = idx.saturating_add(1);
+    let options = words.get(first..)?;
+    let posix_count = options.iter().take_while(|word| *word == "-p").count();
+    let has_dashes = options.get(posix_count).is_some_and(|word| word == "--");
+    let count = posix_count.saturating_add(usize::from(has_dashes));
+    (count > 0).then(|| first.saturating_add(count))
+}
+
+/// The command line that a launcher hands to a shell, where `words` are what follows its options.
+fn launcher_code(bin: &str, words: &[String]) -> Option<String> {
+    match (bin, words) {
+        ("flock", [flag, code, ..]) if flag == "-c" || flag == "--command" => Some(code.clone()),
+        ("ssh" | "watch" | "parallel", _) => {
+            let words = words.strip_prefix(&[":::".to_owned()]).unwrap_or(words);
+            (!words.is_empty()).then(|| words.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the shell runs the input that `owner` opens, or can run it. `None` if it is data.
+fn input_source(
+    scan: &ShellScan,
+    roles: &StdinRoles,
+    owner: Option<StagePosition>,
+) -> Option<PayloadSource> {
+    if roles.feeds_shell(owner) {
+        return Some(PayloadSource::Commands);
+    }
+    scan.has_unclear_end.then_some(PayloadSource::Input)
+}
+
+fn classify_stage_stdin(
+    stage: &PipelineStage,
+    tokenized: &TokenizedStage,
+    system: HostSystem,
+) -> StageStdinRole {
     let is_compound_closer = tokenized.tokens.is_empty()
         || tokenized
             .tokens
@@ -641,14 +868,31 @@ fn classify_stage_stdin(tokenized: &TokenizedStage, system: HostSystem) -> Stage
         .iter()
         .find(|tok| tok.text != "!")
         .is_some_and(|tok| begins_compound_command(&tok.text));
-    let reads_shell_stdin = tokenized
-        .tokens
-        .split(|tok| tok.paren == ParenOperator::Group && tok.text == ")")
-        .any(|part| slice_reads_shell_from_stdin(part, system, 0));
+    let joins_pipelines = tokenized.ends_with_paren
+        || tokenized.tokens.iter().any(|tok| {
+            tok.paren == ParenOperator::Group
+                || is_grouping_or_shell_prefix_keyword(&tok.text)
+                || begins_compound_command(&tok.text)
+                || matches!(tok.text.as_str(), "exec" | "function")
+        });
+    let is_closing = |tok: &ShellToken| tok.paren == ParenOperator::Group && tok.text == ")";
+    let mut stdin_use = StdinUse::Data;
+    for part in tokenized.tokens.split(is_closing) {
+        stdin_use = stdin_use.max(slice_stdin_use(part, system, 0));
+        // Without its arguments, a shell reads its input.
+        if part.iter().any(can_vanish) {
+            stdin_use = stdin_use.max(slice_stdin_use(&without_vanishing(part), system, 0));
+        }
+    }
+    // `tee >(bash)` hands its input on. The scan leaves the substitution empty.
+    if stage.text.contains(">()") {
+        stdin_use = stdin_use.max(StdinUse::Unknown);
+    }
     StageStdinRole {
-        reads_shell_stdin,
+        stdin_use,
         starts_group,
         is_compound_closer,
+        joins_pipelines,
     }
 }
 
@@ -740,7 +984,7 @@ fn classify_su_or_runuser<'a>(bin: &str, args: &'a [String]) -> SuStdinDispositi
         "--whitelist-environment",
         "--user",
     ];
-    if find_su_command_payload(args).is_some() {
+    if !su_commands(args).is_empty() {
         return SuStdinDisposition::InlineCommand;
     }
     let mut idx = 0usize;
@@ -811,142 +1055,108 @@ fn classify_su_or_runuser<'a>(bin: &str, args: &'a [String]) -> SuStdinDispositi
     SuStdinDisposition::ShellArgs(&[])
 }
 
-fn slice_reads_shell_from_stdin(
+/// Whether `xargs` or `parallel` with these arguments runs the program that its input names.
+fn runs_words_of_input(bin: &str, command: Option<&[String]>) -> bool {
+    match command.and_then(<[String]>::first) {
+        // Without a command, `parallel` runs each line and `xargs` prints it.
+        None => bin == "parallel",
+        Some(program) => program.starts_with('{'),
+    }
+}
+
+/// What a program does with its input, if that does not depend on another program that it starts.
+/// `is_argument_input` tells whether `xargs` or `parallel` makes arguments of the input.
+fn program_stdin_use(bin: &str, args: &[String], is_argument_input: bool) -> Option<StdinUse> {
+    let runs_stdin = match bin {
+        "eval" => return Some(StdinUse::Unknown),
+        "command" if is_command_builtin_query(args) => false,
+        "." | "source" => sources_stdin(args),
+        // Without a command, it starts a shell.
+        "script" => script_commands(args).is_empty(),
+        // The input can be code for `sh -c`, as in `xargs -I{} sh -c '{}'`.
+        _ if is_posix_shell(bin) => is_argument_input || shell_reads_program_from_stdin(args),
+        _ => return None,
+    };
+    Some(if runs_stdin {
+        StdinUse::Commands
+    } else {
+        StdinUse::Data
+    })
+}
+
+/// Offset in `args` of the program that `su` or `runuser` starts without a shell, or else what the
+/// shell does with its input.
+fn su_program_offset(bin: &str, args: &[String]) -> Result<usize, StdinUse> {
+    match classify_su_or_runuser(bin, args) {
+        SuStdinDisposition::ShellArgs(shell_args) if shell_reads_program_from_stdin(shell_args) => {
+            Err(StdinUse::Commands)
+        }
+        SuStdinDisposition::InlineCommand | SuStdinDisposition::ShellArgs(_) => Err(StdinUse::Data),
+        SuStdinDisposition::DirectCommand(offset) if offset < args.len() => Ok(offset),
+        SuStdinDisposition::DirectCommand(_) => Err(StdinUse::Commands),
+    }
+}
+
+fn slice_stdin_use(
     tokens: &[ShellToken],
     system: HostSystem,
     mut launcher_steps: usize,
-) -> bool {
+) -> StdinUse {
     let words: Vec<String> = tokens.iter().map(|token| token.text.clone()).collect();
     let mut idx = 0usize;
-    while let Some((word, args)) = words.get(idx..).and_then(<[String]>::split_first) {
-        if words.get(idx..).is_some_and(begins_with_named_group) {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        if split_assignment(word).is_some() || is_grouping_or_shell_prefix_keyword(word) {
-            idx = idx.saturating_add(1);
-            continue;
-        }
+    let mut is_argument_input = false;
+    loop {
+        idx = skip_non_launcher_prefixes(&words, idx);
+        let Some((word, args)) = words.get(idx..).and_then(<[String]>::split_first) else {
+            return StdinUse::Data;
+        };
         // Dynamic command heads (`$SHELL`, `$(which sh)`, `/bin/?h`) may invoke any shell; fail
         // closed so attached here-documents and here-strings are always inspected (`CS-34`).
-        if tokens.get(idx).is_some_and(is_dynamic_command_head) {
-            return true;
-        }
-        let bin = system.program_name(word);
-        if matches!(bin.as_ref(), "." | "source") {
-            return args.first().is_some_and(|file| is_stdin_path(file));
-        }
-        if is_posix_shell(bin.as_ref()) {
-            return shell_reads_program_from_stdin(args);
-        }
-        if bin.as_ref() == "eval" {
-            return true;
-        }
-        if bin.as_ref() == "command" && is_command_builtin_query(args) {
-            return false;
-        }
-        if matches!(bin.as_ref(), "su" | "runuser") {
-            match classify_su_or_runuser(bin.as_ref(), args) {
-                SuStdinDisposition::InlineCommand => return false,
-                SuStdinDisposition::ShellArgs(shell_args) => {
-                    return shell_reads_program_from_stdin(shell_args);
-                }
-                SuStdinDisposition::DirectCommand(offset) => {
-                    let next_idx = idx.saturating_add(1).saturating_add(offset);
-                    if next_idx >= words.len() {
-                        return true;
-                    }
-                    launcher_steps = launcher_steps.saturating_add(1);
-                    if launcher_steps > MAX_LAUNCHER_STEPS {
-                        return true;
-                    }
-                    idx = next_idx;
-                    continue;
-                }
-            }
-        }
-        if bin.as_ref() == "env" {
-            if let Some(code) = env_split_string(args) {
-                if launcher_steps >= MAX_LAUNCHER_STEPS {
-                    return true;
-                }
-                let split_stage = PipelineStage {
-                    text: code,
-                    hidden_parameters: Vec::new(),
-                };
-                let split_tokens = tokenize_stage(&split_stage).tokens;
-                return slice_reads_shell_from_stdin(
-                    &split_tokens,
-                    system,
-                    launcher_steps.saturating_add(1),
-                );
-            }
-        }
-        if matches!(bin.as_ref(), "parallel" | "xargs") {
-            return false;
-        }
-        if let Some(next_idx) = skip_launcher_prefix(bin.as_ref(), &words, idx) {
-            launcher_steps = launcher_steps.saturating_add(1);
-            if launcher_steps > MAX_LAUNCHER_STEPS {
-                return true;
-            }
-            idx = next_idx;
-            continue;
-        }
-        if matches!(bin.as_ref(), "sudo" | "doas") {
-            return sudo_or_doas_starts_shell(bin.as_ref(), args);
-        }
-        return false;
-    }
-    false
-}
-
-/// Whether a here-document or here-string attached to `owner` feeds stdin into a shell.
-fn owner_feeds_shell_stdin(
-    pipeline_roles: &[Vec<StageStdinRole>],
-    owner: Option<(usize, usize)>,
-) -> bool {
-    let Some((pipeline_idx, stage_idx)) = owner else {
-        return false;
-    };
-    let Some(pipeline) = pipeline_roles.get(pipeline_idx) else {
-        return false;
-    };
-    let Some(role) = pipeline.get(stage_idx) else {
-        return false;
-    };
-    if role.reads_shell_stdin {
-        return true;
-    }
-    // Downstream stage in the same pipeline reading piped output into a shell (e.g. `cat <<'EOF' | sh`),
-    // or starting a compound group whose subsequent pipelines read stdin (e.g.
-    // `cat <<'EOF' | (cd sub && bash)`).
-    if let Some(tail) = pipeline.get(stage_idx.saturating_add(1)..) {
-        if tail.iter().any(|stage| stage.reads_shell_stdin) {
-            return true;
-        }
-        if tail.iter().any(|stage| stage.starts_group)
-            && pipeline_roles
-                .get(pipeline_idx.saturating_add(1)..)
-                .is_some_and(|later| {
-                    later
-                        .iter()
-                        .flat_map(|stages| stages.iter())
-                        .any(|stage| stage.reads_shell_stdin)
-                })
+        if launcher_steps > MAX_LAUNCHER_STEPS
+            || tokens.get(idx).is_some_and(is_dynamic_command_head)
         {
-            return true;
+            return StdinUse::Unknown;
         }
+
+        let bin = system.program_name(word);
+        if let Some(stdin_use) = program_stdin_use(&bin, args, is_argument_input) {
+            return stdin_use;
+        }
+
+        launcher_steps = launcher_steps.saturating_add(1);
+        if let Some(code) = env_split_string(args).filter(|_| bin.as_ref() == "env") {
+            let split_stage = PipelineStage {
+                text: code,
+                hidden_parameters: Vec::new(),
+            };
+            let split_tokens = tokenize_stage(&split_stage).tokens;
+            return slice_stdin_use(&split_tokens, system, launcher_steps);
+        }
+
+        let next_idx = if matches!(bin.as_ref(), "su" | "runuser") {
+            match su_program_offset(&bin, args) {
+                Ok(offset) => Some(idx.saturating_add(1).saturating_add(offset)),
+                Err(stdin_use) => return stdin_use,
+            }
+        } else {
+            skip_launcher_prefix(&bin, &words, idx)
+        };
+        if matches!(bin.as_ref(), "parallel" | "xargs") {
+            is_argument_input = true;
+            if runs_words_of_input(&bin, next_idx.and_then(|next| words.get(next..))) {
+                return StdinUse::Commands;
+            }
+        }
+
+        let Some(next_idx) = next_idx else {
+            let starts_shell =
+                matches!(bin.as_ref(), "sudo" | "doas") && sudo_or_doas_starts_shell(&bin, args);
+            return if starts_shell {
+                StdinUse::Commands
+            } else {
+                StdinUse::Data
+            };
+        };
+        idx = next_idx;
     }
-    // Compound-closing redirection (e.g. `{ bash; } <<'EOF'` or `(sh) <<< '...'`): check whether
-    // an earlier stage inside the enclosing group reads commands from stdin.
-    if role.is_compound_closer {
-        return pipeline_roles.get(..=pipeline_idx).is_some_and(|prefix| {
-            prefix
-                .iter()
-                .flat_map(|stages| stages.iter())
-                .any(|stage| stage.reads_shell_stdin)
-        });
-    }
-    false
 }

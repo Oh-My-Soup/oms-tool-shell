@@ -5,6 +5,7 @@ mod parameter_split;
 
 use std::{iter::Peekable, mem, slice};
 
+use self::parameter_decode::{BraceMatch, find_matching_brace};
 pub(super) use self::{
     parameter_decode::{
         BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
@@ -63,6 +64,9 @@ pub(super) struct TokenizedStage {
     pub(super) ends_with_paren: bool,
     /// Files that the stage opens for writing, and descriptors that it copies.
     pub(super) output_files: Vec<ShellToken>,
+    /// Words such as `{name[1]}` in `{name[1]}>file`, which are not among the tokens. The shell
+    /// evaluates the subscript.
+    pub(super) named_descriptors: Vec<ShellToken>,
     /// How many tokens stand before each `&>`. A shell without this operator, such as `dash`,
     /// reads `a &>file b` as `a & >file b`, so another command begins there.
     pub(super) ampersand_positions: Vec<usize>,
@@ -109,7 +113,7 @@ fn starts_var_expansion(chars: &[char], idx: usize) -> bool {
 /// Replace unquoted `$IFS` / `${IFS}` (including collapsed `${IFS…}` parameter expansions) with
 /// ASCII spaces so obfuscated commands like `rm${IFS}-rf${IFS}/` and `rm${IFS:- }-rf${IFS:- }/`
 /// can be recursively re-classified as `rm -rf /`.
-pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
+pub(super) fn expand_unquoted_ifs(stage: &PipelineStage, acc: &mut AnalysisAccumulator) -> String {
     let chars: Vec<char> = stage.text.chars().collect();
     let len = chars.len();
     let mut byte_offsets = Vec::with_capacity(len.saturating_add(1));
@@ -196,13 +200,10 @@ pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
         if starts_ifs_expansion(&chars, i) {
             out.push(' ');
             if chars.get(i + 1) == Some(&'{') {
-                i += 2;
-                while chars.get(i).is_some_and(|next| *next != '}') {
-                    i += 1;
-                }
-                if i < len {
-                    i += 1;
-                }
+                i = match find_matching_brace(&chars, i + 2, acc) {
+                    BraceMatch::Found(close) => close + 1,
+                    BraceMatch::Unclosed | BraceMatch::LimitReached => len,
+                };
             } else {
                 i += 4; // `$IFS`
             }
@@ -575,6 +576,10 @@ impl Tokenizer<'_> {
             && ((!self.is_quoted && is_redirect_fd_word(text))
                 || self.brace_fd == BraceFdState::Complete);
         if is_descriptor {
+            let word = mem::take(&mut self.word);
+            if word.text.contains('[') {
+                self.stage.named_descriptors.push(word);
+            }
             self.drop_word();
         } else {
             self.end_word();

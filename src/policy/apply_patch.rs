@@ -2,9 +2,21 @@
 //!
 //! Recognizes `apply_patch <<'EOF' ... EOF`, `apply_patch <<-EOF ... EOF`, `apply_patch '...'`,
 //! and `apply_patch "..."` so hosts or tool callers can route patch payloads to a dedicated
-//! structured patch applier instead of executing raw shell text.
+//! structured patch applier instead of executing raw shell text. An `apply_patch` anywhere else in
+//! the command, as in `cd repo && apply_patch ...`, is found too, but its payload is not extracted.
+
+use std::ops::ControlFlow;
 
 use serde::{Deserialize, Serialize};
+
+use super::{
+    command_walk::{StageFilter, WalkOptions, walk_simple_commands},
+    host_system::HostSystem,
+    risk::AnalysisAccumulator,
+};
+
+/// Maximum nesting depth inspected while looking for `apply_patch` (`CS-37`).
+const MAX_APPLY_PATCH_WALK_DEPTH: usize = 6;
 
 /// How [`ShellTool`](crate::ShellTool) handles a detected `apply_patch` shell command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,17 +60,19 @@ impl ApplyPatchDetection {
 
 /// Detect and extract the patch payload from a Codex-style `apply_patch` shell invocation.
 pub fn detect_apply_patch(command: &str) -> ApplyPatchDetection {
-    let trimmed_start = command.trim_start();
-    let Some(after_cmd) = trimmed_start.strip_prefix("apply_patch") else {
-        return ApplyPatchDetection::NotApplyPatch;
+    let arguments = command
+        .trim_start()
+        .strip_prefix("apply_patch")
+        .filter(|rest| rest.starts_with(|ch: char| ch.is_whitespace() || ch == '<'));
+    let Some(arguments) = arguments else {
+        return if runs_apply_patch(command) {
+            ApplyPatchDetection::OtherInvocation
+        } else {
+            ApplyPatchDetection::NotApplyPatch
+        };
     };
-    if let Some(first) = after_cmd.chars().next() {
-        if !first.is_whitespace() && first != '<' {
-            return ApplyPatchDetection::NotApplyPatch;
-        }
-    }
 
-    let rest = after_cmd.trim_start_matches([' ', '\t']);
+    let rest = arguments.trim_start_matches([' ', '\t']);
     if let Some(payload) = parse_heredoc_patch(rest) {
         return ApplyPatchDetection::Patch { payload };
     }
@@ -71,8 +85,29 @@ pub fn detect_apply_patch(command: &str) -> ApplyPatchDetection {
     ApplyPatchDetection::OtherInvocation
 }
 
+fn runs_apply_patch(command: &str) -> bool {
+    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+    let options = WalkOptions {
+        max_depth: MAX_APPLY_PATCH_WALK_DEPTH,
+        stage_filter: StageFilter::All,
+        descend_wrappers: true,
+        descend_alias_bodies: true,
+        unwrap_launchers: true,
+    };
+    let mut is_found = false;
+    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+        if cmd.program_name().as_deref() != Some("apply_patch") {
+            return ControlFlow::Continue(());
+        }
+        is_found = true;
+        ControlFlow::Break(())
+    });
+    is_found
+}
+
 fn parse_heredoc_patch(rest: &str) -> Option<String> {
     let after_op = rest.strip_prefix("<<")?;
+    let strips_tabs = after_op.starts_with('-');
     let after_dash = after_op.strip_prefix('-').unwrap_or(after_op);
     let after_ws = after_dash.trim_start_matches([' ', '\t']);
 
@@ -80,19 +115,33 @@ fn parse_heredoc_patch(rest: &str) -> Option<String> {
     let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
     let delim_spec = first_line.trim_end_matches([' ', '\t']);
     let delimiter = parse_heredoc_delimiter(delim_spec)?;
+    let is_expanded = delimiter == delim_spec;
 
-    let body_trimmed = body_and_end.trim_end_matches(|ch: char| ch.is_whitespace());
-    // Locate the closing delimiter on its own final line.
-    let (body, last_line) = body_trimmed.rsplit_once('\n')?;
-    let last_line_clean = last_line
-        .strip_suffix('\r')
-        .unwrap_or(last_line)
-        .trim_matches([' ', '\t']);
-    if last_line_clean != delimiter {
+    let mut body: Vec<&str> = Vec::new();
+    let mut lines = body_and_end.split('\n');
+    loop {
+        let line = lines.next()?;
+        let line = if strips_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line.strip_suffix('\r').unwrap_or(line) == delimiter {
+            break;
+        }
+        body.push(line);
+    }
+
+    // The shell runs what follows after the first line with the delimiter.
+    if lines.any(|line| !line.trim().is_empty()) {
         return None;
     }
-    let body_clean = body.strip_suffix('\r').unwrap_or(body);
-    Some(body_clean.to_owned())
+
+    let body = body.join("\n");
+    if is_expanded && body.contains(['$', '`', '\\']) {
+        return None;
+    }
+    Some(body.strip_suffix('\r').unwrap_or(&body).to_owned())
 }
 
 fn parse_heredoc_delimiter(spec: &str) -> Option<&str> {
@@ -142,6 +191,8 @@ fn parse_double_quoted_patch(rest: &str) -> Option<String> {
                 // Closing quote must be the final character of the trimmed string.
                 return chars.next().is_none().then_some(out);
             }
+            // The shell replaces the expansion, so the text is not the patch.
+            '$' | '`' => return None,
             '\\' => {
                 let next = chars.next()?;
                 match next {

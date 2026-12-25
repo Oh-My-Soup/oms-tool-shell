@@ -162,6 +162,11 @@ impl AnalysisAccumulator {
         self.used_bytes > MAX_ANALYSIS_BYTES
     }
 
+    /// Whether part of the command was not analyzed, see [`Self::reach_limit`].
+    pub(super) fn has_reached_limit(&self) -> bool {
+        self.risks.contains(&ShellRisk::AnalysisLimitReached)
+    }
+
     /// Whether text at this depth is still analyzed.
     pub(super) fn may_nest(&mut self, depth: usize) -> bool {
         let may_nest = depth < MAX_NESTED_ANALYSIS_DEPTH;

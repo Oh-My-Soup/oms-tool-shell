@@ -14,6 +14,7 @@ use super::{
     command_walk::{StageFilter, WalkOptions, walk_simple_commands},
     host_system::HostSystem,
     risk::AnalysisAccumulator,
+    tokenizer::tokenize_command,
 };
 
 /// Maximum compiled regex NFA size for interceptor patterns (explicit `DoS` bound).
@@ -111,7 +112,7 @@ pub fn default_tool_redirect_rules() -> Vec<ToolRedirectRule> {
             skip_for_named_service: false,
         },
         ToolRedirectRule {
-            pattern: r"^\s*sed\s+(?:-[A-Za-z]*i|--in-place)".to_owned(),
+            pattern: r"^\s*sed\s+(?:-\S+\s+)*(?:-[A-Za-z]*i|--in-place)".to_owned(),
             tool: "edit".to_owned(),
             tool_aliases: vec!["edit_file".to_owned()],
             message: "Use the `edit` tool instead of `sed -i` for safe, reviewable edits."
@@ -210,10 +211,7 @@ impl ToolRedirectPolicy {
         if self.mode == InterceptorMode::Off || self.available_tools.is_empty() {
             return ToolRedirectDecision::Pass;
         }
-        let candidates = non_piped_candidates(command, &self.bypass_commands);
-        if candidates.is_empty() {
-            return ToolRedirectDecision::Pass;
-        }
+        let (candidates, is_cut_off) = non_piped_candidates(command, &self.bypass_commands);
 
         let rules = self
             .rules
@@ -238,7 +236,7 @@ impl ToolRedirectPolicy {
                 }
                 // `cat` with stdout file redirection or heredoc writes rather than reads.
                 if rule.tool == "read_file"
-                    && (is_cat_write_form(&candidate.text, candidate.cat_stdout_redirected)
+                    && ((candidate.is_write_form && is_cat(&candidate.text))
                         || (is_named_service && is_tail_follow(&candidate.text)))
                 {
                     continue;
@@ -257,7 +255,16 @@ impl ToolRedirectPolicy {
                 };
             }
         }
-        ToolRedirectDecision::Pass
+        match self.available_tools.first() {
+            Some(tool) if is_cut_off && self.mode == InterceptorMode::Block => {
+                ToolRedirectDecision::Block(ToolRedirectMatch {
+                    suggested_tool: tool.clone(),
+                    message: "The command is too long or too deeply nested to check it.".to_owned(),
+                    matched_segment: command.trim().to_owned(),
+                })
+            }
+            _ => ToolRedirectDecision::Pass,
+        }
     }
 }
 
@@ -280,13 +287,15 @@ pub enum ToolRedirectDecision {
 
 struct RedirectCandidate {
     text: String,
-    cat_stdout_redirected: bool,
+    /// Whether its standard output goes to a file, or its input is a here-document or here-string.
+    is_write_form: bool,
 }
 
+/// The commands to match, and whether the walk stopped before it found all of them.
 fn non_piped_candidates(
     command: &str,
     bypass_commands: &BTreeSet<String>,
-) -> Vec<RedirectCandidate> {
+) -> (Vec<RedirectCandidate>, bool) {
     let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
     let mut candidates = Vec::new();
     let options = WalkOptions {
@@ -297,40 +306,50 @@ fn non_piped_candidates(
         unwrap_launchers: true,
     };
 
-    let _ = walk_simple_commands(command, options, &mut acc, |cmd| {
+    let outcome = walk_simple_commands(command, options, &mut acc, |cmd| {
         let Some(first_cmd) = cmd.words.first() else {
             return ControlFlow::Continue(());
         };
-        if bypass_commands.contains(first_cmd.as_str()) {
+        let program = cmd.program_name().unwrap_or_default();
+        if bypass_commands.contains(first_cmd) || bypass_commands.contains(program.as_ref()) {
             return ControlFlow::Continue(());
         }
-        let redirects_stdout = stage_redirects_stdout_to_file(cmd.stage_text);
+        let is_write_form = stage_redirects_stdout_to_file(cmd.stage_text)
+            || stage_reads_here_document(cmd.stage_text);
         if cmd.stage_idx == 0 && cmd.part_idx == 0 {
-            push_unique_candidate(&mut candidates, cmd.stage_text.to_owned(), redirects_stdout);
+            push_unique_candidate(&mut candidates, cmd.stage_text.to_owned(), is_write_form);
         }
-        let stripped = cmd.words.join(" ");
-        if !stripped.is_empty() {
-            push_unique_candidate(&mut candidates, stripped, redirects_stdout);
-        }
+        // The rules know a program by its name, not by a path such as `/bin/cat`.
+        let named = [program.as_ref()]
+            .into_iter()
+            .chain(cmd.args().iter().map(String::as_str));
+        let named: Vec<&str> = named.collect();
+        push_unique_candidate(&mut candidates, cmd.words.join(" "), is_write_form);
+        push_unique_candidate(&mut candidates, named.join(" "), is_write_form);
         ControlFlow::Continue(())
     });
 
-    candidates
+    (candidates, outcome.depth_exceeded)
 }
 
 fn push_unique_candidate(
     candidates: &mut Vec<RedirectCandidate>,
     text: String,
-    cat_stdout_redirected: bool,
+    is_write_form: bool,
 ) {
     if let Some(existing) = candidates.iter_mut().find(|item| item.text == text) {
-        existing.cat_stdout_redirected &= cat_stdout_redirected;
+        existing.is_write_form &= is_write_form;
     } else {
         candidates.push(RedirectCandidate {
             text,
-            cat_stdout_redirected,
+            is_write_form,
         });
     }
+}
+
+fn stage_reads_here_document(stage_text: &str) -> bool {
+    let tokenized = tokenize_command(stage_text);
+    tokenized.has_here_document || !tokenized.here_strings.is_empty()
 }
 
 /// Returns `true` when `stage_text` contains an unquoted stdout-to-file redirection (`>`, `>>`,
@@ -391,7 +410,11 @@ fn stage_redirects_stdout_to_file(stage_text: &str) -> bool {
             }
             '>' if chars.get(i.saturating_add(1)) != Some(&'(') => {
                 let prefix = chars.get(word_start..i).unwrap_or_default();
-                let is_stdout_fd = prefix.is_empty() || prefix == ['1'] || prefix == ['&'];
+                // In `cat x>y`, the `x` is no descriptor. The `{a[$(b)]}` of a named one can be cut
+                // at the parentheses.
+                let is_number = !prefix.is_empty() && prefix.iter().all(char::is_ascii_digit);
+                let is_name = prefix.ends_with(&['}']) && !prefix.starts_with(&['$']);
+                let is_stdout_fd = prefix == ['1'] || !(is_number || is_name);
                 let next = chars.get(i.saturating_add(1)).copied();
                 if is_stdout_fd {
                     if next == Some('&') {
@@ -429,12 +452,8 @@ fn stage_redirects_stdout_to_file(stage_text: &str) -> bool {
     false
 }
 
-fn is_cat_write_form(candidate: &str, stage_redirects_stdout: bool) -> bool {
-    let trimmed = candidate.trim_start();
-    if !trimmed.starts_with("cat ") && !trimmed.starts_with("cat\t") {
-        return false;
-    }
-    stage_redirects_stdout || trimmed.contains("<<")
+fn is_cat(candidate: &str) -> bool {
+    candidate.split_whitespace().next() == Some("cat")
 }
 
 fn is_tail_follow(candidate: &str) -> bool {

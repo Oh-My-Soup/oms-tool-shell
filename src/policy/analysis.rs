@@ -13,7 +13,7 @@ use super::{
         AMBIGUOUS_ANSI_ESCAPE, AnalysisAccumulator, ShellCommandAnalysis, ShellRisk, TOO_LONG,
         UNCLEAR_END,
     },
-    simple_command::{analyze_simple_command, inspect_raw_array_subscript},
+    simple_command::{analyze_simple_command, raw_subscript_texts},
     structure_scan::{
         PayloadSource, PipelineStage, ShellScan, scan_expansions, scan_shell_structure,
     },
@@ -184,9 +184,7 @@ pub(super) fn analyze_recursive(
     }
 
     analyze_payloads(&scan, depth, acc);
-    for subscript in &scan.array_subscripts {
-        inspect_raw_array_subscript(subscript, depth, acc);
-    }
+    inspect_array_subscripts(&scan, depth, acc);
 
     // Whether a loop or group that began earlier gets its input from a pipe.
     let mut is_group_fed = false;
@@ -296,8 +294,15 @@ pub(super) fn analyze_expansions(text: &str, depth: usize, acc: &mut AnalysisAcc
         }
         report_substitution(&scan, acc);
         analyze_payloads(&scan, depth, acc);
-        for subscript in &scan.array_subscripts {
-            inspect_raw_array_subscript(subscript, depth, acc);
+        inspect_array_subscripts(&scan, depth, acc);
+    }
+}
+
+/// Analyze the substitutions in array subscripts and arithmetic, where quotes do not protect them.
+fn inspect_array_subscripts(scan: &ShellScan, depth: usize, acc: &mut AnalysisAccumulator) {
+    for subscript in &scan.array_subscripts {
+        for text in raw_subscript_texts(subscript, acc) {
+            analyze_expansions(&text, depth + 1, acc);
         }
     }
 }

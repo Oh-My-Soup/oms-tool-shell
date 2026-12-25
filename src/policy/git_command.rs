@@ -1,8 +1,9 @@
 //! Reads the command line of `git`: what it changes, and which commands it hands to a shell.
 
-use std::borrow::Cow;
-
-use super::inline_code::{has_short_flag, is_long_option, short_flag_cluster};
+use super::{
+    inline_code::{is_dry_run, is_long_option, join_words, short_flag_cluster},
+    structure_scan::PayloadSource,
+};
 
 /// Subcommands that change the working tree, the index or the objects. Two of them at the same time
 /// would compete for the lock of the index.
@@ -74,11 +75,10 @@ pub(super) fn is_mutating_git_command(args: &[String]) -> bool {
 /// Whether the command is a `git clean` that deletes files. A setting can make `-f` needless.
 pub(super) fn deletes_untracked_files(args: &[String]) -> bool {
     let (_, command) = split_options(args);
-    command.split_first().is_some_and(|(name, rest)| {
-        name == "clean"
-            && !has_short_flag(rest, 'n', &['e'])
-            && !rest.iter().any(|arg| is_long_option(arg, "--dry-run"))
-    })
+    let takes_value = |option: &str| is_long_option(option, "--exclude");
+    command
+        .split_first()
+        .is_some_and(|(name, rest)| name == "clean" && !is_dry_run(rest, &['e'], takes_value))
 }
 
 /// The command of `git rebase -x command`, `-ix command` or `--exec=command`, where `arg` is the
@@ -101,23 +101,6 @@ fn rebase_command(arg: &str, next: Option<&String>) -> Option<String> {
     }
 }
 
-/// Write the words as a command line, with quotes where a word would not stay one, as in
-/// `sh -c 'rm x'`. The first word can be a command line itself.
-fn join_words<'a>(words: impl Iterator<Item = &'a String>) -> String {
-    let needs_quotes = |ch: char| ch.is_whitespace() || "'\"\\`#;|&<>()".contains(ch);
-    let words: Vec<Cow<'_, str>> = words
-        .enumerate()
-        .map(|(idx, word)| {
-            if idx > 0 && (word.is_empty() || word.contains(needs_quotes)) {
-                format!("'{}'", word.replace('\'', r"'\''")).into()
-            } else {
-                word.into()
-            }
-        })
-        .collect();
-    words.join(" ")
-}
-
 /// Whether a setting comes from an environment variable, so that its value is not known here.
 pub(super) fn has_hidden_setting(args: &[String]) -> bool {
     let (options, _) = split_options(args);
@@ -127,15 +110,18 @@ pub(super) fn has_hidden_setting(args: &[String]) -> bool {
 /// Texts in the arguments that `git` runs as commands: aliases, pagers and other settings of
 /// `git -c`, and the commands of `submodule foreach`, `bisect run` and `rebase --exec`.
 ///
-/// Every value of `-c` is one of them, because many settings of Git name a program.
-pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
+/// Every value of `-c` is one of them, because many settings of Git name a program. It is only
+/// sure to be a command if it is an alias that begins with `!`, and not a name such as `O'Brien`.
+pub(super) fn embedded_commands(args: &[String]) -> Vec<(String, PayloadSource)> {
     let (options, command) = split_options(args);
-    // An alias begins with `!` if it runs a shell.
-    let mut commands: Vec<String> = options
+    let mut commands: Vec<(String, PayloadSource)> = options
         .iter()
         .filter(|(name, _)| *name == "-c")
         .filter_map(|(_, setting)| setting.split_once('='))
-        .map(|(_, value)| value.trim_start_matches('!').to_owned())
+        .map(|(_, value)| match value.strip_prefix('!') {
+            Some(code) => (code.to_owned(), PayloadSource::Commands),
+            None => (value.to_owned(), PayloadSource::Input),
+        })
         .collect();
     let Some((name, rest)) = command.split_first() else {
         return commands;
@@ -145,7 +131,8 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
         "bisect" => "run",
         "rebase" => {
             for (idx, arg) in rest.iter().enumerate() {
-                commands.extend(rebase_command(arg, rest.get(idx + 1)));
+                let code = rebase_command(arg, rest.get(idx + 1));
+                commands.extend(code.map(|code| (code, PayloadSource::Commands)));
             }
             return commands;
         }
@@ -154,9 +141,20 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
     let is_option = |arg: &&String| arg.starts_with('-');
     let mut words = rest.iter().skip_while(is_option);
     if words.next().is_some_and(|action| action == runner) {
-        commands.push(join_words(words.skip_while(is_option)));
+        let code = join_words(words.skip_while(is_option).map(String::as_str));
+        commands.push((code, PayloadSource::Commands));
     }
     commands
+}
+
+/// The name and the value of a setting such as `alias.p=push` that gives another name to a
+/// subcommand. An alias that begins with `!` runs a shell instead.
+fn subcommand_alias(setting: &str) -> Option<(&str, &str)> {
+    let (key, value) = setting.split_once('=')?;
+    let (section, name) = key.split_once('.')?;
+    let value = value.trim();
+    let is_alias = section.eq_ignore_ascii_case("alias") && !name.is_empty();
+    (is_alias && !value.is_empty() && !value.starts_with('!')).then_some((name, value))
 }
 
 /// Expand inline `git -c alias.<name>=<subcmd>` definitions (without leading `!`, which Git runs
@@ -164,40 +162,34 @@ pub(super) fn embedded_commands(args: &[String]) -> Vec<String> {
 /// guards inspect aliased destructive Git commands (e.g. `git -c alias.p='push --force' p`).
 pub(super) fn alias_expansions(args: &[String]) -> Vec<String> {
     let (options, command) = split_options(args);
-    let invoked = command.first().map(String::as_str);
-    let rest_joined = command
-        .get(1..)
-        .filter(|tail| !tail.is_empty())
-        .map(|tail| join_words(tail.iter()));
+    let settings = options.iter().filter(|(name, _)| *name == "-c");
     let mut expanded = Vec::new();
-    for &(opt, setting) in &options {
-        if opt != "-c" {
-            continue;
-        }
-        let Some((key, raw_value)) = setting.split_once('=') else {
+    for (_, setting) in settings.clone() {
+        let Some((name, value)) = subcommand_alias(setting) else {
             continue;
         };
-        let Some(alias_name) = key
-            .get(..6)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("alias."))
-            .and_then(|_| key.get(6..))
-            .filter(|name| !name.is_empty())
+        let Some((_, rest)) = command
+            .split_first()
+            .filter(|(invoked, _)| invoked.eq_ignore_ascii_case(name))
         else {
+            expanded.push(format!("git {value}"));
             continue;
         };
-        let value = raw_value.trim();
-        if value.is_empty() || value.starts_with('!') {
-            continue;
-        }
-        if invoked.is_some_and(|sub| sub.eq_ignore_ascii_case(alias_name)) {
-            if let Some(tail) = &rest_joined {
-                expanded.push(format!("git {value} {tail}"));
-            } else {
-                expanded.push(format!("git {value}"));
-            }
-        } else {
-            expanded.push(format!("git {value}"));
-        }
+
+        // The alias can begin with another one, but Git refuses to use the same one again.
+        let others = settings
+            .clone()
+            .map(|(_, other)| *other)
+            .filter(|other| {
+                subcommand_alias(other).is_some_and(|(other, _)| !other.eq_ignore_ascii_case(name))
+            })
+            .flat_map(|other| ["-c", other]);
+        let prefix = join_words(["git"].into_iter().chain(others));
+        let prefix = format!("{prefix} {value}");
+        let words = [prefix.as_str()]
+            .into_iter()
+            .chain(rest.iter().map(String::as_str));
+        expanded.push(join_words(words));
     }
     expanded
 }
