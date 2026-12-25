@@ -8,7 +8,7 @@ use std::slice;
 use super::{
     git_command::{deletes_untracked_files, is_mutating_git_command},
     host_system::HostSystem,
-    inline_code::{has_short_flag, is_long_option, short_flag_cluster},
+    inline_code::{is_dry_run, is_long_option, short_flag_cluster},
     risk::{AnalysisAccumulator, ShellRisk},
 };
 
@@ -87,7 +87,7 @@ const SYSTEM_FOLDERS: &[&str] = &[
 
 /// The parts of a path, without `.` and with every `..` resolved as far as the text allows. A path
 /// from the root begins with an empty part.
-fn path_parts(path: &str) -> Vec<&str> {
+pub(super) fn path_parts(path: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     if path.starts_with('/') {
         parts.push("");
@@ -136,12 +136,69 @@ fn is_device(path: &str) -> bool {
     matches!(path_parts(path).as_slice(), ["", "dev", device, ..] if !HARMLESS_DEVICES.contains(device))
 }
 
+/// Long options of `rsync` whose value can be the next argument.
+const RSYNC_VALUE_OPTIONS: &[&str] = &[
+    "--address",
+    "--backup-dir",
+    "--block-size",
+    "--bwlimit",
+    "--checksum-choice",
+    "--checksum-seed",
+    "--chmod",
+    "--chown",
+    "--compare-dest",
+    "--compress-choice",
+    "--compress-level",
+    "--contimeout",
+    "--copy-as",
+    "--copy-dest",
+    "--debug",
+    "--early-input",
+    "--exclude",
+    "--exclude-from",
+    "--files-from",
+    "--filter",
+    "--groupmap",
+    "--iconv",
+    "--include",
+    "--include-from",
+    "--info",
+    "--link-dest",
+    "--log-file",
+    "--log-file-format",
+    "--max-alloc",
+    "--max-delete",
+    "--max-size",
+    "--min-size",
+    "--modify-window",
+    "--only-write-batch",
+    "--out-format",
+    "--outbuf",
+    "--partial-dir",
+    "--password-file",
+    "--port",
+    "--protocol",
+    "--read-batch",
+    "--remote-option",
+    "--rsh",
+    "--rsync-path",
+    "--skip-compress",
+    "--sockopts",
+    "--stderr",
+    "--stop-after",
+    "--stop-at",
+    "--suffix",
+    "--temp-dir",
+    "--timeout",
+    "--usermap",
+    "--write-batch",
+];
+
 /// Whether `rsync` deletes the files of the target that the source does not have.
 fn deletes_at_target(args: &[String]) -> bool {
     let deletes = |arg: &String| arg == "--del" || arg.starts_with("--delete");
-    args.iter().any(deletes)
-        && !args.iter().any(|arg| arg == "--dry-run")
-        && !has_short_flag(args, 'n', &['@', 'B', 'M', 'T', 'e', 'f'])
+    let takes_value = |option: &str| RSYNC_VALUE_OPTIONS.contains(&option);
+    args.iter().any(deletes) && !is_dry_run(args, &['@', 'B', 'M', 'T', 'e', 'f'], takes_value)
 }
 
 /// Report output that goes straight to a device, as in `cat image > /dev/sda`.
@@ -216,7 +273,7 @@ pub(super) fn inspect_destructive_command(
         if args
             .iter()
             .filter_map(|arg| arg.strip_prefix("of="))
-            .any(|file| matches!(path_parts(file).as_slice(), [""] | ["", "dev", _, ..]))
+            .any(|file| path_parts(file) == [""] || is_device(file))
         {
             acc.add_risk(
                 ShellRisk::DestructiveCommand {

@@ -104,11 +104,13 @@ enum KeywordPlace {
     None,
     /// At the start of a command.
     Command,
-    /// Behind `time`, `coproc` or `function`, where an option or a name can come first.
+    /// Behind `time`, where its option `-p` or the `--` can come first.
+    AfterTime,
+    /// Behind `coproc` or `function`, where a name can come first.
     AfterPrefix,
     /// Behind `for` and `select`, where only a name can come.
     LoopName,
-    /// Behind that option or name.
+    /// Behind that name.
     AfterName,
 }
 
@@ -279,6 +281,8 @@ impl<'a> Scanner<'a> {
                 (Some('$'), '$' | '(' | '{' | '[' | '\'')
                     | (Some('<'), '<' | '(' | '&')
                     | (Some('>'), '(' | '&' | '|')
+                    | (Some('|'), '&')
+                    | (Some('&'), '>')
             );
         }
         if frame.is_none() {
@@ -502,14 +506,23 @@ impl<'a> Scanner<'a> {
         let place = mem::replace(&mut self.keyword_place, KeywordPlace::None);
         match word.as_str() {
             _ if place == KeywordPlace::LoopName => self.keyword_place = KeywordPlace::AfterName,
-            "case" => self.open_cases.push(level),
+            "-p" | "--" if place == KeywordPlace::AfterTime => {
+                self.keyword_place = KeywordPlace::AfterTime;
+            }
+            "case" => {
+                // Where `time` is a program, `case` is its argument, and the `)` of the first
+                // pattern ends the substitution.
+                self.scan.has_unclear_end |= place == KeywordPlace::AfterTime;
+                self.open_cases.push(level);
+            }
             "esac" if place == KeywordPlace::Command => {
                 if self.open_cases.last() == Some(&level) {
                     self.open_cases.pop();
                 }
                 self.keyword_place = KeywordPlace::Command;
             }
-            "time" | "coproc" | "function" => self.keyword_place = KeywordPlace::AfterPrefix,
+            "time" => self.keyword_place = KeywordPlace::AfterTime,
+            "coproc" | "function" => self.keyword_place = KeywordPlace::AfterPrefix,
             "for" | "select" => self.keyword_place = KeywordPlace::LoopName,
             word if is_grouping_or_shell_prefix_keyword(word) => {
                 self.keyword_place = KeywordPlace::Command;
@@ -563,7 +576,11 @@ impl<'a> Scanner<'a> {
                 self.scan.has_unclear_end |= continued;
                 self.take(1);
             }
-            '<' if self.peek_after_continuations(1) == Some('<') && !self.is_in_arithmetic() => {
+            '<' if self.is_in_arithmetic() => {
+                self.scan.has_unclear_end |= self.can_hide_commands_in_here_document();
+                return false;
+            }
+            '<' if self.peek_after_continuations(1) == Some('<') => {
                 self.scan.has_unclear_end |= self.is_in_unclear_parens();
                 self.open_here_document();
             }
@@ -938,7 +955,9 @@ impl<'a> Scanner<'a> {
     }
 
     fn finish(mut self) -> ShellScan {
-        self.scan.has_unclear_end |= self.is_in_array;
+        // If a `case` is still open, a `)` was taken for the end of a pattern that could have ended
+        // the substitution around it.
+        self.scan.has_unclear_end |= self.is_in_array || !self.open_cases.is_empty();
         for paren in mem::take(&mut self.unclear_parens) {
             self.push_arithmetic_expression(paren.start, self.chars.len());
         }

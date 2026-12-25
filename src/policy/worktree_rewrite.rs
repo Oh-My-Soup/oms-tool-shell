@@ -162,10 +162,12 @@ pub fn rewrite_git_worktree_add(command: &str, clone_command: &[String]) -> Work
         let Some(tail) = command.get(cursor..) else {
             return WorktreeRewriteOutcome::unchanged(command);
         };
-        let Some(rel_start) = tail.find(segment_text) else {
+        // The text can also be in a comment before the command.
+        let segment_start = skip_separators(tail);
+        if !segment_start.starts_with(segment_text) {
             return WorktreeRewriteOutcome::unchanged(command);
-        };
-        let abs_start = cursor.saturating_add(rel_start);
+        }
+        let abs_start = command.len().saturating_sub(segment_start.len());
         if let Some(prefix) = command.get(cursor..abs_start) {
             rebuilt.push_str(prefix);
         }
@@ -194,6 +196,21 @@ pub fn rewrite_git_worktree_add(command: &str, clone_command: &[String]) -> Work
     }
 }
 
+/// The text behind the operators, blanks and comments between two commands.
+fn skip_separators(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\n', ';', '&', '|']);
+        if !rest.starts_with('#') {
+            return rest;
+        }
+        rest = rest
+            .find('\n')
+            .and_then(|end| rest.get(end..))
+            .unwrap_or("");
+    }
+}
+
 fn has_shell_expansion_meta(text: &str) -> bool {
     text.chars().any(|ch| {
         matches!(
@@ -212,7 +229,9 @@ fn rewrite_single_segment(
         return None;
     }
     let tokenized = tokenize_stage(stage);
-    if tokenized.has_here_document
+    // A `)` at the end closes a group that began before this command.
+    if tokenized.ends_with_paren
+        || tokenized.has_here_document
         || !tokenized.here_strings.is_empty()
         || !tokenized.output_files.is_empty()
         || tokenized.tokens.len() < 4

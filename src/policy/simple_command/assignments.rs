@@ -298,39 +298,29 @@ fn reconstruct_token_slice(
     }
 }
 
-fn analyze_subscript_candidates(
+/// The forms of a word whose substitutions the shell can run.
+fn texts_with_command(
     base: &str,
     candidates: &ReconstructedCandidates,
-    require_brackets: bool,
-    depth: usize,
-    acc: &mut AnalysisAccumulator,
-) {
-    let matches = if require_brackets {
-        has_command_in_brackets
-    } else {
-        has_quoted_command
-    };
-    let mut seen: Vec<&str> = Vec::with_capacity(8);
+    has_command: fn(&str) -> bool,
+) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
     for candidate in std::iter::once(base).chain(candidates.iter()) {
-        if seen.contains(&candidate) {
-            continue;
-        }
-        seen.push(candidate);
-        if matches(candidate) {
-            analyze_expansions(candidate, depth + 1, acc);
+        if !texts.iter().any(|text| text == candidate) && has_command(candidate) {
+            texts.push(candidate.to_owned());
         }
     }
+    texts
 }
 
-/// Inspect a raw array-assignment subscript (`[…]` from `name[…]=…` or `name[…]+=…`) or arithmetic
-/// expression body (`$((…))`, `((…))`, `${a[…]}`, `${x:…}`) captured by `structure_scan`, decoding
-/// quotes and resolving nested parameter boundaries across literal, RHS, unset, emptyable-elided,
-/// fully-elided, and emptyable-bridged candidates.
-pub(in crate::policy) fn inspect_raw_array_subscript(
+/// The texts with substitutions that a raw array-assignment subscript (from `name[index]=value`) or
+/// arithmetic expression body (from `$((x))`, `((x))`, `${a[x]}` or `${a:x}`) captured by
+/// `structure_scan` can become, decoding quotes and resolving nested parameter boundaries across
+/// literal, RHS, unset, emptyable-elided, fully-elided, and emptyable-bridged candidates.
+pub(in crate::policy) fn raw_subscript_texts(
     raw_subscript: &str,
-    depth: usize,
     acc: &mut AnalysisAccumulator,
-) {
+) -> Vec<String> {
     let full = decode_raw_word(raw_subscript, ParameterDecodeMode::Literal, 0, acc);
     let rhs = decode_raw_word(raw_subscript, ParameterDecodeMode::RhsWords, 0, acc);
     let unset = decode_raw_word(raw_subscript, ParameterDecodeMode::UnsetVariables, 0, acc);
@@ -350,7 +340,7 @@ pub(in crate::policy) fn inspect_raw_array_subscript(
     if diagnostics.hit_depth_limit {
         acc.reach_limit(TOO_LONG);
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(8);
+    let mut texts: Vec<String> = Vec::new();
     for candidate in [
         full.text.as_str(),
         rhs.text.as_str(),
@@ -362,24 +352,20 @@ pub(in crate::policy) fn inspect_raw_array_subscript(
     .into_iter()
     .chain(bridged.extra_candidates.iter().map(String::as_str))
     {
-        if seen.contains(&candidate) {
-            continue;
-        }
-        seen.push(candidate);
-        let should_analyze = if candidate == raw_subscript {
+        let has_command = if candidate == raw_subscript {
             has_non_arithmetic_quoted_command(candidate)
         } else {
             has_quoted_command(candidate)
         };
-        if should_analyze {
-            analyze_expansions(candidate, depth + 1, acc);
+        if has_command && !texts.iter().any(|text| text == candidate) {
+            texts.push(candidate.to_owned());
         }
     }
+    texts
 }
 
 /// Inspect a byte slice `start..end` of `shell_token` standing in an arithmetic subscript or
-/// output-redirection target, splicing collapsed `${…}` parameter expansions back into place so
-/// substitutions split across parameter boundaries are reconstructed.
+/// output-redirection target.
 pub(super) fn inspect_subscript_slice(
     shell_token: &ShellToken,
     start: usize,
@@ -387,6 +373,20 @@ pub(super) fn inspect_subscript_slice(
     depth: usize,
     acc: &mut AnalysisAccumulator,
 ) {
+    for text in subscript_slice_texts(shell_token, start, end, acc) {
+        analyze_expansions(&text, depth + 1, acc);
+    }
+}
+
+/// The texts with substitutions that a byte slice `start..end` of `shell_token` can become. The
+/// collapsed parameter expansions are spliced back into place, so that substitutions split across
+/// their boundaries are reconstructed.
+pub(in crate::policy) fn subscript_slice_texts(
+    shell_token: &ShellToken,
+    start: usize,
+    end: usize,
+    acc: &mut AnalysisAccumulator,
+) -> Vec<String> {
     let slice = shell_token.text.get(start..end).unwrap_or_default();
     let candidates = reconstruct_token_slice(shell_token, start, end, acc);
     if candidates.diagnostics.has_ambiguous_ansi {
@@ -395,7 +395,7 @@ pub(super) fn inspect_subscript_slice(
     if candidates.diagnostics.hit_depth_limit {
         acc.reach_limit(TOO_LONG);
     }
-    analyze_subscript_candidates(slice, &candidates, false, depth, acc);
+    texts_with_command(slice, &candidates, has_quoted_command)
 }
 
 /// Inspect a byte slice `start..end` of `shell_token` standing in an assignment RHS, plain array
@@ -513,17 +513,18 @@ fn offset_in_brackets(text: &str, offset: usize) -> bool {
     depth > 0 && after.contains(']')
 }
 
-/// Inspect a token passed to a subscript-evaluating construct (`[[`, `declare`, `printf`, `read`,
-/// `let`, `unset`, etc.), checking both direct quoted substitutions and collapsed `${…}` parameter
-/// expansions anywhere inside `[…]` brackets (including after `=` or split across `${…}`).
-pub(super) fn inspect_subscript_token(
+/// The texts with substitutions in a token passed to a subscript-evaluating construct (`[[`,
+/// `declare`, `printf`, `read`, `let`, `unset`, etc.), from both direct quoted substitutions and
+/// collapsed parameter expansions anywhere inside brackets (including after `=` or split across an
+/// expansion).
+pub(in crate::policy) fn subscript_token_texts(
     shell_token: &ShellToken,
-    depth: usize,
     acc: &mut AnalysisAccumulator,
-) {
+) -> Vec<String> {
     if shell_token.hidden_parameters.is_empty() && !shell_token.text.contains(['[', '$', '`']) {
-        return;
+        return Vec::new();
     }
+    let mut texts = Vec::new();
     let candidates = reconstruct_token_slice(shell_token, 0, shell_token.text.len(), acc);
     let mut flagged_ambiguous = false;
     for hidden in &shell_token.hidden_parameters {
@@ -534,7 +535,7 @@ pub(super) fn inspect_subscript_token(
             flagged_ambiguous = true;
         }
         if in_brackets && has_quoted_command(&decoded) {
-            analyze_expansions(&decoded, depth + 1, acc);
+            texts.push(decoded);
         }
     }
     if candidates.diagnostics.has_ambiguous_ansi
@@ -546,7 +547,12 @@ pub(super) fn inspect_subscript_token(
     if candidates.diagnostics.hit_depth_limit {
         acc.reach_limit(TOO_LONG);
     }
-    analyze_subscript_candidates(&shell_token.text, &candidates, true, depth, acc);
+    texts.extend(texts_with_command(
+        &shell_token.text,
+        &candidates,
+        has_command_in_brackets,
+    ));
+    texts
 }
 
 /// Byte offset of the value if `=` or `+=` stands at `operator_start`.

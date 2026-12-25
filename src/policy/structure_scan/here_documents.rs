@@ -41,25 +41,20 @@ impl<'a> Scanner<'a> {
                 (None, _) if ends_word(ch) => break,
                 (None, '$') if self.peek_after_continuations(1) == Some('\'') => {
                     has_quotes = true;
+                    // For a shell without this kind of quote, the `$` belongs to the delimiter.
+                    self.scan.has_unclear_end = true;
                     self.take_continued_pair();
                     let rest = self.chars.get(self.pos..).unwrap_or_default();
                     let ansi = read_ansi_quote(rest, &mut delimiter);
-                    let closed = ansi.consumed > 0
-                        && rest.get(ansi.consumed.saturating_sub(1)) == Some(&'\'');
-                    let has_more_delimiter = rest
-                        .get(ansi.consumed)
-                        .is_some_and(|next| !ends_word(*next));
-                    self.scan.has_unclear_end |= !closed
-                        || ansi.has_ambiguous
-                        || (ansi.ended_with_nul && has_more_delimiter);
                     self.take(ansi.consumed);
                     continue;
                 }
                 (None, '$') if self.peek_after_continuations(1) == Some('"') => {
                     has_quotes = true;
+                    // The same as above.
+                    self.scan.has_unclear_end = true;
                     self.take(1);
-                    let continued = self.consume_continuations();
-                    self.scan.has_unclear_end |= continued;
+                    self.consume_continuations();
                     continue;
                 }
                 (None, '\'' | '"') => {
@@ -100,6 +95,48 @@ impl<'a> Scanner<'a> {
             frame_count: self.stack.len(),
             owner,
         });
+    }
+
+    /// Whether a shell that reads the `<<` at `pos` as a here-document, and not as a shift in
+    /// `((...))`, can run something that this scan takes for text. That needs a line that ends the
+    /// here-document, or a substitution in quotes, which mean nothing in its body.
+    pub(super) fn can_hide_commands_in_here_document(&mut self) -> bool {
+        let chars = self.chars;
+        let Some(['<', '<', after_operator @ ..]) = chars.get(self.pos..) else {
+            return false;
+        };
+        if !self.acc.charge(after_operator.len()) {
+            return true;
+        }
+
+        let delimiter: Vec<char> = after_operator
+            .iter()
+            .copied()
+            .skip_while(|ch| matches!(ch, '-' | ' ' | '\t'))
+            .take_while(|ch| !ends_word(*ch))
+            .collect();
+        if delimiter.is_empty() {
+            return false;
+        }
+
+        let mut has_substitution = false;
+        let mut has_quotes = false;
+        // The body begins on the next line.
+        for line in after_operator.split(|ch| *ch == '\n').skip(1) {
+            let without_tabs = line.iter().skip_while(|ch| **ch == '\t');
+            if without_tabs.eq(&delimiter) {
+                return true;
+            }
+
+            has_substitution |= (0..line.len()).any(|idx| match line.get(idx..) {
+                // Arithmetic, which runs no command itself.
+                Some(['$', '(', '(', ..]) => false,
+                Some(['`', ..] | ['$', '(' | '\\', ..]) => true,
+                _ => false,
+            });
+            has_quotes |= line.iter().any(|ch| matches!(ch, '\'' | '\\' | '#'));
+        }
+        has_substitution && has_quotes
     }
 
     /// The here-documents that were opened in the current frame and not read yet. Those of the text

@@ -100,7 +100,7 @@ impl BashPatternPolicy {
             return BashPatternDecision::Unmatched;
         }
 
-        let (segments, depth_exceeded) = extract_restriction_segments(command);
+        let (segments, is_incomplete) = extract_restriction_segments(command);
 
         // 1. `deny` rules ALWAYS take precedence across the full command and every simple command.
         if let Some((pattern, segment)) = find_restriction_match(
@@ -115,7 +115,7 @@ impl BashPatternPolicy {
             };
         }
 
-        if depth_exceeded {
+        if is_incomplete {
             if rules
                 .iter()
                 .any(|rule| rule.approval == BashPatternApproval::Deny)
@@ -270,7 +270,7 @@ fn extract_restriction_segments(command: &str) -> (Vec<String>, bool) {
         ControlFlow::Continue(())
     });
 
-    (segments, outcome.depth_exceeded)
+    (segments, outcome.is_incomplete)
 }
 
 fn find_restriction_match(
