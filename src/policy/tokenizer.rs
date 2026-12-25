@@ -6,7 +6,7 @@ use std::{iter::Peekable, mem, slice};
 
 pub(super) use self::parameter_decode::{
     BridgedBuilder, DecodeDiagnostics, ParameterDecodeMode, ParameterDecodeResult,
-    decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words,
+    decode_parameter_with_mode, decode_raw_word, expand_unquoted_parameter_words_with_pids,
 };
 use super::{
     launcher::{is_env_assignment, is_variable_name},
@@ -42,6 +42,9 @@ pub(super) struct ShellToken {
     /// Quoted `${…}` parameter expansions that were collapsed to `${}` inside `text`, with offsets
     /// relative to `text`.
     pub(super) hidden_parameters: Vec<HiddenParameter>,
+    /// Byte offsets inside `text` where a genuine `$$` PID expansion (not a quoted `$` adjacent to
+    /// `$var` or `${…}`) was scanned.
+    pub(super) pid_dollar_offsets: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -164,6 +167,11 @@ pub(super) fn expand_unquoted_ifs(stage: &PipelineStage) -> String {
             in_double = true;
             out.push(ch);
             i += 1;
+            continue;
+        }
+        if let ('$', Some(&'$')) = (ch, chars.get(i + 1)) {
+            out.push_str("$$");
+            i += 2;
             continue;
         }
         if chars.get(i..i.saturating_add(3)) == Some(&['$', '{', '}'])
@@ -334,6 +342,11 @@ impl Tokenizer<'_> {
                         self.word.text.push(escaped);
                         2
                     }
+                    ('$', Some('$')) => {
+                        self.word.pid_dollar_offsets.push(self.word.text.len());
+                        self.word.text.push_str("$$");
+                        2
+                    }
                     _ => {
                         self.word.has_var_expansion |= ch == '`' || starts_var_expansion(chars, i);
                         self.word.text.push(ch);
@@ -359,6 +372,12 @@ impl Tokenizer<'_> {
             }
             ('\'', _) => self.open_quote(Quote::Single),
             ('"', _) => self.open_quote(Quote::Double),
+            ('$', Some('$')) => {
+                self.word.pid_dollar_offsets.push(self.word.text.len());
+                self.push('$');
+                self.push('$');
+                return 2;
+            }
             ('$', Some('\'')) => {
                 self.push_quoted_text();
                 let (consumed, has_ambiguous) =

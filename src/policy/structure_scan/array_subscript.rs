@@ -306,7 +306,7 @@ impl Scanner<'_> {
                     }
                 }
                 Some(LookaheadFrame::Double) => match (ch, next) {
-                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                     ('"', _) => {
                         frames.pop();
                         idx = idx.saturating_add(1);
@@ -326,7 +326,7 @@ impl Scanner<'_> {
                     _ => idx = idx.saturating_add(1),
                 },
                 Some(LookaheadFrame::Param) => match (ch, next) {
-                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                     ('}', _) => {
                         frames.pop();
                         idx = idx.saturating_add(1);
@@ -358,7 +358,7 @@ impl Scanner<'_> {
                     _ => idx = idx.saturating_add(1),
                 },
                 Some(LookaheadFrame::Paren(depth)) => match (ch, next) {
-                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                     ('\'', _) => {
                         frames.push(LookaheadFrame::Single);
                         idx = idx.saturating_add(1);
@@ -398,7 +398,7 @@ impl Scanner<'_> {
                     _ => idx = idx.saturating_add(1),
                 },
                 None => match (ch, next) {
-                    ('\\', Some(_)) => idx = idx.saturating_add(2),
+                    ('\\', Some(_)) | ('$', Some('$')) => idx = idx.saturating_add(2),
                     ('\'', _) => {
                         frames.push(LookaheadFrame::Single);
                         idx = idx.saturating_add(1);

@@ -125,8 +125,9 @@ impl Scanner<'_> {
             self.note_quotes_in_parameter();
             return;
         }
+        let is_pid = ch == '$' && self.peek(1) == Some('$');
         if self.open_expansion(ch) {
-            self.scan.has_unclear_end |= in_plain_single_quote;
+            self.scan.has_unclear_end |= in_plain_single_quote && !is_pid;
             return;
         }
         match ch {
@@ -531,6 +532,11 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }
+                ('$', Some('$')) => {
+                    out.push('$');
+                    out.push('$');
+                    idx = idx.saturating_add(2);
+                }
                 ('$', Some('{')) => {
                     stack.push(ContinuationFrame::Param);
                     out.push('$');
@@ -564,6 +570,11 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                     stack.pop();
                     out.push(ch);
                     idx = idx.saturating_add(1);
+                }
+                ('$', Some('$')) => {
+                    out.push('$');
+                    out.push('$');
+                    idx = idx.saturating_add(2);
                 }
                 ('$', Some('\'')) => {
                     stack.push(ContinuationFrame::Ansi);
@@ -624,6 +635,11 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                     out.push(ch);
                     idx = idx.saturating_add(1);
                 }
+                ('$', Some('$')) => {
+                    out.push('$');
+                    out.push('$');
+                    idx = idx.saturating_add(2);
+                }
                 ('$', Some('\'')) => {
                     stack.push(ContinuationFrame::Ansi);
                     out.push('$');
@@ -667,6 +683,11 @@ pub(super) fn strip_unquoted_continuations(slice: &[char]) -> String {
                 ('\\', Some(escaped)) => {
                     out.push(ch);
                     out.push(escaped);
+                    idx = idx.saturating_add(2);
+                }
+                ('$', Some('$')) => {
+                    out.push('$');
+                    out.push('$');
                     idx = idx.saturating_add(2);
                 }
                 ('$', Some('\'')) => {

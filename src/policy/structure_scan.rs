@@ -156,6 +156,7 @@ fn arithmetic_length(chars: &[char]) -> Option<usize> {
             continue;
         }
         match pair {
+            ['$', '$'] => skip_next = true,
             ['$', '{'] => {
                 param_depth = param_depth.saturating_add(1);
                 skip_next = true;
@@ -271,7 +272,7 @@ impl<'a> Scanner<'a> {
             // One operator on two lines, which the scan does not put together.
             self.scan.has_unclear_end |= matches!(
                 (self.previous, ch),
-                (Some('$'), '(' | '{' | '[' | '\'')
+                (Some('$'), '$' | '(' | '{' | '[' | '\'')
                     | (Some('<'), '<' | '(' | '&')
                     | (Some('>'), '(' | '&' | '|')
             );
@@ -750,6 +751,12 @@ impl<'a> Scanner<'a> {
                 self.take(1);
                 self.hiding_frames += 1;
                 self.stack.push(ScanFrame::Backtick { start: self.pos });
+            }
+            ('$', Some('$')) => {
+                // `$$` is the process-ID special parameter, so `$${x` is `$$` followed by `{x`,
+                // not a `${…}` parameter expansion.
+                self.previous = None;
+                self.take(2);
             }
             ('$', Some('(')) if self.peek(2) == Some('(') => {
                 self.take(2);
