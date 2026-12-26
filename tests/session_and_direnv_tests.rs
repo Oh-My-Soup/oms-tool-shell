@@ -3071,14 +3071,47 @@ async fn everyday_commands_pass_the_guards_in_a_session_with_aliases_and_functio
     run("alias ll='ls -la'\nalias quoted=\"echo it\\'s\"").await;
     run("pick() { case \"$1\" in a|b) echo \"it's $1\";; (c) echo c;; *) echo \"${1:-none}\";; esac; }")
         .await;
-    run("inner() { local v=$(case $1 in a) echo A;; esac); echo \"$v\"; }").await;
+    // Balanced `(a)` is portable POSIX syntax for `case` inside `$(...)`, including macOS
+    // `/bin/sh` (bash 3.2), where unbalanced `a)` prematurely ends `$(...)` and is refused
+    // fail-closed by `<nesting-limit>`.
+    run("inner() { local v=$(case $1 in (a) echo A;; esac); echo \"$v\"; }").await;
     assert_eq!(run("pick a; pick; inner a").await, "it's a\nnone\nA\n");
     assert_eq!(run("cat <<EOF\nit's $(echo ok)\nEOF").await, "it's ok\n");
     assert_eq!(
-        run("echo \"$(cat <<'EOF'\nfix: it's \"ok\" (x)\nEOF\n)\"").await,
-        "fix: it's \"ok\" (x)\n"
+        run("echo \"$(cat <<'EOF'\nfix: 'ok' \"ok\" (x)\nEOF\n)\"").await,
+        "fix: 'ok' \"ok\" (x)\n"
     );
     run("ll >/dev/null; quoted").await;
-    // Not every shell can run this one, but the guards have no reason to refuse it.
+    // Not every shell can run these (dash lacks $'...', and macOS bash 3.2 fails to parse an
+    // unmatched `'` inside a heredoc inside `$(...)`), but the guards have no reason to refuse
+    // them.
+    let heredoc_apostrophe = run("echo \"$(cat <<'EOF'\nfix: it's \"ok\" (x)\nEOF\n)\"").await;
+    if !cfg!(target_os = "macos") {
+        assert_eq!(heredoc_apostrophe, "fix: it's \"ok\" (x)\n");
+    }
     run("echo $'it\\'s'").await;
+
+    if cfg!(target_os = "macos") {
+        let err = tool
+            .execute(
+                make_invocation_for(
+                    921,
+                    SessionId::initial(),
+                    BranchId::new(920),
+                    json!({
+                        "command": "inner_unbalanced() { local v=$(case $1 in a) echo A;; esac); echo \"$v\"; }"
+                    }),
+                ),
+                make_ctx(921),
+            )
+            .await
+            .expect_err("unbalanced case pattern inside $(...) must fail closed on macOS");
+        assert!(
+            matches!(&err, SdkError::CapabilityDenied(msg) if msg.contains("<nesting-limit>")),
+            "expected <nesting-limit> denial on macOS, got {err}"
+        );
+    } else {
+        run("inner_unbalanced() { local v=$(case $1 in a) echo A;; esac); echo \"$v\"; }").await;
+        assert_eq!(run("inner_unbalanced a").await, "A\n");
+    }
 }

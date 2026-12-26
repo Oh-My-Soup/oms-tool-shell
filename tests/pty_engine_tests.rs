@@ -18,8 +18,8 @@ use oms_sdk::{
     Tool, ToolExecutionContext,
 };
 use oms_tool_shell::{
-    ActivePtySession, DirenvConfig, OutputRedactor, PtyEvent, PtyExecutionConfig,
-    PtyInputWaitConfig, SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
+    ActivePtySession, OutputRedactor, PtyEvent, PtyExecutionConfig, PtyInputWaitConfig,
+    SHELL_TOOL_ID, ShellSandbox, ShellTool, ShellToolConfig,
 };
 use serde_json::json;
 
@@ -485,6 +485,8 @@ async fn pty_output_is_redacted_everywhere_before_anyone_sees_it() {
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn a_pty_command_that_direnv_makes_too_long_is_refused_with_a_reason() {
+    use oms_tool_shell::DirenvConfig;
+
     if no_shell() {
         return;
     }

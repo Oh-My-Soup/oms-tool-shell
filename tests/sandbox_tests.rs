@@ -322,7 +322,13 @@ async fn apple_developer_tools_run_without_complaints() {
         .await;
     assert!(!output.is_error, "{}", output.details_json);
     assert_eq!(stdout(&output), "private\n");
-    assert_eq!(output.details_json["stderr"], "");
+    // Some versions of Xcode log that they cannot watch files, which the sandbox denies on purpose.
+    let stderr = output.details_json["stderr"].as_str().unwrap();
+    let complaints: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.contains(" xcodebuild["))
+        .collect();
+    assert!(complaints.is_empty(), "{stderr}");
 }
 
 #[tokio::test]

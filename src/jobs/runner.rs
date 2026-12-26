@@ -328,6 +328,13 @@ pub(super) async fn wait_readers(
     complete
 }
 
+pub(super) struct DrainProgress<'a> {
+    pub(super) reporter: &'a ProgressReporter,
+    pub(super) max_chunk_bytes: usize,
+    pub(super) throttle: Duration,
+    pub(super) last_emit: &'a mut Instant,
+}
+
 /// Collect the output that a finished process left behind. Returns whether all of it was seen.
 pub(super) async fn drain_remaining_chunks(
     chunk_rx: &mut mpsc::Receiver<StreamChunkMsg>,
@@ -340,6 +347,37 @@ pub(super) async fn drain_remaining_chunks(
             DrainStep::Chunk(msg) => drop(buffers.ingest(&msg, handles)),
             DrainStep::Closed => return true,
             DrainStep::WindowOver => return false,
+        }
+    }
+}
+
+/// Collect the output that a finished process left behind while streaming throttled progress
+/// updates. Returns whether all of it was seen.
+pub(super) async fn drain_remaining_chunks_with_progress(
+    chunk_rx: &mut mpsc::Receiver<StreamChunkMsg>,
+    handles: &StreamHandles,
+    buffers: &mut StreamBuffers,
+    mut progress: Option<DrainProgress<'_>>,
+) -> Result<bool, SdkError> {
+    let mut drain = ExitDrain::new(STREAM_DRAIN_WINDOW);
+    loop {
+        match drain.next(chunk_rx).await {
+            DrainStep::Chunk(msg) => {
+                let redacted = buffers.ingest(&msg, handles);
+                if let Some(emit) = progress.as_mut() {
+                    emit_throttled_progress(
+                        emit.reporter,
+                        &redacted,
+                        buffers.combined.total_bytes(),
+                        emit.max_chunk_bytes,
+                        emit.throttle,
+                        emit.last_emit,
+                    )
+                    .await?;
+                }
+            }
+            DrainStep::Closed => return Ok(true),
+            DrainStep::WindowOver => return Ok(false),
         }
     }
 }
@@ -358,11 +396,8 @@ pub(super) async fn emit_throttled_progress(
     *last_emit = Instant::now();
     let lossy = String::from_utf8_lossy(bytes);
     let sanitized = sanitize_terminal_text(&lossy);
-    let slice = sanitized
-        .as_bytes()
-        .get(..sanitized.len().min(max_chunk_bytes))
-        .unwrap_or_default()
-        .to_vec();
+    let end = sanitized.floor_char_boundary(sanitized.len().min(max_chunk_bytes));
+    let slice = sanitized.as_bytes().get(..end).unwrap_or_default().to_vec();
     reporter
         .emit_with_chunk("shell output chunk", Some(total_bytes), None, slice)
         .await
