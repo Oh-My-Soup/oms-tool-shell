@@ -2100,7 +2100,8 @@ async fn a_long_line_that_makes_a_service_ready_is_shortened() {
     let args = json!({
         "command": "printf 'READY %020000d\\n' 0; sleep 30",
         "name": "wordy",
-        "ready": { "log": "^READY" }
+        // The line can arrive in pieces, and a short piece needs no shortening.
+        "ready": { "log": "^READY 0{2000}" }
     });
     let service = tool
         .execute(make_invocation(SHELL_TOOL_ID, 490, args), make_ctx(490))
