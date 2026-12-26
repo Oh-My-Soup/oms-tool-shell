@@ -87,6 +87,10 @@ impl BashPatternPolicy {
     /// `deny` rules always take precedence over `prompt` rules across the full normalized command
     /// and every simple command extracted through grouping keywords, launchers, and nested shells.
     pub fn evaluate(&self, command: &str, _analysis: &ShellCommandAnalysis) -> BashPatternDecision {
+        self.evaluate_on_system(command, HostSystem::CURRENT)
+    }
+
+    fn evaluate_on_system(&self, command: &str, system: HostSystem) -> BashPatternDecision {
         let rules = self
             .rules
             .get(..self.rules.len().min(MAX_PATTERN_RULES))
@@ -100,7 +104,7 @@ impl BashPatternPolicy {
             return BashPatternDecision::Unmatched;
         }
 
-        let (segments, is_incomplete) = extract_restriction_segments(command);
+        let (segments, is_incomplete) = extract_restriction_segments(command, system);
 
         // 1. `deny` rules ALWAYS take precedence across the full command and every simple command.
         if let Some((pattern, segment)) = find_restriction_match(
@@ -217,8 +221,8 @@ fn push_unique_segment(segments: &mut Vec<String>, candidate: String) {
     }
 }
 
-fn extract_restriction_segments(command: &str) -> (Vec<String>, bool) {
-    let mut acc = AnalysisAccumulator::on_system(HostSystem::CURRENT);
+fn extract_restriction_segments(command: &str, system: HostSystem) -> (Vec<String>, bool) {
+    let mut acc = AnalysisAccumulator::on_system(system);
     let mut segments = Vec::new();
     let options = WalkOptions {
         max_depth: MAX_PATTERN_WALK_DEPTH,
@@ -370,5 +374,53 @@ mod tests {
             ),
             BashPatternDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn macos_pattern_policy_requires_balanced_case_patterns_inside_command_substitution() {
+        let policy = BashPatternPolicy::new().with_rule(BashPatternRule::new(
+            "git push --force*",
+            BashPatternApproval::Deny,
+        ));
+
+        let balanced = "inner() { local v=$(case $1 in (a) echo A;; esac); echo \"$v\"; }";
+        let unbalanced = "inner() { local v=$(case $1 in a) echo A;; esac); echo \"$v\"; }";
+        let denied_balanced =
+            "inner() { local v=$(case $1 in (a) git push --force;; esac); echo \"$v\"; }";
+
+        // Balanced `(a)` is unambiguous across all POSIX shells, including macOS bash 3.2.
+        for system in [HostSystem::Linux, HostSystem::Macos, HostSystem::Windows] {
+            assert_eq!(
+                policy.evaluate_on_system(balanced, system),
+                BashPatternDecision::Unmatched,
+                "balanced case in $() should pass on {system:?}"
+            );
+            assert!(
+                matches!(
+                    policy.evaluate_on_system(denied_balanced, system),
+                    BashPatternDecision::Deny { ref rule_pattern, .. }
+                        if rule_pattern == "git push --force*"
+                ),
+                "denied command inside balanced case in $() must still be caught on {system:?}"
+            );
+        }
+
+        // Unbalanced `a)` inside `$(...)` must stay fail-closed on macOS (bash 3.2 ends `$(...)`
+        // at `)`), while remaining allowed on Linux and Windows.
+        assert!(
+            matches!(
+                policy.evaluate_on_system(unbalanced, HostSystem::Macos),
+                BashPatternDecision::Deny { ref rule_pattern, .. }
+                    if rule_pattern == "<nesting-limit>"
+            ),
+            "unbalanced case in $() must fail closed on macOS"
+        );
+        for system in [HostSystem::Linux, HostSystem::Windows] {
+            assert_eq!(
+                policy.evaluate_on_system(unbalanced, system),
+                BashPatternDecision::Unmatched,
+                "unbalanced case in $() should pass on {system:?}"
+            );
+        }
     }
 }
